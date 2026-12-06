@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">Dahba gold coin logo</title>
+  <desc id="desc">A strong black geometric D on a clean gold circle. The exterior is transparent. All artwork is native vector geometry.</desc>
+  <defs>
+    <linearGradient id="gold" gradientUnits="userSpaceOnUse" x1="250" y1="250" x2="1250" y2="1250">
+      <stop offset="0.000" stop-color="#c49833"/>
+      <stop offset="0.050" stop-color="#c49833"/>
+      <stop offset="0.100" stop-color="#c89c34"/>
+      <stop offset="0.150" stop-color="#cca237"/>
+      <stop offset="0.200" stop-color="#d5ae40"/>
+      <stop offset="0.250" stop-color="#dfbe4b"/>
+      <stop offset="0.300" stop-color="#ead05b"/>
+      <stop offset="0.350" stop-color="#f5e16a"/>
+      <stop offset="0.400" stop-color="#f9eb71"/>
+      <stop offset="0.450" stop-color="#f9eb71"/>
+      <stop offset="0.500" stop-color="#f4e069"/>
+      <stop offset="0.550" stop-color="#e9ce5b"/>
+      <stop offset="0.600" stop-color="#dcba4a"/>
+      <stop offset="0.650" stop-color="#d2aa3e"/>
+      <stop offset="0.700" stop-color="#c69c34"/>
+      <stop offset="0.750" stop-color="#c19331"/>
+      <stop offset="0.800" stop-color="#ba8b2e"/>
+      <stop offset="0.850" stop-color="#b4852c"/>
+      <stop offset="0.900" stop-color="#b1832b"/>
+      <stop offset="0.950" stop-color="#b0822b"/>
+      <stop offset="1.000" stop-color="#b0822b"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(512 512) scale(0.7048458150) translate(-731.5 -746.5)">
+    <circle cx="731.5" cy="746.5" r="681.0" fill="url(#gold)"/>
+    <path fill="#000000" fill-rule="evenodd" d="M 356 349 H 889 C 1009.180 427.333 1068.203 505.667 1129 584 V 910 C 1075.589 990.333 998.371 1070.667 887 1151 H 356 Z M 583 523 H 745 C 803.588 570.667 851.045 618.333 889 666 V 831 C 851.751 880.000 805.920 929.000 745 978 H 583 Z"/>
+  </g>
+</svg>

@@ -126,6 +126,12 @@ pub struct RpcCoreService {
 
 const RPC_CORE: &str = "rpc-core";
 
+/// What a miner is told by a node started with `--nominingrpc`
+const NO_MINING_RPC: &str = "This node does not serve miners (--nominingrpc).";
+
+/// What a node started with `--hidepeers` answers when asked for the addresses it knows
+const HIDE_PEERS: &str = "This node does not hand out peer addresses (--hidepeers).";
+
 impl RpcCoreService {
     pub const IDENT: &'static str = "rpc-core-service";
 
@@ -294,6 +300,9 @@ impl RpcApi for RpcCoreService {
         _connection: Option<&DynRpcConnection>,
         request: SubmitBlockRequest,
     ) -> RpcResult<SubmitBlockResponse> {
+        if self.config.no_mining_rpc {
+            return Err(RpcError::General(NO_MINING_RPC.to_string()));
+        }
         let session = self.consensus_manager.consensus().unguarded_session();
         let sink_daa_score_timestamp = session.async_get_sink_daa_score_timestamp().await;
 
@@ -362,6 +371,19 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         request: GetBlockTemplateRequest,
     ) -> RpcResult<GetBlockTemplateResponse> {
         trace!("incoming GetBlockTemplate request");
+        if self.config.no_mining_rpc {
+            return Err(RpcError::General(NO_MINING_RPC.to_string()));
+        }
+
+        // Somebody mines through this node. On a public network, say once if its peers can see its address.
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        if matches!(*self.config.net, NetworkType::Mainnet | NetworkType::Testnet) && !kaspa_p2p_lib::outbound_is_private() {
+            TOLD.call_once(|| {
+                warn!(
+                    "This node hands out blocks to mine and connects to its peers directly, so they can see which address announces its blocks first. Start it with --tor to hide that."
+                )
+            });
+        }
 
         if *self.config.net == NetworkType::Mainnet && !self.config.enable_mainnet_mining {
             return Err(RpcError::General("Mining on mainnet is not supported for initial Rust versions".to_owned()));
@@ -380,8 +402,9 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
             return Err(RpcError::ConsensusInTransitionalIbdState);
         }
         let script_public_key = kaspa_txscript::pay_to_address_script(&request.pay_address);
-        let extra_data = version().as_bytes().iter().chain(once(&(b'/'))).chain(&request.extra_data).cloned().collect::<Vec<_>>();
-        let miner_data: MinerData = MinerData::new(script_public_key, extra_data);
+        // A block carries nothing after its reward script (`Params::untagged_blocks_activation`): not this
+        // node's version, as Kaspa's nodes write, nor the text a miner asks for, which is dropped
+        let miner_data: MinerData = MinerData::new(script_public_key, vec![]);
         let block_template = self.mining_manager.clone().get_block_template(&session, miner_data).await?;
 
         // Check coinbase tx payload length
@@ -499,6 +522,23 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
                 .consensus_converter
                 .get_block(&session, &block, request.include_transactions, request.include_transactions)
                 .await?,
+        })
+    }
+
+    async fn get_shielded_frontier_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetShieldedFrontierRequest,
+    ) -> RpcResult<GetShieldedFrontierResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        let (block_hash, tip) = session.async_get_shielded_tip(request.block_hash).await?;
+        let header = session.async_get_header(block_hash).await?;
+        Ok(GetShieldedFrontierResponse {
+            block_hash,
+            blue_score: header.blue_score,
+            daa_score: header.daa_score,
+            pool_balance: tip.pool_balance,
+            frontier: tip.frontier,
         })
     }
 
@@ -1118,6 +1158,9 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         _connection: Option<&DynRpcConnection>,
         _: GetPeerAddressesRequest,
     ) -> RpcResult<GetPeerAddressesResponse> {
+        if self.config.hide_peers {
+            return Err(RpcError::General(HIDE_PEERS.to_string()));
+        }
         let address_manager = self.flow_context.address_manager.lock();
         Ok(GetPeerAddressesResponse::new(address_manager.get_all_addresses(), address_manager.get_all_banned_addresses()))
     }
@@ -1159,7 +1202,16 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         _: GetConnectedPeerInfoRequest,
     ) -> RpcResult<GetConnectedPeerInfoResponse> {
         let peers = self.flow_context.hub().active_peers();
-        let peer_info = self.protocol_converter.get_peers_info(&peers);
+        let mut peer_info = self.protocol_converter.get_peers_info(&peers);
+        if self.config.hide_peers {
+            // How many peers, which program each runs and for how long stays readable (a count
+            // of nodes is made from it). Where a peer is, and the id that would tell the same
+            // node apart at another node, does not.
+            for peer in peer_info.iter_mut() {
+                peer.id = Default::default();
+                peer.address = RpcPeerAddress::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED).into(), 0);
+            }
+        }
         Ok(GetConnectedPeerInfoResponse::new(peer_info))
     }
 

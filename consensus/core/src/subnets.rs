@@ -177,6 +177,13 @@ pub const SUBNETWORK_ID_COINBASE: SubnetworkId = CoinbaseSubnetwork::SUBNETWORK_
 /// The subnetwork ID which is used for adding new sub networks to the registry
 pub const SUBNETWORK_ID_REGISTRY: SubnetworkId = RegistrySubnetwork::SUBNETWORK_ID;
 
+/// The subnetwork ID of transactions that carry a shielded bundle in their payload (see [`crate::shielded`])
+pub const SUBNETWORK_ID_SHIELDED: SubnetworkId = ShieldedSubnetwork::SUBNETWORK_ID;
+
+/// The subnetwork ID of transactions that carry a list of shielded bundles in their payload, each
+/// for a pool of its own: the coin's or a token's (see [`crate::shielded`])
+pub const SUBNETWORK_ID_SHIELDED_POOLS: SubnetworkId = ShieldedPoolsSubnetwork::SUBNETWORK_ID;
+
 /// Uninhabited marker types for reserved system subnetworks.
 /// Per KIP-21, subnetwork IDs with a 19-byte zero suffix (`[x, 0×19]`) are reserved:
 /// only [`NativeSubnetwork::FIRST_BYTE`] and [`CoinbaseSubnetwork::FIRST_BYTE`] are
@@ -187,6 +194,10 @@ pub enum NativeSubnetwork {}
 pub enum CoinbaseSubnetwork {}
 
 pub enum RegistrySubnetwork {}
+
+pub enum ShieldedSubnetwork {}
+
+pub enum ShieldedPoolsSubnetwork {}
 
 pub trait Subnetwork {
     const FIRST_BYTE: u8;
@@ -203,4 +214,12 @@ impl Subnetwork for CoinbaseSubnetwork {
 
 impl Subnetwork for RegistrySubnetwork {
     const FIRST_BYTE: u8 = 2;
+}
+
+impl Subnetwork for ShieldedSubnetwork {
+    const FIRST_BYTE: u8 = 3;
+}
+
+impl Subnetwork for ShieldedPoolsSubnetwork {
+    const FIRST_BYTE: u8 = 4;
 }

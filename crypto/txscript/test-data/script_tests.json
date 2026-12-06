@@ -4644,7 +4644,8 @@
     "1",
     "IF 0xf9 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION",
+    "0xf9 is Dahba's OpCheckSigMlDsa, which here finds no key and no signature"
   ],
   [
     "1",
@@ -4662,7 +4663,8 @@
     "1",
     "IF 0xfc ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION",
+    "0xfc is Dahba's OpCheckSigSlhDsa, which here finds no key and no signature"
   ],
   [
     "1",

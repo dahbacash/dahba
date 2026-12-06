@@ -6,7 +6,7 @@ use kaspa_core::{
     task::service::{AsyncService, AsyncServiceFuture},
     trace,
 };
-use kaspa_p2p_lib::Adaptor;
+use kaspa_p2p_lib::{Adaptor, OutboundChoice};
 use kaspa_utils::triggers::SingleTrigger;
 use kaspa_utils_tower::counters::TowerConnectionCounters;
 
@@ -25,6 +25,8 @@ pub struct P2pService {
     default_port: u16,
     shutdown: SingleTrigger,
     counters: Arc<TowerConnectionCounters>,
+    /// How peers are reached: directly, or through a proxy or Tor so that they do not see this node's address
+    outbound: OutboundChoice,
 }
 
 impl P2pService {
@@ -50,7 +52,15 @@ impl P2pService {
             dns_seeders,
             default_port,
             counters,
+            outbound: OutboundChoice::Direct,
         }
+    }
+
+    /// Makes the node reach its peers through a proxy or Tor. It then takes no connections from
+    /// outside, whatever its inbound limit says: a peer connecting in would see its address.
+    pub fn with_outbound(mut self, outbound: OutboundChoice) -> Self {
+        self.outbound = outbound;
+        self
     }
 }
 
@@ -65,7 +75,11 @@ impl AsyncService for P2pService {
         // Prepare a shutdown signal receiver
         let shutdown_signal = self.shutdown.listener.clone();
 
-        let p2p_adaptor = if self.inbound_limit == 0 {
+        let p2p_adaptor = if self.outbound.is_private() {
+            // Never fall back to plain connections: a node asked to hide its address either does or does not run
+            let outbound = self.outbound.start().unwrap_or_else(|err| panic!("cannot reach peers through {:?}: {err}", self.outbound));
+            Adaptor::client_only_via(self.flow_context.hub().clone(), self.flow_context.clone(), self.counters.clone(), outbound)
+        } else if self.inbound_limit == 0 {
             Adaptor::client_only(self.flow_context.hub().clone(), self.flow_context.clone(), self.counters.clone())
         } else {
             Adaptor::bidirectional(self.listen, self.flow_context.hub().clone(), self.flow_context.clone(), self.counters.clone())

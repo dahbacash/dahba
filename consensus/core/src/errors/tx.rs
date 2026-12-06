@@ -1,6 +1,8 @@
 use crate::constants::MAX_SOMPI;
+use crate::shielded::ShieldedPayloadError;
 use crate::subnets::SubnetworkId;
 use crate::tx::TransactionOutpoint;
+use kaspa_hashes::Hash;
 use kaspa_txscript_errors::{CovenantsError, TxScriptError};
 use thiserror::Error;
 
@@ -112,6 +114,25 @@ pub enum TxRuleError {
 
     #[error("covenants error: {0}")]
     CovenantsError(#[from] CovenantsError),
+
+    #[error("shielded transaction is invalid: {0}")]
+    InvalidShielded(String),
+
+    /// The shielded counterpart of [`TxRuleError::MissingTxOutpoints`]: either the transaction was
+    /// already accepted, or it is a double spend
+    #[error("shielded transaction spends a note which was already spent")]
+    ShieldedNoteSpent,
+
+    #[error("transaction output #{0} uses a script version reserved for the shielded pool")]
+    ReservedScriptPublicKeyVersion(usize),
+
+    #[error("transaction input #{0} spends a shielded pool record")]
+    ShieldedRecordSpend(usize),
+
+    /// A token moves between its public form and its shielded pool only in a transaction that spends
+    /// an output of that token, whose script then rules on the move
+    #[error("transaction moves token {0} into or out of its shielded pool without spending an output of that token")]
+    TokenPoolMoveWithoutToken(Hash),
 }
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -130,6 +151,12 @@ pub enum PopulateGenesisCovenantsError {
     CovenantAlreadyPopulated(u32),
     #[error("The genesis covenant group array is invalid")]
     InvalidGenesisCovenantGroupArray,
+}
+
+impl From<ShieldedPayloadError> for TxRuleError {
+    fn from(err: ShieldedPayloadError) -> Self {
+        TxRuleError::InvalidShielded(err.to_string())
+    }
 }
 
 pub type TxResult<T> = std::result::Result<T, TxRuleError>;

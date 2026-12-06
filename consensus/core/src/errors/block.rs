@@ -61,6 +61,9 @@ pub enum RuleError {
     #[error("expected header blue score {0} but got {1}")]
     UnexpectedHeaderBlueScore(u64, u64),
 
+    #[error("block {0} has blue score {1}, where this network has another block: its first blocks are fixed")]
+    NotOnLaunchChain(Hash, u64),
+
     #[error("expected header blue work {0} but got {1}")]
     UnexpectedHeaderBlueWork(BlueWorkType, BlueWorkType),
 
@@ -117,6 +120,9 @@ pub enum RuleError {
 
     #[error("outpoint {0} is spent more than once on the same block")]
     DoubleSpendInSameBlock(TransactionOutpoint),
+
+    #[error("a shielded nullifier is revealed more than once on the same block")]
+    DuplicateNullifierInSameBlock,
 
     #[error("outpoint {0} is created and spent on the same block")]
     ChainedTransaction(TransactionOutpoint),

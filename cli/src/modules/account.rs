@@ -129,7 +129,7 @@ impl Account {
                                         } else if processed > 0 {
                                             tprintln!(
                                                 ctx_,
-                                                "Scanned {} derivations, found {} KAS",
+                                                "Scanned {} derivations, found {} DAH",
                                                 processed,
                                                 sompi_to_kaspa_string(balance)
                                             );
@@ -308,7 +308,7 @@ impl Account {
                             txid
                         );
                     } else {
-                        tprintln!(ctx_, "Scanned {} derivations, found {} KAS", processed, sompi_to_kaspa_string(balance));
+                        tprintln!(ctx_, "Scanned {} derivations, found {} DAH", processed, sompi_to_kaspa_string(balance));
                     }
                 })),
             )

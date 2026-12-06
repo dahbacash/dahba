@@ -134,6 +134,8 @@ impl From<Version> for ScriptClass {
             Version::PubKey => ScriptClass::PubKey,
             Version::PubKeyECDSA => ScriptClass::PubKeyECDSA,
             Version::ScriptHash => ScriptClass::ScriptHash,
+            // Not a script anything executes: a block reward names it and the pool takes the reward
+            Version::Shielded => ScriptClass::NonStandard,
         }
     }
 }

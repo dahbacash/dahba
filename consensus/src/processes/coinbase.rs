@@ -1,8 +1,9 @@
 use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet,
     coinbase::*,
-    config::params::ForkedParam,
+    config::params::{ForkActivation, ForkedParam},
     errors::coinbase::{CoinbaseError, CoinbaseResult},
+    shielded::{SHIELDED_RECORD_SPK_VERSION, SHIELDED_REWARD_SPK_VERSION},
     subnets,
     tx::{ScriptPublicKey, ScriptVec, Transaction, TransactionOutput},
 };
@@ -22,7 +23,8 @@ const MIN_PAYLOAD_LENGTH: usize =
 // SECONDS_PER_MONTH = 30.4375 * 24 * 60 * 60
 const SECONDS_PER_MONTH: u64 = 2629800;
 
-pub const SUBSIDY_BY_MONTH_TABLE_SIZE: usize = 426;
+// 197 years of rewards and a last year of zero
+pub const SUBSIDY_BY_MONTH_TABLE_SIZE: usize = 198 * 12;
 pub type SubsidyByMonthTable = [u64; SUBSIDY_BY_MONTH_TABLE_SIZE];
 
 #[derive(Clone)]
@@ -32,6 +34,10 @@ pub struct CoinbaseManager {
     deflationary_phase_daa_score: u64,
     pre_deflationary_phase_base_subsidy: u64,
     bps_history: ForkedParam<u64>,
+    /// Whether a miner may name a public script for its reward (see `Params::public_rewards`)
+    public_rewards: bool,
+    /// From when a block's payload ends with its reward script (see `Params::untagged_blocks_activation`)
+    untagged_blocks_activation: ForkActivation,
 
     /// Precomputed subsidy by month tables (for before and after the Crescendo hardfork)
     subsidy_by_month_table_before: SubsidyByMonthTable,
@@ -68,10 +74,13 @@ impl CoinbaseManager {
         deflationary_phase_daa_score: u64,
         pre_deflationary_phase_base_subsidy: u64,
         bps_history: ForkedParam<u64>,
+        public_rewards: bool,
+        untagged_blocks_activation: ForkActivation,
     ) -> Self {
         // Precomputed subsidy by month table for the actual block per second rate
         // Here values are rounded up so that we keep the same number of rewarding months as in the original 1 BPS table.
-        // In a 10 BPS network, the induced increase in total rewards is 51 KAS (see tests::calc_high_bps_total_rewards_delta())
+        // In a 10 BPS network the rounding adds a few dozen coins to the total, which the table allows for
+        // (see tests::schedule_leaves_room_under_the_cap)
         let subsidy_by_month_table_before: SubsidyByMonthTable =
             core::array::from_fn(|i| SUBSIDY_BY_MONTH_TABLE[i].div_ceil(bps_history.before()));
         let subsidy_by_month_table_after: SubsidyByMonthTable =
@@ -82,6 +91,8 @@ impl CoinbaseManager {
             deflationary_phase_daa_score,
             pre_deflationary_phase_base_subsidy,
             bps_history,
+            public_rewards,
+            untagged_blocks_activation,
             subsidy_by_month_table_before,
             subsidy_by_month_table_after,
             crescendo_activation_daa_score: bps_history.activation().daa_score(),
@@ -141,7 +152,45 @@ impl CoinbaseManager {
         })
     }
 
+    /// The script a miner names is paid by the coinbase outputs of later blocks, so it has to be one an
+    /// output may carry. The version of shielded pool records is not: a block naming it could not be
+    /// merged by any valid block.
+    fn check_script_public_key_version(version: u16) -> CoinbaseResult<()> {
+        if version == SHIELDED_RECORD_SPK_VERSION {
+            return Err(CoinbaseError::PayloadScriptPublicKeyReservedVersion(version));
+        }
+        Ok(())
+    }
+
+    /// Whether a block may name this script for its reward. A reward is paid into the shielded pool,
+    /// to the shielded address the script holds; a public script passes only where the network
+    /// allows public rewards. Every block is held to this when its body is validated, and so is every
+    /// template built or changed here. (Writing out the payload of a block already accepted is not:
+    /// that only has to reproduce what the block said.)
+    pub fn check_miner_script(&self, script_public_key: &ScriptPublicKey) -> CoinbaseResult<()> {
+        Self::check_script_public_key_version(script_public_key.version())?;
+        if script_public_key.version() == SHIELDED_REWARD_SPK_VERSION {
+            return match dahba_shielded::reward::reward_address(script_public_key.script()) {
+                Some(_) => Ok(()),
+                None => Err(CoinbaseError::PayloadBadRewardAddress),
+            };
+        }
+        if self.public_rewards { Ok(()) } else { Err(CoinbaseError::PayloadPublicReward) }
+    }
+
+    /// Whether a block at this DAA score may carry this text after its reward script. From
+    /// `Params::untagged_blocks_activation` on it may carry none, so nothing in a block tells which
+    /// software found it or groups one pool's blocks. Checked like `check_miner_script`: on every
+    /// block body, and before a template is built.
+    pub fn check_untagged(&self, daa_score: u64, extra_data: &[u8]) -> CoinbaseResult<()> {
+        if !extra_data.is_empty() && self.untagged_blocks_activation.is_active(daa_score) {
+            return Err(CoinbaseError::PayloadTagged(extra_data.len()));
+        }
+        Ok(())
+    }
+
     pub fn serialize_coinbase_payload<T: AsRef<[u8]>>(&self, data: &CoinbaseData<T>) -> CoinbaseResult<Vec<u8>> {
+        Self::check_script_public_key_version(data.miner_data.script_public_key.version())?;
         let script_pub_key_len = data.miner_data.script_public_key.script().len();
         if script_pub_key_len > self.coinbase_payload_script_public_key_max_len as usize {
             return Err(CoinbaseError::PayloadScriptPublicKeyLenAboveMax(
@@ -161,6 +210,7 @@ impl CoinbaseManager {
     }
 
     pub fn modify_coinbase_payload<T: AsRef<[u8]>>(&self, mut payload: Vec<u8>, miner_data: &MinerData<T>) -> CoinbaseResult<Vec<u8>> {
+        self.check_miner_script(&miner_data.script_public_key)?;
         let script_pub_key_len = miner_data.script_public_key.script().len();
         if script_pub_key_len > self.coinbase_payload_script_public_key_max_len as usize {
             return Err(CoinbaseError::PayloadScriptPublicKeyLenAboveMax(
@@ -197,6 +247,8 @@ impl CoinbaseManager {
         let subsidy = u64::from_le_bytes(parser.take(LENGTH_OF_SUBSIDY).try_into().unwrap());
         let script_pub_key_version = u16::from_le_bytes(parser.take(LENGTH_OF_SCRIPT_PUB_KEY_VERSION).try_into().unwrap());
         let script_pub_key_len = u8::from_le_bytes(parser.take(LENGTH_OF_SCRIPT_PUB_KEY_LENGTH).try_into().unwrap());
+
+        Self::check_script_public_key_version(script_pub_key_version)?;
 
         if script_pub_key_len > self.coinbase_payload_script_public_key_max_len {
             return Err(CoinbaseError::PayloadScriptPublicKeyLenAboveMax(
@@ -272,39 +324,58 @@ impl CoinbaseManager {
 }
 
 /*
-    This table was pre-calculated by calling `calcDeflationaryPeriodBlockSubsidyFloatCalc` (in kaspad-go) for all months until reaching 0 subsidy.
-    To regenerate this table, run `TestBuildSubsidyTable` in coinbasemanager_test.go (note the `deflationaryPhaseBaseSubsidy` therein).
-    These values represent the reward per second for each month (= reward per block for 1 BPS).
+    The reward schedule has two parts.
+
+    1. The launch phase: the first minute of blocks (`deflationary_phase_daa_score` of them, 600 at 10 blocks per
+       second) each pay the same reward (`pre_deflationary_phase_base_subsidy`), 6,650,000 coins. That is
+       3,990,000,000 coins in all, 19% of 21 billion.
+
+    2. After it, this table: the reward per second for each month, one value per year. The first year pays
+       `DEFLATIONARY_PHASE_INITIAL_SUBSIDY` a second, and each year after pays nine tenths of the year before
+       (rounded down): the reward stays the same for a year and is then cut by 10%, once a year. It reaches zero
+       after 197 years; the table's last year is the zero that every later block gets. At 10 blocks per second
+       (each block gets a tenth of the entry, rounded up) the table pays 17,003,339,998.36560000 coins.
+
+    Together that is 6,660,000 coins short of 21 billion, on purpose. A block is paid by its place in the DAG, and
+    blocks found at the same moment just before the reward steps down all get the higher reward. At most 2K rewarded
+    blocks can sit beyond a step (K is the GHOSTDAG parameter, 124 at 10 blocks per second): up to K blue blocks in
+    the mergeset of the first chain block past the step, and up to K more blue blocks beside that chain block.
+
+    - The yearly steps of the table are covered in full: all of them together are no more than the table's first
+      reward, so they can add at most 2K of those, about 1,336 coins. 10,000 coins of the room are for this.
+    - The end of the launch phase is NOT covered in full. Each block found beside the last launch block adds
+      6,650,000 coins, and covering 2K of them would take 1,649,200,000 coins (7.9% of the supply) out of the
+      schedule. The room holds one such block. With more than one the total passes 21 billion. How many there
+      were is a fact of the chain from then on: count the blocks whose reward is the launch reward. No block
+      was found beside one of the main network's launch blocks, and the node names them.
+
+    The starting value is the largest that leaves this room.
 */
-#[rustfmt::skip]
-const SUBSIDY_BY_MONTH_TABLE: [u64; 426] = [
-	44000000000, 41530469757, 39199543598, 36999442271, 34922823143, 32962755691, 31112698372, 29366476791, 27718263097, 26162556530, 24694165062, 23308188075, 22000000000, 20765234878, 19599771799, 18499721135, 17461411571, 16481377845, 15556349186, 14683238395, 13859131548, 13081278265, 12347082531, 11654094037, 11000000000,
-	10382617439, 9799885899, 9249860567, 8730705785, 8240688922, 7778174593, 7341619197, 6929565774, 6540639132, 6173541265, 5827047018, 5500000000, 5191308719, 4899942949, 4624930283, 4365352892, 4120344461, 3889087296, 3670809598, 3464782887, 3270319566, 3086770632, 2913523509, 2750000000, 2595654359,
-	2449971474, 2312465141, 2182676446, 2060172230, 1944543648, 1835404799, 1732391443, 1635159783, 1543385316, 1456761754, 1375000000, 1297827179, 1224985737, 1156232570, 1091338223, 1030086115, 972271824, 917702399, 866195721, 817579891, 771692658, 728380877, 687500000, 648913589, 612492868,
-	578116285, 545669111, 515043057, 486135912, 458851199, 433097860, 408789945, 385846329, 364190438, 343750000, 324456794, 306246434, 289058142, 272834555, 257521528, 243067956, 229425599, 216548930, 204394972, 192923164, 182095219, 171875000, 162228397, 153123217, 144529071,
-	136417277, 128760764, 121533978, 114712799, 108274465, 102197486, 96461582, 91047609, 85937500, 81114198, 76561608, 72264535, 68208638, 64380382, 60766989, 57356399, 54137232, 51098743, 48230791, 45523804, 42968750, 40557099, 38280804, 36132267, 34104319,
-	32190191, 30383494, 28678199, 27068616, 25549371, 24115395, 22761902, 21484375, 20278549, 19140402, 18066133, 17052159, 16095095, 15191747, 14339099, 13534308, 12774685, 12057697, 11380951, 10742187, 10139274, 9570201, 9033066, 8526079, 8047547,
-	7595873, 7169549, 6767154, 6387342, 6028848, 5690475, 5371093, 5069637, 4785100, 4516533, 4263039, 4023773, 3797936, 3584774, 3383577, 3193671, 3014424, 2845237, 2685546, 2534818, 2392550, 2258266, 2131519, 2011886, 1898968,
-	1792387, 1691788, 1596835, 1507212, 1422618, 1342773, 1267409, 1196275, 1129133, 1065759, 1005943, 949484, 896193, 845894, 798417, 753606, 711309, 671386, 633704, 598137, 564566, 532879, 502971, 474742, 448096,
-	422947, 399208, 376803, 355654, 335693, 316852, 299068, 282283, 266439, 251485, 237371, 224048, 211473, 199604, 188401, 177827, 167846, 158426, 149534, 141141, 133219, 125742, 118685, 112024, 105736,
-	99802, 94200, 88913, 83923, 79213, 74767, 70570, 66609, 62871, 59342, 56012, 52868, 49901, 47100, 44456, 41961, 39606, 37383, 35285, 33304, 31435, 29671, 28006, 26434, 24950,
-	23550, 22228, 20980, 19803, 18691, 17642, 16652, 15717, 14835, 14003, 13217, 12475, 11775, 11114, 10490, 9901, 9345, 8821, 8326, 7858, 7417, 7001, 6608, 6237, 5887,
-	5557, 5245, 4950, 4672, 4410, 4163, 3929, 3708, 3500, 3304, 3118, 2943, 2778, 2622, 2475, 2336, 2205, 2081, 1964, 1854, 1750, 1652, 1559, 1471, 1389,
-	1311, 1237, 1168, 1102, 1040, 982, 927, 875, 826, 779, 735, 694, 655, 618, 584, 551, 520, 491, 463, 437, 413, 389, 367, 347, 327,
-	309, 292, 275, 260, 245, 231, 218, 206, 194, 183, 173, 163, 154, 146, 137, 130, 122, 115, 109, 103, 97, 91, 86, 81, 77,
-	73, 68, 65, 61, 57, 54, 51, 48, 45, 43, 40, 38, 36, 34, 32, 30, 28, 27, 25, 24, 22, 21, 20, 19, 18,
-	17, 16, 15, 14, 13, 12, 12, 11, 10, 10, 9, 9, 8, 8, 7, 7, 6, 6, 6, 5, 5, 5, 4, 4, 4,
-	4, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-	0,
-];
+const DEFLATIONARY_PHASE_INITIAL_SUBSIDY: u64 = 5_388_033_310;
+
+const SUBSIDY_BY_MONTH_TABLE: [u64; SUBSIDY_BY_MONTH_TABLE_SIZE] = subsidy_by_month_table();
+
+const fn subsidy_by_month_table() -> [u64; SUBSIDY_BY_MONTH_TABLE_SIZE] {
+    let mut table = [0; SUBSIDY_BY_MONTH_TABLE_SIZE];
+    let mut reward = DEFLATIONARY_PHASE_INITIAL_SUBSIDY;
+    let mut month = 0;
+    while month < SUBSIDY_BY_MONTH_TABLE_SIZE {
+        table[month] = reward;
+        month += 1;
+        if month % 12 == 0 {
+            reward = reward * 9 / 10;
+        }
+    }
+    table
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::MAINNET_PARAMS;
+    use crate::params::{DEVNET_PARAMS, MAINNET_PARAMS, TESTNET_PARAMS};
     use kaspa_consensus_core::{
         config::params::{ForkActivation, Params, SIMNET_PARAMS},
-        constants::SOMPI_PER_KASPA,
+        constants::{MAX_SOMPI, SOMPI_PER_KASPA},
         network::{NetworkId, NetworkType},
         tx::scriptvec,
     };
@@ -325,9 +396,60 @@ mod tests {
 
         let delta = total_high_bps_rewards as i64 - total_rewards as i64;
 
-        println!("Total rewards: {} sompi => {} KAS", total_rewards, total_rewards / SOMPI_PER_KASPA);
-        println!("Total high bps rewards: {} sompi => {} KAS", total_high_bps_rewards, total_high_bps_rewards / SOMPI_PER_KASPA);
-        println!("Delta: {} sompi => {} KAS", delta, delta / SOMPI_PER_KASPA as i64);
+        println!("Total rewards: {} sompi => {} DAH", total_rewards, total_rewards / SOMPI_PER_KASPA);
+        println!("Total high bps rewards: {} sompi => {} DAH", total_high_bps_rewards, total_high_bps_rewards / SOMPI_PER_KASPA);
+        println!("Delta: {} sompi => {} DAH", delta, delta / SOMPI_PER_KASPA as i64);
+    }
+
+    /// The launch phase pays 19% of the supply in one minute of blocks, and the whole schedule stays
+    /// 6,660,000 coins under 21 billion: the room for blocks found at the same moment around a step in the
+    /// reward, which all get the higher one. It covers every yearly step in full and one block beside
+    /// the end of the launch phase (see the comment on the table).
+    #[test]
+    fn schedule_leaves_room_under_the_cap() {
+        const ROOM: u64 = 6_660_000 * SOMPI_PER_KASPA;
+        const NINETEEN_PERCENT: u64 = MAX_SOMPI / 100 * 19;
+        const LAUNCH_BLOCKS_COVERED: u64 = 1;
+        for network_id in NetworkId::iter() {
+            let params: Params = network_id.into();
+            let cbm = create_manager(&params);
+            let bps = cbm.bps().after();
+
+            let (launch_blocks, launch_reward) = (params.deflationary_phase_daa_score, params.pre_deflationary_phase_base_subsidy);
+            assert_eq!(launch_blocks, 60 * bps, "{network_id}: one minute of blocks");
+            let launch = launch_blocks * launch_reward;
+            assert_eq!(launch, NINETEEN_PERCENT, "{network_id}: the launch phase pays {launch}");
+
+            let table: u64 = cbm.subsidy_by_month_table_after.iter().map(|per_block| per_block * bps * SECONDS_PER_MONTH).sum();
+            let paid = launch + table;
+            assert!(paid <= MAX_SOMPI - ROOM, "{network_id}: the schedule pays {paid}");
+            // One more sompi a block through one year is about 3.2 coins: the schedule cannot be relied
+            // on to land closer to the room than a step or two of that
+            assert!(
+                paid > MAX_SOMPI - ROOM - 7 * SOMPI_PER_KASPA,
+                "{network_id}: the table starts at the largest reward that leaves the room"
+            );
+            let widest = 2 * params.ghostdag_k() as u64;
+            assert!(
+                LAUNCH_BLOCKS_COVERED * launch_reward + widest * cbm.subsidy_by_month_table_after[0] <= ROOM,
+                "{network_id}: the room covers one block beside the end of the launch phase, and the widest the DAG can be at the yearly steps"
+            );
+
+            // The reward as the blocks go by
+            assert_eq!(cbm.calc_block_subsidy(1), launch_reward);
+            assert_eq!(cbm.calc_block_subsidy(launch_blocks - 1), launch_reward);
+            assert_eq!(cbm.calc_block_subsidy(launch_blocks), cbm.subsidy_by_month_table_after[0]);
+            assert_eq!(cbm.calc_block_subsidy(launch_blocks + 12 * SECONDS_PER_MONTH * bps - 1), cbm.subsidy_by_month_table_after[0]);
+            assert_eq!(cbm.calc_block_subsidy(launch_blocks + 12 * SECONDS_PER_MONTH * bps), cbm.subsidy_by_month_table_after[12]);
+            assert_eq!(launch_reward, 665_000_000_000_000, "6,650,000 coins a block");
+            assert_eq!(cbm.subsidy_by_month_table_after[0], 538_803_331, "5.38803331 coins a block");
+            assert_eq!(cbm.subsidy_by_month_table_after[11], 538_803_331, "the same all year");
+            assert_eq!(cbm.subsidy_by_month_table_after[12], 484_922_998, "10% less from the second year");
+            assert_eq!(cbm.subsidy_by_month_table_after[24], 436_430_699, "and 10% less again from the third");
+            assert_eq!(cbm.subsidy_by_month_table_after[197 * 12 - 1], 1, "the 197th year still pays");
+            assert_eq!(cbm.subsidy_by_month_table_after[197 * 12], 0, "nothing after it");
+            assert_eq!(*cbm.subsidy_by_month_table_after.last().unwrap(), 0, "blocks past the table get nothing");
+        }
     }
 
     #[test]
@@ -425,10 +547,11 @@ mod tests {
 
     #[test]
     fn subsidy_test() {
-        const PRE_DEFLATIONARY_PHASE_BASE_SUBSIDY: u64 = 50000000000;
-        const DEFLATIONARY_PHASE_INITIAL_SUBSIDY: u64 = 44000000000;
+        // Per second: the launch phase's reward, and the first entry of the yearly table
+        const PRE_DEFLATIONARY_PHASE_BASE_SUBSIDY: u64 = 6_650_000_000_000_000;
+        const DEFLATIONARY_PHASE_INITIAL_SUBSIDY: u64 = 5388033310;
         const SECONDS_PER_MONTH: u64 = 2629800;
-        const SECONDS_PER_HALVING: u64 = SECONDS_PER_MONTH * 12;
+        const SECONDS_PER_YEAR: u64 = SECONDS_PER_MONTH * 12;
 
         for network_id in NetworkId::iter() {
             let mut params: Params = network_id.into();
@@ -440,8 +563,10 @@ mod tests {
             let bps = params.bps_history().before();
 
             let pre_deflationary_phase_base_subsidy = PRE_DEFLATIONARY_PHASE_BASE_SUBSIDY / bps;
-            let deflationary_phase_initial_subsidy = DEFLATIONARY_PHASE_INITIAL_SUBSIDY / bps;
-            let blocks_per_halving = SECONDS_PER_HALVING * bps;
+            // The per-second reward after the given number of yearly 10% cuts, as paid per block
+            let cut = |years: u32| (0..years).fold(DEFLATIONARY_PHASE_INITIAL_SUBSIDY, |reward, _| reward * 9 / 10).div_ceil(bps);
+            let deflationary_phase_initial_subsidy = cut(0);
+            let blocks_per_year = SECONDS_PER_YEAR * bps;
 
             struct Test {
                 name: &'static str,
@@ -465,33 +590,33 @@ mod tests {
                     expected: deflationary_phase_initial_subsidy,
                 },
                 Test {
-                    name: "after one halving",
-                    daa_score: params.deflationary_phase_daa_score + blocks_per_halving,
-                    expected: deflationary_phase_initial_subsidy / 2,
+                    name: "after one yearly cut",
+                    daa_score: params.deflationary_phase_daa_score + blocks_per_year,
+                    expected: cut(1),
                 },
                 Test {
-                    name: "after 2 halvings",
-                    daa_score: params.deflationary_phase_daa_score + 2 * blocks_per_halving,
-                    expected: deflationary_phase_initial_subsidy / 4,
+                    name: "after 2 yearly cuts",
+                    daa_score: params.deflationary_phase_daa_score + 2 * blocks_per_year,
+                    expected: cut(2),
                 },
                 Test {
-                    name: "after 5 halvings",
-                    daa_score: params.deflationary_phase_daa_score + 5 * blocks_per_halving,
-                    expected: deflationary_phase_initial_subsidy / 32,
+                    name: "after 5 yearly cuts",
+                    daa_score: params.deflationary_phase_daa_score + 5 * blocks_per_year,
+                    expected: cut(5),
                 },
                 Test {
-                    name: "after 32 halvings",
-                    daa_score: params.deflationary_phase_daa_score + 32 * blocks_per_halving,
-                    expected: (DEFLATIONARY_PHASE_INITIAL_SUBSIDY / 2_u64.pow(32)).div_ceil(bps),
+                    name: "after 32 yearly cuts",
+                    daa_score: params.deflationary_phase_daa_score + 32 * blocks_per_year,
+                    expected: cut(32),
                 },
                 Test {
                     name: "just before subsidy depleted",
-                    daa_score: params.deflationary_phase_daa_score + 35 * blocks_per_halving,
+                    daa_score: params.deflationary_phase_daa_score + 196 * blocks_per_year,
                     expected: 1,
                 },
                 Test {
                     name: "after subsidy depleted",
-                    daa_score: params.deflationary_phase_daa_score + 36 * blocks_per_halving,
+                    daa_score: params.deflationary_phase_daa_score + 197 * blocks_per_year,
                     expected: 0,
                 },
             ];
@@ -557,6 +682,89 @@ mod tests {
         assert_eq!(expected_data, deserialized_data);
     }
 
+    /// A miner cannot name the script version of shielded pool records: the coinbase of any block
+    /// merging its block would have to pay to it, and no transaction may.
+    #[test]
+    fn reserved_script_version_in_payload_test() {
+        let cbm = create_manager(&MAINNET_PARAMS);
+        let data = |version| CoinbaseData {
+            blue_score: 56,
+            subsidy: 44000000000,
+            miner_data: MinerData { script_public_key: ScriptPublicKey::new(version, scriptvec![33, 255]), extra_data: &[] as &[u8] },
+        };
+        let is_reserved = |err| matches!(err, CoinbaseError::PayloadScriptPublicKeyReservedVersion(u16::MAX));
+
+        assert!(cbm.serialize_coinbase_payload(&data(u16::MAX)).is_err_and(is_reserved));
+        let payload = cbm.serialize_coinbase_payload(&data(0)).unwrap();
+        assert!(cbm.modify_coinbase_payload(payload.clone(), &data(u16::MAX).miner_data).is_err_and(is_reserved));
+
+        // What a miner building the bytes by hand would send
+        let mut forged = payload;
+        forged[16..18].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(cbm.deserialize_coinbase_payload(&forged).is_err_and(is_reserved));
+        forged[16..18].copy_from_slice(&(u16::MAX - 1).to_le_bytes());
+        assert!(cbm.deserialize_coinbase_payload(&forged).is_ok());
+    }
+
+    /// On the networks people use a block names a shielded address for its reward and nothing else
+    #[test]
+    fn a_reward_is_paid_to_a_shielded_address() {
+        let params = &MAINNET_PARAMS;
+        assert!(!params.public_rewards && !DEVNET_PARAMS.public_rewards && !TESTNET_PARAMS.public_rewards);
+        let cbm = CoinbaseManager::new(
+            params.coinbase_payload_script_public_key_max_len,
+            params.max_coinbase_payload_len,
+            params.deflationary_phase_daa_score,
+            params.pre_deflationary_phase_base_subsidy,
+            params.bps_history(),
+            params.public_rewards,
+            params.untagged_blocks_activation,
+        );
+        let private = dahba_shielded::reward::template_only_script();
+        let public = ScriptPublicKey::new(0, scriptvec![33, 255]);
+        let not_an_address = kaspa_consensus_core::shielded::reward_script(&[0xff; 43]);
+        let too_short = ScriptPublicKey::new(SHIELDED_REWARD_SPK_VERSION, ScriptVec::from_slice(&private.script()[1..]));
+        let data = |script_public_key: &ScriptPublicKey| CoinbaseData {
+            blue_score: 56,
+            subsidy: 44000000000,
+            miner_data: MinerData { script_public_key: script_public_key.clone(), extra_data: &[] as &[u8] },
+        };
+
+        assert_eq!(cbm.check_miner_script(&private), Ok(()));
+        assert_eq!(cbm.check_miner_script(&public), Err(CoinbaseError::PayloadPublicReward));
+        assert_eq!(cbm.check_miner_script(&not_an_address), Err(CoinbaseError::PayloadBadRewardAddress));
+        assert_eq!(cbm.check_miner_script(&too_short), Err(CoinbaseError::PayloadBadRewardAddress));
+
+        // A template is not changed to name a script no block may name
+        let payload = cbm.serialize_coinbase_payload(&data(&private)).unwrap();
+        assert_eq!(cbm.deserialize_coinbase_payload(&payload).unwrap().miner_data.script_public_key, private);
+        assert_eq!(cbm.modify_coinbase_payload(payload.clone(), &data(&public).miner_data), Err(CoinbaseError::PayloadPublicReward));
+        assert_eq!(
+            cbm.modify_coinbase_payload(payload.clone(), &data(&not_an_address).miner_data),
+            Err(CoinbaseError::PayloadBadRewardAddress)
+        );
+
+        // The reward of a merged block is an output carrying the script that block named
+        let mut ghostdag_data = GhostdagData::default();
+        let merged = kaspa_hashes::Hash::from_bytes([3; 32]);
+        ghostdag_data.mergeset_blues = std::sync::Arc::new(vec![merged]);
+        let mut mergeset_rewards = BlockHashMap::default();
+        mergeset_rewards.insert(merged, BlockRewardData::new(700, 5, private.clone()));
+        let template = cbm
+            .expected_coinbase_transaction(100, data(&private).miner_data, &ghostdag_data, &mergeset_rewards, &Default::default())
+            .unwrap();
+        assert_eq!(template.tx.outputs.len(), 1);
+        assert_eq!((template.tx.outputs[0].value, &template.tx.outputs[0].script_public_key), (705, &private));
+
+        // Where a network allows public rewards, both kinds pass and a bad address still does not
+        let permissive = create_manager(&SIMNET_PARAMS);
+        let simnet = &SIMNET_PARAMS;
+        assert!(simnet.public_rewards);
+        assert_eq!(permissive.check_miner_script(&public), Ok(()));
+        assert_eq!(permissive.check_miner_script(&private), Ok(()));
+        assert_eq!(permissive.check_miner_script(&not_an_address), Err(CoinbaseError::PayloadBadRewardAddress));
+    }
+
     #[test]
     fn modify_payload_test() {
         let cbm = create_manager(&MAINNET_PARAMS);
@@ -603,6 +811,20 @@ mod tests {
         assert_eq!(tx.tx.version, constants::TX_VERSION_TOCCATA);
     }
 
+    /// No block carries a tag after its reward script, on any network, from the first block
+    #[test]
+    fn blocks_carry_no_tag() {
+        let tag = b"2.1.0/RK-Stratum/somepool";
+        for params in [&MAINNET_PARAMS, &TESTNET_PARAMS, &DEVNET_PARAMS, &SIMNET_PARAMS] {
+            let cbm = create_manager(params);
+            for daa_score in [0, 1, 100_000, u64::MAX] {
+                assert_eq!(cbm.check_untagged(daa_score, b"2.1.0/"), Err(CoinbaseError::PayloadTagged(6)));
+                assert_eq!(cbm.check_untagged(daa_score, tag), Err(CoinbaseError::PayloadTagged(tag.len())));
+                assert_eq!(cbm.check_untagged(daa_score, &[]), Ok(()));
+            }
+        }
+    }
+
     fn create_manager(params: &Params) -> CoinbaseManager {
         CoinbaseManager::new(
             params.coinbase_payload_script_public_key_max_len,
@@ -610,11 +832,14 @@ mod tests {
             params.deflationary_phase_daa_score,
             params.pre_deflationary_phase_base_subsidy,
             params.bps_history(),
+            // These tests are about payload bytes and amounts, with the public scripts they came with
+            true,
+            params.untagged_blocks_activation,
         )
     }
 
     /// Return a CoinbaseManager with legacy golang 1 BPS properties
     fn create_legacy_manager() -> CoinbaseManager {
-        CoinbaseManager::new(150, 204, 15778800 - 259200, 50000000000, ForkedParam::new_const(1))
+        CoinbaseManager::new(150, 204, 15778800 - 259200, 50000000000, ForkedParam::new_const(1), true, ForkActivation::never())
     }
 }

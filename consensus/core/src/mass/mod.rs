@@ -8,7 +8,8 @@ pub use units::{
 use crate::{
     config::params::Params,
     constants::TRANSIENT_BYTE_TO_MASS_FACTOR,
-    mass::units::GRAMS_PER_SIGOP_COUNT_UNIT,
+    mass::units::{GRAMS_PER_SHIELDED_ACTION, GRAMS_PER_SIGOP_COUNT_UNIT},
+    shielded::{coin_bundle, declared_actions},
     subnets::SUBNETWORK_ID_SIZE,
     tx::{ComputeCommit, ScriptPublicKey, Transaction, TransactionInput, TransactionOutput, UtxoEntry, VerifiableTransaction},
 };
@@ -363,7 +364,11 @@ impl MassCalculator {
             total_sigops * GRAMS_PER_SIGOP_COUNT_UNIT
         };
 
-        let compute_mass = compute_mass_for_size + total_script_public_key_mass + script_mass;
+        // Priced by the declared action count, of every bundle where the payload is a list. A payload
+        // that does not match its counts is rejected by validation in isolation.
+        let shielded_mass = declared_actions(tx) * GRAMS_PER_SHIELDED_ACTION;
+
+        let compute_mass = compute_mass_for_size + total_script_public_key_mass + script_mass + shielded_mass;
         let transient_mass = size * TRANSIENT_BYTE_TO_MASS_FACTOR;
 
         NonContextualMasses::new(compute_mass, transient_mass)
@@ -376,14 +381,24 @@ impl MassCalculator {
     ///
     /// Otherwise this function should never fail.
     pub fn calc_contextual_masses(&self, tx: &impl VerifiableTransaction) -> Option<ContextualMasses> {
-        calc_storage_mass(
-            tx.is_coinbase(),
-            tx.populated_inputs().map(|(_, entry)| entry.into()),
-            tx.outputs().iter().map(|out| out.into()),
-            self.storage_mass_parameter,
-        )
-        .map(ContextualMasses::new)
+        let inputs = tx.populated_inputs().map(|(_, entry)| entry.into());
+        let outputs = tx.outputs().iter().map(|out| out.into());
+        let storage_mass = match unshielded_amount(tx.tx()) {
+            // Value leaving the shielded pool funds the outputs just like an input does
+            Some(amount) => {
+                let inputs: Vec<UtxoCell> = inputs.chain(std::iter::once(UtxoCell { plurality: 1, amount })).collect();
+                calc_storage_mass(tx.is_coinbase(), inputs.into_iter(), outputs, self.storage_mass_parameter)
+            }
+            None => calc_storage_mass(tx.is_coinbase(), inputs, outputs, self.storage_mass_parameter),
+        };
+        storage_mass.map(ContextualMasses::new)
     }
+}
+
+/// The amount a shielded transaction takes out of the coin's pool, if any
+fn unshielded_amount(tx: &Transaction) -> Option<u64> {
+    let unshielded = coin_bundle(tx).ok()??.unshielded();
+    (unshielded > 0).then_some(unshielded)
 }
 
 /// Calculates the storage mass (KIP-0009) for a given set of inputs and outputs.
@@ -488,10 +503,12 @@ pub fn calc_storage_mass(
     };
 
     if relaxed_formula_path {
-        // Each input i contributes C · p(i)^2 / amount(i)
+        // Each input i contributes C · p(i)^2 / amount(i). An entry that holds no coins is none a
+        // transaction may spend (only records of the shielded pools hold none), and there is no mass
+        // to give it: incomputable, whoever asks.
         let harmonic_ins = inputs
-            .map(|UtxoCell { plurality, amount }| storm_param * plurality * plurality / amount) // we assume no overflow (see verify_utxo_plurality_limits)
-            .fold(0u64, |total, current| total.saturating_add(current));
+            .map(|UtxoCell { plurality, amount }| (storm_param * plurality * plurality).checked_div(amount)) // we assume no overflow (see verify_utxo_plurality_limits)
+            .try_fold(0u64, |total, current| Some(total.saturating_add(current?)))?;
 
         // max(0, harmonic_outs - harmonic_ins)
         return Some(harmonic_outs.saturating_sub(harmonic_ins));
@@ -501,6 +518,11 @@ pub fn calc_storage_mass(
     // (ins_plurality, sum_ins) =>  (Σ plurality, Σ amounts)
     let (ins_plurality, sum_ins) =
         inputs.fold((0u64, 0u64), |(acc_plur, acc_amt), UtxoCell { plurality, amount }| (acc_plur + plurality, acc_amt + amount));
+
+    // A shielded transaction can have no inputs at all, transparent or unshielded
+    if ins_plurality == 0 {
+        return Some(harmonic_outs);
+    }
 
     // mean_ins = (Σ amounts) / (Σ plurality)
     let mean_ins = (sum_ins / ins_plurality).max(1);
@@ -804,6 +826,30 @@ mod tests {
         tx.tx.outputs[0].value = 50;
         let storage_mass = MassCalculator::new(0, 0, storage_mass_parameter).calc_contextual_masses(&tx.as_verifiable()).unwrap();
         assert_eq!(storage_mass, 5000000000);
+    }
+
+    /// An entry that holds no coins has no storage mass to give: the answer is "incomputable", in
+    /// every shape of transaction, and never a division by zero. (Records of the shielded pools sit in
+    /// the UTXO set and hold none; a transaction naming one as its input is refused, and must be
+    /// refused without the node falling over the arithmetic.)
+    #[test]
+    fn storage_mass_of_an_input_without_coins() {
+        let calculator = MassCalculator::new(0, 0, STORAGE_MASS_PARAMETER);
+        let shapes: [(&[u64], &[u64]); 6] = [
+            (&[0], &[]),            // one input, no outputs
+            (&[0], &[50]),          // one input, one output
+            (&[0], &[50, 60, 70]),  // one input, many outputs
+            (&[0, 100], &[50, 60]), // two and two
+            (&[100, 0], &[50]),     // one output
+            (&[0, 0], &[50, 60]),
+        ];
+        for (ins, outs) in shapes {
+            let tx = generate_tx_from_amounts(ins, outs);
+            assert_eq!(calculator.calc_contextual_masses(&tx.as_verifiable()), None, "{ins:?} -> {outs:?}");
+        }
+        // Three inputs and more do not go through the division, with or without coins
+        let tx = generate_tx_from_amounts(&[0, 0, 0], &[50, 60]);
+        assert!(calculator.calc_contextual_masses(&tx.as_verifiable()).is_some());
     }
 
     fn generate_tx_from_amounts(ins: &[u64], outs: &[u64]) -> MutableTransaction<Transaction> {

@@ -1,0 +1,128 @@
+/* The wallet as a browser extension. The web wallet's style sheets do the work (a popup and a
+   side panel are as narrow as a phone); this adds the popup's size and the extension's own
+   few controls. */
+
+/* A popup is as large as its page says, so the page says it */
+html[data-surface="popup"],
+html[data-surface="popup"] body,
+html[data-surface="popup"] #root {
+  width: 380px;
+  height: 600px;
+}
+
+/* The two small buttons: where the wallet opens */
+.tools {
+  display: flex;
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.tools button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+}
+
+.tools button:hover {
+  color: var(--text);
+  background: var(--panel);
+}
+
+.tools svg {
+  width: 17px;
+  height: 17px;
+}
+
+@media (max-width: 700px) {
+  /* They sit at the top right; what the network is doing moves left of them */
+  .tools {
+    position: fixed;
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    right: 8px;
+    padding: 0;
+  }
+
+  .sidebar:has(.tools) .status {
+    right: 82px;
+  }
+}
+
+/* The window that asks before a website gets anything: the site's name under the title, what it
+   gets as rows, and the two answers side by side */
+html[data-surface="approve"],
+html[data-surface="approve"] body,
+html[data-surface="approve"] #root {
+  height: 100%;
+}
+
+.hero .site {
+  margin: 0;
+  color: var(--gold);
+  font-size: 17px;
+  font-weight: 650;
+  word-break: break-all;
+}
+
+.foot.two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.foot.two .note {
+  grid-column: 1 / -1;
+}
+
+/* The address is on its way */
+.asks .bar.wait {
+  width: 96px;
+}
+
+/* What something a site asked for costs, line by line, the sum last: lower rows than a
+   setting's, and a smaller head, so that all of it is on the screen without scrolling */
+.hero.low {
+  gap: 6px;
+  padding-bottom: 0;
+}
+
+.hero.low img {
+  width: 48px;
+  height: 48px;
+}
+
+.hero.low h1 {
+  font-size: 22px;
+}
+
+.asks.costs .item {
+  min-height: 42px;
+  padding: 6px 4px;
+}
+
+.asks.costs .item .name {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.asks.costs .item b {
+  text-align: right;
+}
+
+.asks.costs .item .sub {
+  display: block;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+
+.asks.costs .item.sum .name,
+.asks.costs .item.sum b {
+  color: var(--text);
+  font-weight: 700;
+}

@@ -11,6 +11,7 @@ use blake2b_simd::Params;
 use kaspa_consensus_core::hashing::sighash::SigHashReusedValues;
 use kaspa_consensus_core::hashing::sighash_type::SigHashType;
 use kaspa_consensus_core::mass::ScriptUnits;
+use kaspa_consensus_core::shielded::token_pool_balance;
 use kaspa_consensus_core::tx::VerifiableTransaction;
 use kaspa_hashes::Hash;
 use kaspa_hashes::ZERO_HASH;
@@ -1502,13 +1503,83 @@ opcode_list! {
     opcode OpUnknown244<0xf4, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown245<0xf5, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown246<0xf6, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown247<0xf7, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown248<0xf8, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown249<0xf9, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    // Takes a, b and c and gives back a*b/c: the whole part, then on top the remainder. The product is
+    // kept in 128 bits, so two amounts can be multiplied (a token's pool holds x*y steady, and both
+    // sides run to 17 digits). None of the three may be negative, c may not be zero, and a whole part
+    // past 64 bits fails like any number too big. It came with token pools and is invalid until they
+    // are on, as it was while it had no meaning.
+    opcode OpMulDivMod<0xf7, 1>(self, vm) {
+        if !vm.ctx.token_pools {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let [a, b, c]: [i64; 3] = vm.dstack.pop_items()?;
+        if a < 0 || b < 0 || c <= 0 {
+            return Err(TxScriptError::InvalidState("OpMulDivMod takes no negative number and divides by no zero".to_string()));
+        }
+        let (product, divisor) = (i128::from(a) * i128::from(b), i128::from(c));
+        let quotient = i64::try_from(product / divisor)
+            .map_err(|_| TxScriptError::NumberTooBig("Quotient exceeds 64-bit signed integer range".to_string()))?;
+        // Smaller than the divisor, which fits
+        let remainder = i64::try_from(product % divisor)
+            .map_err(|_| TxScriptError::NumberTooBig("Remainder exceeds 64-bit signed integer range".to_string()))?;
+        vm.dstack.push_item(quotient)?;
+        vm.dstack.push_item(remainder)?;
+        Ok(())
+    }
+    // Takes a token's name (its covenant id) and gives back how much of that token leaves its shielded
+    // pool in this transaction: negative when the transaction pays the token into the pool, zero when
+    // it does not move that pool. A token's script reads this to keep its public side in step with
+    // the pool. Until token pools are on, the opcode is invalid as it was while it had no meaning.
+    opcode OpCovPoolBalance<0xf8, 1>(self, vm) {
+        if !vm.ctx.token_pools {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        match vm.script_source {
+            ScriptSource::TxInput{tx, ..} => {
+                let [pool]: [Hash; 1] = vm.dstack.pop_items()?;
+                push_number(token_pool_balance(tx.tx(), pool), vm)
+            },
+            _ => Err(TxScriptError::InvalidSource("OpCovPoolBalance only applies to transaction inputs".to_string()))
+        }
+    }
+    // The lattice quantum-safe signature check (ML-DSA-44, FIPS 204). Like OpCheckSig: the signature is
+    // followed by its signature hash type, and an empty signature is false. See `quantum.rs`.
+    opcode OpCheckSigMlDsa<0xf9, 1>(self, vm) {
+        let [mut sig, key] = vm.dstack.pop_raw()?;
+        match sig.pop() {
+            Some(typ) => {
+                let hash_type = SigHashType::from_u8(typ).map_err(|e| TxScriptError::InvalidSigHashType(typ))?;
+                let valid = vm.check_quantum_safe_signature(crate::quantum::Scheme::MlDsa, hash_type, key.as_slice(), sig.as_slice())?;
+                vm.dstack.push_item(valid)?;
+                Ok(())
+            }
+            None => {
+                vm.dstack.push_item(false)?;
+                Ok(())
+            }
+        }
+    }
 
     opcode OpSmallInteger<0xfa, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpPubKeys<0xfb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown252<0xfc, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    // The hash-based quantum-safe signature check (SLH-DSA-SHA2-128s, FIPS 205). Like OpCheckSig:
+    // the signature is followed by its signature hash type, and an empty signature is false. See
+    // `quantum.rs`.
+    opcode OpCheckSigSlhDsa<0xfc, 1>(self, vm) {
+        let [mut sig, key] = vm.dstack.pop_raw()?;
+        match sig.pop() {
+            Some(typ) => {
+                let hash_type = SigHashType::from_u8(typ).map_err(|e| TxScriptError::InvalidSigHashType(typ))?;
+                let valid = vm.check_quantum_safe_signature(crate::quantum::Scheme::SlhDsa, hash_type, key.as_slice(), sig.as_slice())?;
+                vm.dstack.push_item(valid)?;
+                Ok(())
+            }
+            None => {
+                vm.dstack.push_item(false)?;
+                Ok(())
+            }
+        }
+    }
     opcode OpPubKeyHash<0xfd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpPubKey<0xfe, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpInvalidOpCode<0xff, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1675,9 +1746,9 @@ mod test {
             opcodes::OpUnknown244::empty().expect("Should accept empty"),
             opcodes::OpUnknown245::empty().expect("Should accept empty"),
             opcodes::OpUnknown246::empty().expect("Should accept empty"),
-            opcodes::OpUnknown247::empty().expect("Should accept empty"),
-            opcodes::OpUnknown248::empty().expect("Should accept empty"),
-            opcodes::OpUnknown249::empty().expect("Should accept empty"),
+            // Not opcodes until token pools are switched on for the engine, which nothing here does
+            opcodes::OpMulDivMod::empty().expect("Should accept empty"),
+            opcodes::OpCovPoolBalance::empty().expect("Should accept empty"),
         ];
 
         let cache = Cache::new(10_000);
@@ -4351,6 +4422,136 @@ mod test {
                 Default::default(),
             );
             vm.execute()
+        }
+
+        /// `OpMulDivMod`: `a * b / c` with the product in 128 bits, the whole part and what is left
+        /// over. Not an opcode until token pools are on.
+        #[test]
+        fn mul_div_mod() {
+            let run = |script: Vec<u8>, token_pools: bool| {
+                let (tx, mut entries) = base_transaction(0);
+                entries[0].script_public_key = ScriptPublicKey::new(0, script.into());
+                let populated_tx = PopulatedTransaction::new(&tx, entries);
+                let sig_cache = Cache::new(10_000);
+                let reused_values = SigHashReusedValuesUnsync::new();
+                let ctx = EngineContext::new(&sig_cache).with_reused(&reused_values).with_token_pools(token_pools);
+                let mut vm = TxScriptEngine::from_transaction_input(
+                    &populated_tx,
+                    &populated_tx.tx.inputs[0],
+                    0,
+                    &populated_tx.entries[0],
+                    ctx,
+                    Default::default(),
+                );
+                vm.execute()
+            };
+            // [a b c] -> [whole part, remainder]: the remainder is compared first, then the whole part
+            let gives = |a: i64, b: i64, c: i64, quotient: i64, remainder: i64| {
+                script(|sb| {
+                    sb.add_i64(a)?
+                        .add_i64(b)?
+                        .add_i64(c)?
+                        .add_op(codes::OpMulDivMod)?
+                        .add_i64(remainder)?
+                        .add_op(codes::OpNumEqualVerify)?
+                        .add_i64(quotient)?
+                        .add_op(codes::OpNumEqual)
+                })
+            };
+            let fails = |a: i64, b: i64, c: i64| {
+                script(|sb| {
+                    sb.add_i64(a)?.add_i64(b)?.add_i64(c)?.add_op(codes::OpMulDivMod)?.add_op(codes::Op2Drop)?.add_op(codes::OpTrue)
+                })
+            };
+
+            run(gives(7, 5, 3, 11, 2), true).expect("35 / 3");
+            run(gives(0, 5, 3, 0, 0), true).expect("nothing times anything");
+            run(gives(6, 5, 3, 10, 0), true).expect("no remainder");
+            // A product far past 64 bits: a supply of a billion in 8 decimals against a hundred million coins
+            let (tokens, coins) = (100_000_000_000_000_000i64, 10_000_000_000_000_000i64);
+            run(gives(tokens, coins, coins + 1, 99_999_999_999_999_990, 10), true).expect("a product of 33 digits");
+            run(gives(i64::MAX, i64::MAX, i64::MAX, i64::MAX, 0), true).expect("the largest numbers");
+            assert_eq!(run(gives(7, 5, 3, 11, 1), true), Err(TxScriptError::VerifyError));
+            assert_eq!(run(gives(7, 5, 3, 12, 2), true), Err(TxScriptError::EvalFalse));
+            // A whole part past 64 bits, a zero divisor, and negative numbers fail
+            assert!(matches!(run(fails(i64::MAX, 2, 1), true), Err(TxScriptError::NumberTooBig(_))));
+            assert!(matches!(run(fails(7, 5, 0), true), Err(TxScriptError::InvalidState(_))));
+            for (a, b, c) in [(-7, 5, 3), (7, -5, 3), (7, 5, -3)] {
+                assert!(matches!(run(fails(a, b, c), true), Err(TxScriptError::InvalidState(_))));
+            }
+            // Off: invalid where it runs, as it was before it had a meaning
+            assert!(matches!(run(gives(7, 5, 3, 11, 2), false), Err(TxScriptError::InvalidOpcode(_))));
+        }
+
+        /// `OpCovPoolBalance`: how much of a token a transaction moves into or out of the token's
+        /// shielded pool, for a script of that token to rule on. Not an opcode until token pools are on.
+        #[test]
+        fn pool_balance_introspection() {
+            use kaspa_consensus_core::shielded::payload_size;
+            use kaspa_consensus_core::subnets::SUBNETWORK_ID_SHIELDED_POOLS;
+
+            let run = |tx: &Transaction, mut entries: Vec<UtxoEntry>, script: Vec<u8>, token_pools: bool| {
+                entries[0].script_public_key = ScriptPublicKey::new(0, script.into());
+                let populated_tx = PopulatedTransaction::new(tx, entries);
+                let sig_cache = Cache::new(10_000);
+                let reused_values = SigHashReusedValuesUnsync::new();
+                let ctx = EngineContext::new(&sig_cache).with_reused(&reused_values).with_token_pools(token_pools);
+                let mut vm = TxScriptEngine::from_transaction_input(
+                    &populated_tx,
+                    &populated_tx.tx.inputs[0],
+                    0,
+                    &populated_tx.entries[0],
+                    ctx,
+                    Default::default(),
+                );
+                vm.execute()
+            };
+            let balance_is = |pool: Hash, expected: i64| {
+                script(|sb| {
+                    sb.add_data(&pool.as_bytes())?.add_op(codes::OpCovPoolBalance)?.add_i64(expected)?.add_op(codes::OpNumEqual)
+                })
+            };
+
+            // A list of three bundles: for the coin's own pool and for two tokens. The opcode reads the
+            // layout alone, so the bundles are empty but for their action count and value balance.
+            let (token, other, absent) = (Hash::from_u64_word(1), Hash::from_u64_word(2), Hash::from_u64_word(3));
+            let mut payload = vec![3u8];
+            for (pool, value_balance) in [(ZERO_HASH, 900i64), (token, -70), (other, 5_000_000_000_000)] {
+                let mut bundle = vec![0u8; payload_size(1)];
+                bundle[0] = 1;
+                bundle[2..10].copy_from_slice(&value_balance.to_le_bytes());
+                payload.extend_from_slice(&pool.as_bytes());
+                payload.extend_from_slice(&bundle);
+            }
+            let (plain, entries) = base_transaction(0);
+            let mut tx = plain.clone();
+            (tx.subnetwork_id, tx.payload) = (SUBNETWORK_ID_SHIELDED_POOLS, payload);
+            tx.finalize();
+
+            // What leaves the pool is positive and what enters it negative
+            run(&tx, entries.clone(), balance_is(token, -70), true).expect("a token paid into its pool");
+            run(&tx, entries.clone(), balance_is(other, 5_000_000_000_000), true).expect("a token taken out of its pool");
+            assert_eq!(run(&tx, entries.clone(), balance_is(token, 70), true), Err(TxScriptError::EvalFalse));
+            // Zero for a token the transaction has no bundle for, and for the coin, which is no token
+            run(&tx, entries.clone(), balance_is(absent, 0), true).expect("a token with no bundle");
+            run(&tx, entries.clone(), balance_is(ZERO_HASH, 0), true).expect("the coin's own pool is not a token's");
+            // Zero in a transaction of any other kind
+            run(&plain, entries.clone(), balance_is(token, 0), true).expect("a transaction without bundles");
+            // The name is a covenant id, 32 bytes
+            let short = script(|sb| sb.add_data(&[1u8; 31])?.add_op(codes::OpCovPoolBalance));
+            assert!(run(&tx, entries.clone(), short, true).is_err());
+
+            // Off: invalid where it runs, as it was before it had a meaning, and nothing where it does not
+            assert!(matches!(run(&tx, entries.clone(), balance_is(token, -70), false), Err(TxScriptError::InvalidOpcode(_))));
+            let unexecuted = script(|sb| {
+                sb.add_op(codes::OpFalse)?
+                    .add_op(codes::OpIf)?
+                    .add_op(codes::OpCovPoolBalance)?
+                    .add_op(codes::OpEndIf)?
+                    .add_op(codes::OpTrue)
+            });
+            run(&tx, entries.clone(), unexecuted.clone(), false).expect("an opcode that does not run is not looked at");
+            run(&tx, entries, unexecuted, true).expect("an opcode that does not run is not looked at");
         }
 
         #[test]

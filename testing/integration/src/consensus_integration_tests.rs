@@ -29,12 +29,14 @@ use kaspa_consensus_core::blockstatus::BlockStatus;
 use kaspa_consensus_core::coinbase::MinerData;
 use kaspa_consensus_core::constants::{BLOCK_VERSION, SOMPI_PER_KASPA, TRANSIENT_BYTE_TO_MASS_FACTOR};
 use kaspa_consensus_core::errors::block::{BlockProcessResult, RuleError};
+use kaspa_consensus_core::errors::pruning::PruningImportError;
 use kaspa_consensus_core::errors::tx::TxRuleError;
 use kaspa_consensus_core::hashing;
 use kaspa_consensus_core::header::Header;
 use kaspa_consensus_core::mass::BlockMassLimits;
 use kaspa_consensus_core::merkle::calc_hash_merkle_root;
 use kaspa_consensus_core::mining_rules::MiningRules;
+use kaspa_consensus_core::pruning::PruningProofMetadata;
 use kaspa_consensus_core::sign::sign;
 use kaspa_consensus_core::subnets::{SUBNETWORK_ID_NATIVE, SubnetworkId};
 use kaspa_consensus_core::tx::{
@@ -61,12 +63,7 @@ use futures_util::future::try_join_all;
 use itertools::Itertools;
 use kaspa_consensus_core::hashing::sighash::calc_schnorr_signature_hash;
 use kaspa_consensus_core::muhash::MuHashExtensions;
-use kaspa_consensus_core::{
-    constants::TX_VERSION_TOCCATA,
-    hashing::sighash::SigHashReusedValuesUnsync,
-    mass::ComputeBudget,
-    tx::{PopulatedTransaction, TransactionId},
-};
+use kaspa_consensus_core::{constants::TX_VERSION_TOCCATA, mass::ComputeBudget};
 use kaspa_core::core::Core;
 use kaspa_core::signals::Shutdown;
 use kaspa_core::task::runtime::AsyncRuntime;
@@ -81,8 +78,6 @@ use kaspa_txscript::caches::TxScriptCacheCounters;
 use kaspa_txscript::opcodes::codes::{Op0, OpCat, OpChainblockSeqCommit, OpDrop, OpEqual, OpTrue, OpTxOutputSpk};
 use kaspa_txscript::script_builder::{ScriptBuilder, ScriptBuilderResult};
 use kaspa_txscript::{
-    EngineCtx, TxScriptEngine,
-    caches::Cache,
     opcodes::codes::OpZkPrecompile,
     pay_to_script_hash_signature_script,
     zk_precompiles::{tags::ZkTag, tests::helpers::load_stark_fields},
@@ -427,7 +422,7 @@ async fn block_window_test() {
 #[tokio::test]
 async fn header_in_isolation_validation_test() {
     init_allocator_with_default_settings();
-    let config = ConfigBuilder::new(MAINNET_PARAMS).edit_consensus_params(|p| p.skip_proof_of_work = true).build();
+    let config = ConfigBuilder::new(MAINNET_PARAMS).skip_proof_of_work().build();
     let consensus = TestConsensus::new(&config);
     let wait_handles = consensus.init();
     let block = consensus.build_header_only_block_with_parents(1.into(), vec![config.genesis.hash]);
@@ -553,6 +548,72 @@ async fn incest_test() {
         }
     }
 
+    consensus.shutdown(wait_handles);
+}
+
+/// A network's first blocks can be fixed (`Params::launch_chain`): a block with the blue score of
+/// one of them has to be that block. Nobody can then mine another chain from the genesis block,
+/// nor a block beside one of the first blocks.
+#[tokio::test]
+async fn launch_chain_test() {
+    init_allocator_with_default_settings();
+    let launch_chain: &'static [Hash] = Box::leak(Box::new([1.into(), 2.into(), 3.into()]));
+    let config =
+        ConfigBuilder::new(MAINNET_PARAMS).skip_proof_of_work().edit_consensus_params(|p| p.launch_chain = launch_chain).build();
+    let consensus = TestConsensus::new(&config);
+    let wait_handles = consensus.init();
+    let genesis = config.genesis.hash;
+
+    // The first two of the fixed blocks
+    consensus.add_header_only_block_with_parents(1.into(), vec![genesis]).await.unwrap();
+    consensus.add_header_only_block_with_parents(2.into(), vec![1.into()]).await.unwrap();
+
+    // Other blocks in their places, and in the place of the third: another first block, a block
+    // beside the second, and a third block that is not the fixed one
+    for (hash, parent, blue_score) in [(11, genesis, 1), (12, 1.into(), 2), (13, 2.into(), 3)] {
+        let hash: Hash = hash.into();
+        let BlockValidationFutures { block_task, virtual_state_task } =
+            consensus.validate_and_insert_block(consensus.build_header_only_block_with_parents(hash, vec![parent]).to_immutable());
+        assert_match!(virtual_state_task.await, Err(RuleError::NotOnLaunchChain(turned_down, score)) if turned_down == hash && score == blue_score);
+        assert_match!(block_task.await, Err(RuleError::NotOnLaunchChain(_, _)));
+    }
+
+    // The third fixed block, and after it any block: two beside each other, and one on both
+    consensus.add_header_only_block_with_parents(3.into(), vec![2.into()]).await.unwrap();
+    consensus.add_header_only_block_with_parents(21.into(), vec![3.into()]).await.unwrap();
+    consensus.add_header_only_block_with_parents(22.into(), vec![3.into()]).await.unwrap();
+    consensus.add_header_only_block_with_parents(23.into(), vec![21.into(), 22.into()]).await.unwrap();
+
+    // A network with fixed first blocks takes no pruning proofs
+    assert_match!(
+        consensus.consensus_clone().validate_pruning_proof(&Default::default(), &PruningProofMetadata::new(0.into())),
+        Err(PruningImportError::NoProofsOnThisNetwork)
+    );
+    let genesis_header = consensus.consensus_clone().get_header(genesis).unwrap();
+    assert_match!(
+        consensus.consensus_clone().import_pruning_points(vec![genesis_header.clone()]),
+        Err(PruningImportError::NoProofsOnThisNetwork)
+    );
+    consensus.shutdown(wait_handles);
+
+    // ...unless the node names a later block of the chain (`Params::checkpoints`). Then a proof is
+    // looked at, and the past pruning points that come with it have to hold that block
+    let checkpoints: &'static [Hash] = Box::leak(Box::new([23.into()]));
+    let config = ConfigBuilder::new(MAINNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| {
+            p.launch_chain = launch_chain;
+            p.checkpoints = checkpoints;
+        })
+        .build();
+    let consensus = TestConsensus::new(&config);
+    let wait_handles = consensus.init();
+    let verdict = consensus.consensus_clone().validate_pruning_proof(&Default::default(), &PruningProofMetadata::new(0.into()));
+    assert!(verdict.is_err() && !matches!(verdict, Err(PruningImportError::NoProofsOnThisNetwork)), "{verdict:?}");
+    assert_match!(
+        consensus.consensus_clone().import_pruning_points(vec![genesis_header]),
+        Err(PruningImportError::MissingCheckpoint(missing)) if missing == 23.into()
+    );
     consensus.shutdown(wait_handles);
 }
 
@@ -709,30 +770,35 @@ async fn mergeset_size_limit_test() {
 }
 
 #[tokio::test]
+#[ignore = "replays a DAG recorded from Kaspa's reference node, which pays Kaspa's block rewards"]
 async fn goref_custom_pruning_depth_test() {
     init_allocator_with_default_settings();
     json_test("testdata/dags_for_json_tests/goref_custom_pruning_depth", false).await
 }
 
 #[tokio::test]
+#[ignore = "replays a DAG recorded from Kaspa's reference node, which pays Kaspa's block rewards"]
 async fn goref_notx_test() {
     init_allocator_with_default_settings();
     json_test("testdata/dags_for_json_tests/goref-notx-5000-blocks", false).await
 }
 
 #[tokio::test]
+#[ignore = "replays a DAG recorded from Kaspa's reference node, which pays Kaspa's block rewards"]
 async fn goref_notx_concurrent_test() {
     init_allocator_with_default_settings();
     json_test("testdata/dags_for_json_tests/goref-notx-5000-blocks", true).await
 }
 
 #[tokio::test]
+#[ignore = "replays a DAG recorded from Kaspa's reference node, which pays Kaspa's block rewards"]
 async fn goref_tx_small_test() {
     init_allocator_with_default_settings();
     json_test("testdata/dags_for_json_tests/goref-1060-tx-265-blocks", false).await
 }
 
 #[tokio::test]
+#[ignore = "replays a DAG recorded from Kaspa's reference node, which pays Kaspa's block rewards"]
 async fn goref_tx_small_concurrent_test() {
     init_allocator_with_default_settings();
     json_test("testdata/dags_for_json_tests/goref-1060-tx-265-blocks", true).await
@@ -1633,7 +1699,9 @@ async fn seqcommit_sp_context_threshold_edge_test() {
 #[tokio::test]
 async fn staging_consensus_lifecycle_test() {
     init_allocator_with_default_settings();
-    let config = ConfigBuilder::new(MAINNET_PARAMS).build();
+    // The main network's first blocks are fixed, and while it names no later block it imports no
+    // pruning points. This test is about the staging consensus, so here the first blocks are free.
+    let config = ConfigBuilder::new(MAINNET_PARAMS).edit_consensus_params(|p| p.launch_chain = &[]).build();
 
     let db_tempdir = get_kaspa_tempdir();
     let db_path = db_tempdir.path().to_owned();
@@ -2167,6 +2235,7 @@ fn build_p2pk_block(
     (consensus, wait_handles, transactions, block.to_immutable())
 }
 
+#[allow(deprecated)]
 fn init_stark_fixture() -> (TestConsensus, Vec<std::thread::JoinHandle<()>>, Hash, Vec<Transaction>) {
     let redeem_script = ScriptBuilder::new().add_op(OpZkPrecompile).unwrap().drain();
     let stark_spk = pay_to_script_hash_script(&redeem_script);
@@ -2197,29 +2266,10 @@ fn init_stark_fixture() -> (TestConsensus, Vec<std::thread::JoinHandle<()>>, Has
     let stark_signature_script =
         pay_to_script_hash_signature_script(redeem_script.clone(), stark_signature_prefix).expect("canonical signature script");
 
-    let required_script_units = {
-        let input = TransactionInput::new_with_compute_budget(
-            TransactionOutpoint { transaction_id: TransactionId::from_bytes([0u8; 32]), index: 0 },
-            stark_signature_script.clone(),
-            0,
-            0,
-        );
-        let tx = Transaction::new(TX_VERSION_TOCCATA, vec![input.clone()], vec![], 0, Default::default(), 0, vec![]);
-        let utxo_entry = UtxoEntry::new(10 * SOMPI_PER_KASPA, stark_spk.clone(), 0, false, None);
-        let populated_tx = PopulatedTransaction::new(&tx, vec![utxo_entry.clone()]);
-        let sig_cache = Cache::new(10_000);
-        let reused_values = SigHashReusedValuesUnsync::new();
-        let mut vm = TxScriptEngine::from_transaction_input(
-            &populated_tx,
-            &input,
-            0,
-            &utxo_entry,
-            EngineCtx::new(&sig_cache).with_reused(&reused_values),
-            Default::default(),
-        );
-        vm.execute().expect("expected Stark proof to verify");
-        vm.used_script_units()
-    };
+    // What the proof cost to verify when it was accepted: its price and a tenth more for the bytes
+    // pushed. The spend lacks nothing else, so when it is refused it is for its kind of proof alone
+    let mut required_script_units = ZkTag::max_cost();
+    required_script_units.0 += required_script_units.0 / 10;
     let compute_budget = ComputeBudget::checked_covering_script_units(required_script_units)
         .expect("expected Stark script units to fit in compute budget");
 
@@ -2263,7 +2313,8 @@ fn init_stark_fixture() -> (TestConsensus, Vec<std::thread::JoinHandle<()>>, Has
     let transactions = initial_utxo_collection
         .iter()
         .map(|(outpoint, utxo)| {
-            let tx = Transaction::new(
+            // One coin in and the same amount out: the storage mass it commits to is zero, as built
+            Transaction::new(
                 TX_VERSION_TOCCATA,
                 vec![TransactionInput::new_with_compute_budget(*outpoint, stark_signature_script.clone(), 0, compute_budget.into())],
                 vec![TransactionOutput::new(utxo.amount, output_spk.clone())],
@@ -2271,13 +2322,7 @@ fn init_stark_fixture() -> (TestConsensus, Vec<std::thread::JoinHandle<()>>, Has
                 SUBNETWORK_ID_NATIVE,
                 0,
                 vec![],
-            );
-            let mut tx = MutableTransaction::from_tx(tx);
-            // This runs the script engine and populates the storage mass commitment.
-            consensus
-                .validate_mempool_transaction(&mut tx, &TransactionValidationArgs::default())
-                .expect("expected Stark tx to be valid");
-            tx.tx.unwrap_or_clone()
+            )
         })
         .collect::<Vec<_>>();
 
@@ -2319,28 +2364,30 @@ async fn mass_per_sig_op_does_not_change_block_capacity() {
     consensus.shutdown(wait_handles);
 }
 
+/// A coin locked behind a RISC Zero succinct proof cannot be spent, though the proof given is one
+/// the verifier accepts: that verifier accepts forged ones as well (GHSA-g6qg-9j8p-7j87), so the
+/// script engine refuses the kind. Kaspa accepts this same spend
 #[tokio::test]
-async fn accepts_one_valid_stark_proof_but_rejects_two() {
+async fn refuses_a_valid_stark_proof() {
     init_allocator_with_default_settings();
 
     let (consensus, wait_handles, genesis_hash, transactions) = init_stark_fixture();
-    let miner_data = MinerData::new(ScriptPublicKey::from_vec(0, vec![]), vec![]);
-    let one_stark_block = consensus
-        .build_utxo_valid_block_with_parents(new_unique(), vec![genesis_hash], miner_data.clone(), vec![transactions[0].clone()])
-        .to_immutable();
-    assert_match!(consensus.validate_and_insert_block(one_stark_block).virtual_state_task.await, Ok(BlockStatus::StatusUTXOValid));
 
-    let two_stark_block = consensus
-        .build_utxo_valid_block_with_parents(
-            new_unique(),
-            vec![genesis_hash],
-            miner_data,
-            vec![transactions[0].clone(), transactions[1].clone()],
-        )
-        .to_immutable();
+    // The node does not take the spend from a wallet or a peer
+    let mut tx = MutableTransaction::from_tx(transactions[0].clone());
     assert_match!(
-        consensus.validate_and_insert_block(two_stark_block).virtual_state_task.await,
-        Err(RuleError::ExceedsComputeMassLimit(_, limit)) if limit == consensus.params().block_mass_limits.compute
+        consensus.validate_mempool_transaction(&mut tx, &TransactionValidationArgs::default()),
+        Err(TxRuleError::SignatureInvalid(TxScriptError::ZkIntegrity(reason))) if reason.starts_with("Refused tag: 33")
+    );
+
+    // ...and a block that carries it is left out of the chain
+    let miner_data = MinerData::new(ScriptPublicKey::from_vec(0, vec![]), vec![]);
+    let mut block = consensus.build_utxo_valid_block_with_parents(new_unique(), vec![genesis_hash], miner_data, vec![]);
+    block.transactions.push(transactions[0].clone());
+    block.header.hash_merkle_root = calc_hash_merkle_root(block.transactions.iter());
+    assert_match!(
+        consensus.validate_and_insert_block(block.to_immutable()).virtual_state_task.await,
+        Ok(BlockStatus::StatusDisqualifiedFromChain)
     );
     consensus.shutdown(wait_handles);
 }

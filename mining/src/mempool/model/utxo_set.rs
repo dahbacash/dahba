@@ -9,9 +9,15 @@ use crate::{
 };
 use kaspa_consensus_core::{
     constants::UNACCEPTED_DAA_SCORE,
-    tx::{MutableTransaction, TransactionId, TransactionOutpoint, UtxoEntry},
+    shielded::nullifier_outpoints,
+    tx::{MutableTransaction, Transaction, TransactionId, TransactionOutpoint, UtxoEntry},
     utxo::utxo_collection::UtxoCollection,
 };
+
+/// Everything a transaction uses up: the outputs it spends and the shielded notes it nullifies
+pub(crate) fn spent_outpoints(tx: &Transaction) -> impl Iterator<Item = TransactionOutpoint> + '_ {
+    tx.inputs.iter().map(|input| input.previous_outpoint).chain(nullifier_outpoints(tx))
+}
 
 pub(crate) struct MempoolUtxoSet {
     pool_unspent_outputs: UtxoCollection,
@@ -36,6 +42,12 @@ impl MempoolUtxoSet {
             self.pool_unspent_outputs.remove(&outpoint);
 
             self.outpoint_owner_id.insert(input.previous_outpoint, transaction_id);
+        }
+
+        // A revealed nullifier is tracked like a spent outpoint, so that two transactions spending the
+        // same shielded note conflict as double spends do
+        for outpoint in nullifier_outpoints(&transaction.tx) {
+            self.outpoint_owner_id.insert(outpoint, transaction_id);
         }
 
         for (i, output) in transaction.tx.outputs.iter().enumerate() {
@@ -64,6 +76,9 @@ impl MempoolUtxoSet {
             }
             self.outpoint_owner_id.remove(&input.previous_outpoint);
         }
+        for outpoint in nullifier_outpoints(&transaction.tx) {
+            self.outpoint_owner_id.remove(&outpoint);
+        }
 
         let mut outpoint = TransactionOutpoint::new(transaction_id, 0);
         for i in 0..transaction.tx.outputs.len() {
@@ -86,11 +101,11 @@ impl MempoolUtxoSet {
 
     pub(crate) fn get_first_double_spend(&self, transaction: &MutableTransaction) -> Option<DoubleSpend> {
         let transaction_id = transaction.id();
-        for input in transaction.tx.inputs.iter() {
-            if let Some(existing_transaction_id) = self.get_outpoint_owner_id(&input.previous_outpoint)
+        for outpoint in spent_outpoints(&transaction.tx) {
+            if let Some(existing_transaction_id) = self.get_outpoint_owner_id(&outpoint)
                 && *existing_transaction_id != transaction_id
             {
-                return Some(DoubleSpend::new(input.previous_outpoint, *existing_transaction_id));
+                return Some(DoubleSpend::new(outpoint, *existing_transaction_id));
             }
         }
         None
@@ -101,12 +116,12 @@ impl MempoolUtxoSet {
         let transaction_id = transaction.id();
         let mut double_spends = vec![];
         let mut visited = HashSet::new();
-        for input in transaction.tx.inputs.iter() {
-            if let Some(existing_transaction_id) = self.get_outpoint_owner_id(&input.previous_outpoint)
+        for outpoint in spent_outpoints(&transaction.tx) {
+            if let Some(existing_transaction_id) = self.get_outpoint_owner_id(&outpoint)
                 && *existing_transaction_id != transaction_id
                 && visited.insert(*existing_transaction_id)
             {
-                double_spends.push(DoubleSpend::new(input.previous_outpoint, *existing_transaction_id));
+                double_spends.push(DoubleSpend::new(outpoint, *existing_transaction_id));
             }
         }
         double_spends

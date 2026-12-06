@@ -591,6 +591,20 @@ from!(item: &kaspa_rpc_core::NotifySinkBlueScoreChangedRequest, protowire::Notif
 });
 from!(RpcResult<&kaspa_rpc_core::NotifySinkBlueScoreChangedResponse>, protowire::NotifySinkBlueScoreChangedResponseMessage);
 
+from!(item: &kaspa_rpc_core::GetShieldedFrontierRequest, protowire::GetShieldedFrontierRequestMessage, {
+    Self { block_hash: item.block_hash.map(|hash| hash.as_bytes().to_vec()) }
+});
+from!(item: RpcResult<&kaspa_rpc_core::GetShieldedFrontierResponse>, protowire::GetShieldedFrontierResponseMessage, {
+    Self {
+        block_hash: item.block_hash.as_bytes().to_vec(),
+        blue_score: item.blue_score,
+        daa_score: item.daa_score,
+        pool_balance: item.pool_balance,
+        frontier: item.frontier.clone(),
+        error: None,
+    }
+});
+
 from!(item: &kaspa_rpc_core::GetSeqCommitLaneProofRequest, protowire::GetSeqCommitLaneProofRequestMessage, {
     Self { block_hash: item.block_hash.as_bytes().to_vec(), lane_key: item.lane_key.as_bytes().to_vec() }
 });
@@ -1139,6 +1153,19 @@ try_from!(item: &protowire::NotifySinkBlueScoreChangedRequestMessage, kaspa_rpc_
     Self { command: item.command.into() }
 });
 try_from!(&protowire::NotifySinkBlueScoreChangedResponseMessage, RpcResult<kaspa_rpc_core::NotifySinkBlueScoreChangedResponse>);
+
+try_from!(item: &protowire::GetShieldedFrontierRequestMessage, kaspa_rpc_core::GetShieldedFrontierRequest, {
+    Self { block_hash: item.block_hash.as_ref().map(|hash| hash_from_bytes(hash)).transpose()? }
+});
+try_from!(item: &protowire::GetShieldedFrontierResponseMessage, RpcResult<kaspa_rpc_core::GetShieldedFrontierResponse>, {
+    Self {
+        block_hash: hash_from_bytes(&item.block_hash)?,
+        blue_score: item.blue_score,
+        daa_score: item.daa_score,
+        pool_balance: item.pool_balance,
+        frontier: item.frontier.clone(),
+    }
+});
 
 try_from!(item: &protowire::GetSeqCommitLaneProofRequestMessage, kaspa_rpc_core::GetSeqCommitLaneProofRequest, {
     Self { block_hash: hash_from_bytes(&item.block_hash)?, lane_key: hash_from_bytes(&item.lane_key)? }

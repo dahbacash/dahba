@@ -40,8 +40,6 @@ pub struct GlobalConfig {
     pub var_diff_stats: bool,
     pub extranonce_size: u8,
     pub pow2_clamp: bool,
-    #[serde(deserialize_with = "deserialize_coinbase_tag_suffix")]
-    pub coinbase_tag_suffix: Option<String>,
 }
 
 /// Bridge configuration (supports both single and multi-instance modes)
@@ -131,18 +129,6 @@ where
     }
 }
 
-/// Deserialize coinbase_tag_suffix, converting empty strings to None
-fn deserialize_coinbase_tag_suffix<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let s = Option::<String>::deserialize(deserializer)?;
-    Ok(s.and_then(|s| {
-        let trimmed = s.trim();
-        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
-    }))
-}
-
 // Custom serializers
 
 /// Serialize a duration as milliseconds (u64)
@@ -187,7 +173,7 @@ struct BridgeConfigRaw {
 impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
-            kaspad_address: "localhost:16110".to_string(),
+            kaspad_address: "localhost:26110".to_string(),
             block_wait_time: Duration::from_millis(1000),
             print_stats: true,
             log_to_file: true,
@@ -198,7 +184,6 @@ impl Default for GlobalConfig {
             var_diff_stats: false,
             extranonce_size: 0,
             pow2_clamp: false,
-            coinbase_tag_suffix: None,
         }
     }
 }

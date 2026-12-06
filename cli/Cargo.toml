@@ -19,6 +19,11 @@ include = [
 [features]
 default = []
 
+# The program is named after the coin; the crate keeps upstream's name so that upstream changes merge cleanly
+[[bin]]
+name = "dahba-cli"
+path = "src/main.rs"
+
 [lib]
 name = "kaspa_cli_lib"
 crate-type = ["cdylib", "lib"]

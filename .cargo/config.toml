@@ -13,3 +13,8 @@ rustflags = [
 # (similar to how we use musl on Linux for portable binaries)
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# liblzma is compiled into the program. Without this the build takes Homebrew's copy when it finds
+# one, and the app then starts only on a Mac that has Homebrew's xz.
+[env]
+LZMA_API_STATIC = "1"

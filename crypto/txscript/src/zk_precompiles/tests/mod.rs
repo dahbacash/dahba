@@ -3,41 +3,72 @@ pub mod helpers;
 #[cfg(test)]
 mod fast_zk_tests {
     use super::helpers::{
-        Groth16Fields, R0Fields, build_groth_script, build_groth_script_from_fields, build_stark_script, execute_p2sh_script,
+        Groth16Fields, R0Fields, build_groth_script, build_groth_script_from_fields, build_zk_script, execute_p2sh_script,
         execute_zk_script, load_groth_fields, load_stark_fields,
     };
     use crate::{
         caches::Cache,
+        data_stack::Stack,
         get_zk_script_units_upper_bound,
-        zk_precompiles::{groth16::Groth16Error, tags::ZkTag},
+        runtime_resource_meter::RuntimeResourceMeter,
+        zk_precompiles::{error::ZkIntegrityError, groth16::Groth16Error, tags::ZkTag, verify_zk},
     };
     use ark_bn254::{Bn254, G1Affine};
     use ark_groth16::{Proof, VerifyingKey};
     use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
     use kaspa_consensus_core::{
         hashing::sighash::SigHashReusedValuesUnsync,
+        mass::ScriptUnits,
         tx::{PopulatedTransaction, ScriptPublicKey},
     };
+    use kaspa_r0_recursion_legacy::CircuitImpl;
     use kaspa_txscript_errors::TxScriptError;
-    use risc0_circuit_recursion::CircuitImpl;
     use risc0_zkp::adapter::CircuitInfo;
 
-    fn r0_script_with_seal(seal: &[u8]) -> Vec<u8> {
+    fn r0_fields_with_seal(seal: &[u8]) -> R0Fields {
         let mut fields = R0Fields::from_fixture();
         fields.seal = seal.to_vec();
-        fields.script()
+        fields
     }
 
-    fn r0_script_with_control_digests(control_digests: &[u8]) -> Vec<u8> {
+    fn r0_fields_with_control_digests(control_digests: &[u8]) -> R0Fields {
         let mut fields = R0Fields::from_fixture();
         fields.control_digests = control_digests.to_vec();
-        fields.script()
+        fields
     }
 
-    fn r0_script_with_control_id(control_id: &[u8]) -> Vec<u8> {
+    fn r0_fields_with_control_id(control_id: &[u8]) -> R0Fields {
         let mut fields = R0Fields::from_fixture();
         fields.control_id = control_id.to_vec();
-        fields.script()
+        fields
+    }
+
+    /// Runs RISC Zero's verifier on what a script leaves on the stack for it, past the engine. The
+    /// engine refuses the tag before it gets that far, and the verifier is still in the tree, so
+    /// its own tests reach it this way
+    #[allow(deprecated)]
+    fn verify_r0(fields: &R0Fields) -> Result<(), TxScriptError> {
+        let mut dstack = Stack::from(vec![
+            fields.claim.clone(),
+            fields.control_index.clone(),
+            fields.control_digests.clone(),
+            fields.seal.clone(),
+            fields.journal.clone(),
+            fields.image_id.clone(),
+            fields.control_id.clone(),
+            fields.hashfn.clone(),
+        ]);
+        let mut meter = RuntimeResourceMeter::new_script_units(ScriptUnits(0), ScriptUnits(u64::MAX));
+        verify_zk(ZkTag::R0Succinct, &mut dstack, &mut meter)
+    }
+
+    fn expect_refused(result: Result<(), TxScriptError>, case: &str) {
+        let refusal = ZkIntegrityError::RefusedTag(0x21).to_string();
+        match result {
+            Err(TxScriptError::ZkIntegrity(e)) if e == refusal => {}
+            Err(e) => panic!("{case}: expected the tag to be refused, got {e:?}"),
+            Ok(_) => panic!("{case}: expected the tag to be refused, got success"),
+        }
     }
 
     fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
@@ -302,17 +333,41 @@ mod fast_zk_tests {
         }
     }
 
+    /// The rule on Dahba: the engine refuses RISC Zero's tag, whatever comes with it. The proof
+    /// here is one the verifier accepts, which is the point: it accepts forged ones as well
     #[test]
-    fn test_r0_succinct_fast() {
-        let script = build_stark_script(false);
+    fn engine_refuses_a_valid_r0_succinct_proof() {
+        let fields = R0Fields::from_fixture();
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        verify_r0(&fields).expect("the proof is one the verifier accepts");
+
+        expect_refused(execute_zk_script(&fields.script(), &cache, &reused_values), "as a script");
+
+        let (signature_script, redeem_script) = fields.p2sh_scripts();
+        expect_refused(execute_p2sh_script(signature_script, &redeem_script, &cache, &reused_values), "behind a script hash");
+    }
+
+    #[test]
+    fn engine_refuses_the_r0_succinct_tag_before_reading_a_proof() {
+        // Nothing under the tag: refused for the tag, not for the empty stack
+        let script = build_zk_script(&[&[0x21]]).unwrap();
         let cache = Cache::new(0);
         let reused_values = SigHashReusedValuesUnsync::new();
 
+        expect_refused(execute_zk_script(&script, &cache, &reused_values), "tag alone");
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_r0_succinct_fast() {
+        let fields = R0Fields::from_fixture();
+
         // Verify execution
-        execute_zk_script(&script, &cache, &reused_values).unwrap();
+        verify_r0(&fields).unwrap();
 
         // Verify ZK static cost estimation formula
-        let spk = ScriptPublicKey::from_vec(0, script);
+        let spk = ScriptPublicKey::from_vec(0, fields.script());
         let estimated = get_zk_script_units_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&[], &spk);
         let expected = ZkTag::R0Succinct.cost();
         assert_eq!(estimated, expected);
@@ -320,12 +375,11 @@ mod fast_zk_tests {
 
     #[test]
     fn test_r0_succinct_control_id_binding() {
-        let script = build_stark_script(true);
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
+        let mut fields = R0Fields::from_fixture();
+        fields.control_id[0] ^= 0xFF;
 
         // Verify execution
-        match execute_zk_script(&script, &cache, &reused_values) {
+        match verify_r0(&fields) {
             Ok(_) => panic!("Expected verification to fail due to broken control_id, but it succeeded"),
             Err(e) => match e {
                 TxScriptError::ZkIntegrity(e) => {
@@ -338,8 +392,6 @@ mod fast_zk_tests {
 
     #[test]
     fn verify_r0_succinct_direct_failure_matrix() {
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
         let cases: &[R0FailureCase] = &[
             (
                 "claim length",
@@ -529,61 +581,7 @@ mod fast_zk_tests {
         for (case, mutate, expected) in cases {
             let mut fields = fixture.clone();
             mutate(&mut fields);
-            expect_zk_err(execute_zk_script(&fields.script(), &cache, &reused_values), case, *expected);
-        }
-    }
-
-    #[test]
-    fn verify_r0_succinct_p2sh_split_stack_verifies() {
-        let fields = R0Fields::from_fixture();
-        let (signature_script, redeem_script) = fields.p2sh_scripts();
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
-
-        execute_p2sh_script(signature_script, &redeem_script, &cache, &reused_values).expect("split P2SH R0 proof should verify");
-    }
-
-    #[test]
-    fn verify_r0_succinct_p2sh_binding_matrix() {
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
-        let cases: &[R0FailureCase] = &[
-            (
-                "claim binding",
-                |fields| {
-                    fields.claim[0] ^= 0x01;
-                },
-                ExpectedZkError::Exact("R0: journal digest mismatch detected"),
-            ),
-            (
-                "journal binding",
-                |fields| {
-                    fields.journal[0] ^= 0x01;
-                },
-                ExpectedZkError::Exact("Verification failed"),
-            ),
-            (
-                "image id binding",
-                |fields| {
-                    fields.image_id[0] ^= 0x01;
-                },
-                ExpectedZkError::Exact("Verification failed"),
-            ),
-            (
-                "control id binding",
-                |fields| {
-                    fields.control_id[0] ^= 0x01;
-                },
-                ExpectedZkError::StartsWith("R0: control_id mismatch:"),
-            ),
-        ];
-
-        let fixture = R0Fields::from_fixture();
-        for (case, mutate, expected) in cases {
-            let mut fields = fixture.clone();
-            mutate(&mut fields);
-            let (signature_script, redeem_script) = fields.p2sh_scripts();
-            expect_zk_err(execute_p2sh_script(signature_script, &redeem_script, &cache, &reused_values), case, *expected);
+            expect_zk_err(verify_r0(&fields), case, *expected);
         }
     }
 
@@ -591,8 +589,6 @@ mod fast_zk_tests {
     fn test_r0_succinct_not_field_elem() {
         let (_, seal, _, _, _, _, _, _) = load_stark_fields();
         let seal_words = seal.as_chunks().0.iter().copied().map(u32::from_le_bytes).collect::<Vec<_>>();
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
         let cases = [
             ("first output elem at modulus", 0, risc0_zkp::field::baby_bear::P),
             ("last output elem at modulus", CircuitImpl::OUTPUT_SIZE - 1, risc0_zkp::field::baby_bear::P),
@@ -603,20 +599,18 @@ mod fast_zk_tests {
             let mut seal_words = seal_words.clone();
             seal_words[i] = invalid_word;
             let seal = words_to_le_bytes(&seal_words);
-            let script = r0_script_with_seal(&seal);
+            let fields = r0_fields_with_seal(&seal);
 
-            expect_r0_receipt_format_err(execute_zk_script(&script, &cache, &reused_values), case);
+            expect_r0_receipt_format_err(verify_r0(&fields), case);
         }
     }
 
     #[test]
     fn verify_r0_succinct_short_seal_rejected() {
         let seal = words_to_le_bytes(&[0; CircuitImpl::OUTPUT_SIZE]);
-        let script = r0_script_with_seal(&seal);
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
+        let fields = r0_fields_with_seal(&seal);
 
-        execute_zk_script(&script, &cache, &reused_values).expect_err("short seal should fail");
+        verify_r0(&fields).expect_err("short seal should fail");
     }
 
     #[test]
@@ -624,55 +618,45 @@ mod fast_zk_tests {
         let mut seal_words = vec![0; CircuitImpl::OUTPUT_SIZE + 1];
         seal_words[CircuitImpl::OUTPUT_SIZE] = (risc0_zkp::MAX_CYCLES_PO2 + 1) as u32;
         let seal = words_to_le_bytes(&seal_words);
-        let script = r0_script_with_seal(&seal);
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
+        let fields = r0_fields_with_seal(&seal);
 
-        execute_zk_script(&script, &cache, &reused_values).expect_err("invalid po2 should fail");
+        verify_r0(&fields).expect_err("invalid po2 should fail");
     }
 
     #[test]
     fn verify_r0_succinct_truncated_proof_after_header_rejected() {
         let (_, seal, _, _, _, _, _, _) = load_stark_fields();
         let header_len = (CircuitImpl::OUTPUT_SIZE + 1) * core::mem::size_of::<u32>();
-        let script = r0_script_with_seal(&seal[..header_len]);
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
+        let fields = r0_fields_with_seal(&seal[..header_len]);
 
-        execute_zk_script(&script, &cache, &reused_values).expect_err("truncated proof should fail");
+        verify_r0(&fields).expect_err("truncated proof should fail");
     }
 
     #[test]
     fn verify_r0_succinct_trailing_word_rejected() {
         let (_, mut seal, _, _, _, _, _, _) = load_stark_fields();
         seal.extend_from_slice(&0u32.to_le_bytes());
-        let script = r0_script_with_seal(&seal);
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
+        let fields = r0_fields_with_seal(&seal);
 
-        execute_zk_script(&script, &cache, &reused_values).expect_err("trailing proof data should fail");
+        verify_r0(&fields).expect_err("trailing proof data should fail");
     }
 
     #[test]
     fn verify_r0_succinct_invalid_control_proof_digest_rejected() {
         let (_, _, _, _, _, mut control_digests, _, _) = load_stark_fields();
         control_digests[..core::mem::size_of::<u32>()].copy_from_slice(&risc0_zkp::field::baby_bear::P.to_le_bytes());
-        let script = r0_script_with_control_digests(&control_digests);
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
+        let fields = r0_fields_with_control_digests(&control_digests);
 
-        execute_zk_script(&script, &cache, &reused_values).expect_err("invalid Poseidon2 control proof digest should fail");
+        verify_r0(&fields).expect_err("invalid Poseidon2 control proof digest should fail");
     }
 
     #[test]
     fn verify_r0_succinct_invalid_control_id_digest_rejected() {
         let (mut control_id, _, _, _, _, _, _, _) = load_stark_fields();
         control_id[..core::mem::size_of::<u32>()].copy_from_slice(&risc0_zkp::field::baby_bear::P.to_le_bytes());
-        let script = r0_script_with_control_id(&control_id);
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
+        let fields = r0_fields_with_control_id(&control_id);
 
-        match execute_zk_script(&script, &cache, &reused_values) {
+        match verify_r0(&fields) {
             Err(TxScriptError::ZkIntegrity(e)) if e.starts_with("R0: control_id mismatch:") => {}
             Err(e) => panic!("expected R0 control_id mismatch, got {e:?}"),
             Ok(_) => panic!("invalid Poseidon2 control id digest should fail"),
@@ -685,23 +669,18 @@ mod fast_zk_tests {
         let mut seal_words = seal.as_chunks().0.iter().copied().map(u32::from_le_bytes).collect::<Vec<_>>();
         seal_words[CircuitImpl::OUTPUT_SIZE + 1] = risc0_zkp::field::baby_bear::P;
         let seal = words_to_le_bytes(&seal_words);
-        let script = r0_script_with_seal(&seal);
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
+        let fields = r0_fields_with_seal(&seal);
 
-        expect_r0_receipt_format_err(execute_zk_script(&script, &cache, &reused_values), "invalid seal Merkle digest");
+        expect_r0_receipt_format_err(verify_r0(&fields), "invalid seal Merkle digest");
     }
 
     #[test]
     fn verify_r0_succinct_long_control_proof_rejected() {
         let mut fields = R0Fields::from_fixture();
         fields.control_digests.extend_from_slice(&[0; risc0_zkp::core::digest::DIGEST_BYTES]);
-        let script = fields.script();
-        let cache = Cache::new(0);
-        let reused_values = SigHashReusedValuesUnsync::new();
 
         expect_zk_err(
-            execute_zk_script(&script, &cache, &reused_values),
+            verify_r0(&fields),
             "long control proof",
             ExpectedZkError::Exact("Control inclusion proof length 9 exceeds maximum 8"),
         );

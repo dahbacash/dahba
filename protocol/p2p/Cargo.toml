@@ -46,6 +46,17 @@ tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true, features = ["gzip"] }
 tonic-prost.workspace = true
 uuid.workspace = true
+tokio-socks.workspace = true
+hyper-util.workspace = true
+tower = { workspace = true, features = ["util"] }
+arti-client = { workspace = true, optional = true }
+tor-rtcompat = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+
+[features]
+# Tor inside the node (`Outbound::Tor`). The node program turns it on; what only needs the
+# protocol builds without it.
+tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:rustls"]
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

@@ -17,6 +17,7 @@ use crate::{
         reachability::{DbReachabilityStore, ReachabilityData},
         relations::DbRelationsStore,
         selected_chain::DbSelectedChainStore,
+        shielded_tips::DbShieldedTipsStore,
         smt_metadata::DbSmtMetadataStore,
         statuses::DbStatusesStore,
         tips::DbTipsStore,
@@ -63,6 +64,7 @@ pub struct ConsensusStorage {
     // Utxo-related stores
     pub utxo_diffs_store: Arc<DbUtxoDiffsStore>,
     pub utxo_multisets_store: Arc<DbUtxoMultisetsStore>,
+    pub shielded_tips_store: Arc<DbShieldedTipsStore>,
     pub acceptance_data_store: Arc<DbAcceptanceDataStore>,
 
     // Block window caches
@@ -215,6 +217,7 @@ impl ConsensusStorage {
         let block_transactions_store = Arc::new(DbBlockTransactionsStore::new(db.clone(), transactions_builder.build()));
         let utxo_diffs_store = Arc::new(DbUtxoDiffsStore::new(db.clone(), utxo_diffs_builder.build()));
         let utxo_multisets_store = Arc::new(DbUtxoMultisetsStore::new(db.clone(), block_data_builder.build()));
+        let shielded_tips_store = Arc::new(DbShieldedTipsStore::new(db.clone(), block_data_builder.build()));
         let acceptance_data_store = Arc::new(DbAcceptanceDataStore::new(db.clone(), acceptance_data_builder.build()));
 
         // Tips
@@ -269,6 +272,7 @@ impl ConsensusStorage {
             pruning_samples_store,
             utxo_diffs_store,
             utxo_multisets_store,
+            shielded_tips_store,
             block_window_cache_for_difficulty,
             block_window_cache_for_past_median_time,
             smt_stores,

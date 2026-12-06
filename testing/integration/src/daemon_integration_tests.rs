@@ -7,7 +7,7 @@ use crate::common::{
 };
 use kaspa_addresses::Address;
 use kaspa_alloc::init_allocator_with_default_settings;
-use kaspa_consensus::params::{Params, SIMNET_GENESIS, SIMNET_PARAMS};
+use kaspa_consensus::params::{MAINNET_PARAMS, Params, SIMNET_GENESIS, SIMNET_PARAMS};
 use kaspa_consensus_core::{
     config::params::OverrideParams,
     constants::{TX_VERSION, TX_VERSION_TOCCATA},
@@ -38,6 +38,17 @@ use kaspad_lib::args::Args;
 use rand::thread_rng;
 use serde_json;
 use std::{fs, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
+
+/// What a block pays during the launch phase (the first minute of blocks) of any Dahba network: 6,650,000 coins
+const BLOCK_REWARD: u64 = 665_000_000_000_000;
+/// How many blocks the launch phase is, and what a block pays right after it: 5.38803331 coins
+const LAUNCH_BLOCKS: u64 = 600;
+const LATER_REWARD: u64 = 538_803_331;
+
+/// What the first `blocks` blocks of a chain pay in all
+fn rewards_of_first(blocks: u64) -> u64 {
+    blocks.min(LAUNCH_BLOCKS) * BLOCK_REWARD + blocks.saturating_sub(LAUNCH_BLOCKS) * LATER_REWARD
+}
 
 fn load_override_params(path: &PathBuf) -> Params {
     let override_params_json = fs::read_to_string(path).unwrap();
@@ -331,16 +342,16 @@ async fn daemon_utxos_propagation_test() {
 
     // Check the balance of the miner address
     let miner_balance = rpc_client2.get_balance_by_address(miner_address.clone()).await.unwrap();
-    assert_eq!(miner_balance, initial_blocks * SIMNET_PARAMS.pre_deflationary_phase_base_subsidy);
+    assert_eq!(miner_balance, rewards_of_first(initial_blocks));
     let miner_balance = rpc_client1.get_balance_by_address(miner_address.clone()).await.unwrap();
-    assert_eq!(miner_balance, initial_blocks * SIMNET_PARAMS.pre_deflationary_phase_base_subsidy);
+    assert_eq!(miner_balance, rewards_of_first(initial_blocks));
 
     // Get the miner UTXOs
     let utxos = fetch_spendable_utxos(&rpc_client1, miner_address.clone(), coinbase_maturity).await;
     assert_eq!(utxos.len(), EXTRA_BLOCKS - 1);
     for utxo in utxos.iter() {
         assert!(utxo.1.is_coinbase);
-        assert_eq!(utxo.1.amount, SIMNET_PARAMS.pre_deflationary_phase_base_subsidy);
+        assert_eq!(utxo.1.amount, BLOCK_REWARD);
         assert_eq!(utxo.1.script_public_key, miner_spk);
     }
 
@@ -352,7 +363,8 @@ async fn daemon_utxos_propagation_test() {
     // The transaction here is later used to verify utxo return address RPC
     const NUMBER_INPUTS: u64 = 2;
     const NUMBER_OUTPUTS: u64 = 2;
-    const TX_AMOUNT: u64 = SIMNET_PARAMS.pre_deflationary_phase_base_subsidy * (NUMBER_INPUTS * 5 - 1) / 5;
+    // Rounded down to what splits evenly over the outputs
+    const TX_AMOUNT: u64 = BLOCK_REWARD * (NUMBER_INPUTS * 5 - 1) / 5 / NUMBER_OUTPUTS * NUMBER_OUTPUTS;
     let selected_utxos = &utxos[0..NUMBER_INPUTS as usize];
     let tx_script_public_key = pay_to_address_script(&user_address);
     let inputs = selected_utxos
@@ -409,17 +421,14 @@ async fn daemon_utxos_propagation_test() {
         assert!(uc.added.iter().all(|x| x.address.is_some() && *x.address.as_ref().unwrap() == user_address));
         assert_eq!(uc.removed.len() as u64, NUMBER_INPUTS);
         assert_eq!(uc.added.len() as u64, NUMBER_OUTPUTS);
-        assert_eq!(
-            uc.removed.iter().map(|x| x.utxo_entry.amount).sum::<u64>(),
-            SIMNET_PARAMS.pre_deflationary_phase_base_subsidy * NUMBER_INPUTS
-        );
+        assert_eq!(uc.removed.iter().map(|x| x.utxo_entry.amount).sum::<u64>(), BLOCK_REWARD * NUMBER_INPUTS);
         assert_eq!(uc.added.iter().map(|x| x.utxo_entry.amount).sum::<u64>(), TX_AMOUNT);
     }
 
     // Check the balance of both miner and user addresses
     for x in clients.iter() {
         let miner_balance = x.get_balance_by_address(miner_address.clone()).await.unwrap();
-        assert_eq!(miner_balance, (initial_blocks - NUMBER_INPUTS) * SIMNET_PARAMS.pre_deflationary_phase_base_subsidy);
+        assert_eq!(miner_balance, rewards_of_first(initial_blocks) - NUMBER_INPUTS * BLOCK_REWARD);
 
         let user_balance = x.get_balance_by_address(user_address.clone()).await.unwrap();
         assert_eq!(user_balance, TX_AMOUNT);
@@ -1015,8 +1024,11 @@ async fn daemon_ibd_smt_state_sync_test() {
 
     let mut anticone_templates = Vec::with_capacity(SMT_ANTICONE_COUNT);
     for i in 0..SMT_ANTICONE_COUNT {
-        let extra = format!("anticone-{i:02}").into_bytes();
-        anticone_templates.push(rpc_client1.get_block_template(miner_address.clone(), extra).await.unwrap());
+        // Blocks carry no tag to tell siblings apart, so each gets its own nonce (simnet checks no
+        // proof of work)
+        let mut template = rpc_client1.get_block_template(miner_address.clone(), vec![]).await.unwrap();
+        template.block.header.nonce = i as u64 + 1;
+        anticone_templates.push(template);
     }
     for template in anticone_templates {
         rpc_client1.submit_block(template.block, false).await.unwrap();
@@ -1221,6 +1233,88 @@ async fn daemon_cleaning_test() {
     assert_eq!(core.strong_count(), 0);
 }
 
+/// The main network's chain was started over once, and a program that is updated opens on the data
+/// of the chain before. A main network node never uses the data of a chain with another first block:
+/// it moves the data folder aside, deletes nothing, and starts at its own first block. The folder
+/// says which first block it belongs to (a file); data from before that file was written is told by
+/// whether the first block is in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn daemon_sets_aside_data_of_another_first_block() {
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("info");
+    let appdir = kaspa_database::utils::get_kaspa_tempdir();
+    let main = Args { disable_upnp: true, disable_dns_seeding: true, ..Default::default() };
+    let genesis = MAINNET_PARAMS.genesis.hash;
+    let network_dir = appdir.path().join("dahba-mainnet");
+    let (data, first_block_file) = (network_dir.join("datadir"), network_dir.join("datadir").join("first-block"));
+    let set_aside = || {
+        let mut names: Vec<_> = std::fs::read_dir(&network_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("datadir-"))
+            .collect();
+        names.sort();
+        names
+    };
+    // Starts a main network node on the folder, mines nothing, and returns the block its chain ends on
+    let run = async || {
+        let mut daemon = Daemon::new_in_dir(main.clone(), appdir.path(), 10);
+        let client = daemon.start().await;
+        let info = client.get_block_dag_info().await.unwrap();
+        client.disconnect().await.unwrap();
+        drop(client);
+        daemon.shutdown();
+        drop(daemon);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        (info.block_count, info.sink)
+    };
+
+    // A new folder: the node writes down whose data it is
+    assert_eq!(run().await, (0, genesis));
+    assert_eq!(std::fs::read_to_string(&first_block_file).unwrap(), genesis.to_string());
+    assert!(set_aside().is_empty());
+
+    // Its own data is used again
+    assert_eq!(run().await, (0, genesis));
+    assert!(set_aside().is_empty());
+
+    // Data that says it belongs to another first block is moved aside, whole
+    let other = Hash::from_bytes([7; 32]).to_string();
+    std::fs::write(&first_block_file, &other).unwrap();
+    assert_eq!(run().await, (0, genesis));
+    assert_eq!(set_aside(), ["datadir-of-another-first-block-1"]);
+    let aside = network_dir.join("datadir-of-another-first-block-1");
+    assert_eq!(std::fs::read_to_string(aside.join("first-block")).unwrap(), other);
+    assert!(aside.join("consensus").is_dir() && aside.join("meta").is_dir());
+    assert_eq!(std::fs::read_to_string(&first_block_file).unwrap(), genesis.to_string());
+
+    // Data from before the file was written, of another chain: a test network's data stands in for
+    // it, put where the main network's is
+    let other_appdir = kaspa_database::utils::get_kaspa_tempdir();
+    let mut other_chain = Daemon::new_in_dir(Args { devnet: true, disable_upnp: true, ..Default::default() }, other_appdir.path(), 10);
+    let client = other_chain.start().await;
+    let other_genesis = client.get_block_dag_info().await.unwrap().sink;
+    client.disconnect().await.unwrap();
+    drop(client);
+    other_chain.shutdown();
+    drop(other_chain);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_ne!(other_genesis, genesis);
+    let other_data = other_appdir.path().join("dahba-devnet").join("datadir");
+    assert!(!other_data.join("first-block").exists(), "only the main network's folder carries the file");
+    std::fs::remove_dir_all(&data).unwrap();
+    std::fs::rename(&other_data, &data).unwrap();
+    assert_eq!(run().await, (0, genesis));
+    assert_eq!(set_aside(), ["datadir-of-another-first-block-1", "datadir-of-another-first-block-2"]);
+    assert_eq!(std::fs::read_to_string(&first_block_file).unwrap(), genesis.to_string());
+
+    // Data from before the file was written, of this chain: used, and the file is written
+    std::fs::remove_file(&first_block_file).unwrap();
+    assert_eq!(run().await, (0, genesis));
+    assert_eq!(set_aside().len(), 2);
+    assert_eq!(std::fs::read_to_string(&first_block_file).unwrap(), genesis.to_string());
+}
+
 /// Verifies that a node rejects an inbound P2P connection whose originating IP is banned
 /// (see FlowContext::initialize_connection, protocol/flows/src/flow_context.rs), and that
 /// the connection succeeds once the IP is unbanned.
@@ -1296,4 +1390,125 @@ async fn daemon_banned_ip_inbound_rejection_test() {
     rpc_client2.disconnect().await.unwrap();
     kaspad1.shutdown();
     kaspad2.shutdown();
+}
+
+/// A node started with `--nominingrpc` (the one whose RPC port anybody can reach) refuses the two
+/// calls a miner makes and goes on serving everything a wallet asks: the chain, the pool's edge,
+/// the unspent public outputs, the fee, and a transaction handed in. It is not started with
+/// `--unsaferpc` either, as it never is in the open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn daemon_refuses_miners_and_serves_wallets_test() {
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("INFO");
+
+    let miner_args =
+        Args { simnet: true, unsafe_rpc: true, enable_unsynced_mining: true, disable_upnp: true, ..Default::default() };
+    let public_args = Args {
+        simnet: true,
+        no_mining_rpc: true,
+        utxoindex: true,
+        enable_unsynced_mining: true,
+        disable_upnp: true,
+        ..Default::default()
+    };
+    let total_fd_limit = 10;
+    let mut miner_node = Daemon::new_random_with_args(miner_args, total_fd_limit);
+    let mut public_node = Daemon::new_random_with_args(public_args, total_fd_limit);
+    let miner = miner_node.start().await;
+    let public = public_node.start().await;
+
+    // The public node takes no order to connect (no --unsaferpc), so the miner's node is told to
+    let refused = public.add_peer(format!("127.0.0.1:{}", miner_node.p2p_port).try_into().unwrap(), true).await;
+    assert!(refused.is_err(), "the public node took an order to connect");
+    miner.add_peer(format!("127.0.0.1:{}", public_node.p2p_port).try_into().unwrap(), true).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let pay_to = Address::new(miner_node.network.into(), kaspa_addresses::Version::PubKey, &[0; 32]);
+    let mut last = None;
+    for _ in 0..10 {
+        let template = miner.get_block_template(pay_to.clone(), vec![]).await.unwrap();
+        let header: Header = (&template.block.header).try_into().unwrap();
+        last = Some(header.hash);
+        miner.submit_block(template.block, false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let last = last.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // What a miner asks is refused, and for this reason and no other
+    let template = public.get_block_template(pay_to.clone(), vec![]).await;
+    assert!(template.as_ref().is_err_and(|error| error.to_string().contains("does not serve miners")), "{template:?}");
+    let block = miner.get_block_template(pay_to.clone(), vec![]).await.unwrap().block;
+    let submitted = public.submit_block(block, false).await;
+    assert!(submitted.as_ref().is_err_and(|error| error.to_string().contains("does not serve miners")), "{submitted:?}");
+
+    // What a wallet asks is answered (the calls listed in app/web/README.md)
+    let info = public.get_block_dag_info().await.unwrap();
+    assert_eq!(info.block_count, 10, "the public node did not take the miner's blocks");
+    assert_eq!(info.sink, last);
+    assert_eq!(public.get_sink().await.unwrap().sink, last);
+    assert_eq!(public.get_sink_blue_score().await.unwrap(), 10);
+    assert_eq!(public.get_block(last, true).await.unwrap().header.hash, last);
+    public.get_virtual_chain_from_block_v2(SIMNET_GENESIS.hash, None, None).await.unwrap();
+    public.get_shielded_frontier(None).await.unwrap();
+    public.get_utxos_by_addresses(vec![pay_to]).await.unwrap();
+    public.get_fee_estimate().await.unwrap();
+    // A transaction is looked at by the node's own rules: one without inputs is turned down for
+    // what it is, not because the call is closed
+    let empty = kaspa_consensus_core::tx::Transaction::new(0, vec![], vec![], 0, kaspa_consensus_core::subnets::SUBNETWORK_ID_NATIVE, 0, vec![]);
+    let handed_in = public.submit_transaction((&empty).into(), false).await;
+    assert!(handed_in.as_ref().is_err_and(|error| !error.to_string().contains("does not serve miners")), "{handed_in:?}");
+    // And it tells of new blocks
+    let (sender, _receiver) = async_channel::unbounded();
+    public.start(Some(Arc::new(ChannelNotify::new(sender)))).await;
+    public.start_notify(Default::default(), VirtualDaaScoreChangedScope {}.into()).await.unwrap();
+
+    miner.disconnect().await.unwrap();
+    drop(miner);
+    miner_node.shutdown();
+    public.disconnect().await.unwrap();
+    drop(public);
+    public_node.shutdown();
+}
+
+/// A node started with `--hidepeers` (the one whose RPC port anybody can reach) says how many
+/// peers it has and which program each runs, and nothing that tells where a peer is or which
+/// node it is: no address, no id, and no list of the addresses the node knows. A node without
+/// the flag answers as it always did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn daemon_hides_peers_test() {
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("INFO");
+
+    let other_args = Args { simnet: true, unsafe_rpc: true, disable_upnp: true, ..Default::default() };
+    let public_args = Args { simnet: true, hide_peers: true, disable_upnp: true, ..Default::default() };
+    let total_fd_limit = 10;
+    let mut other_node = Daemon::new_random_with_args(other_args, total_fd_limit);
+    let mut public_node = Daemon::new_random_with_args(public_args, total_fd_limit);
+    let other = other_node.start().await;
+    let public = public_node.start().await;
+    other.add_peer(format!("127.0.0.1:{}", public_node.p2p_port).try_into().unwrap(), true).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // Without the flag: the peer's address, its id, and the addresses the node knows
+    let seen = other.get_connected_peer_info().await.unwrap().peer_info;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].address.port, public_node.p2p_port);
+    assert_ne!(seen[0].id, Default::default());
+    assert!(other.get_peer_addresses_call(None, GetPeerAddressesRequest {}).await.is_ok());
+
+    // With it: the count and the program, and nothing else about the peer
+    let peers = public.get_connected_peer_info().await.unwrap().peer_info;
+    assert_eq!(peers.len(), 1, "the number of peers stays readable");
+    assert!(peers[0].user_agent.contains("dahbad"), "{}", peers[0].user_agent);
+    assert!(!peers[0].is_outbound);
+    assert!(peers[0].address.ip.is_unspecified() && peers[0].address.port == 0, "{:?}", peers[0].address);
+    assert_eq!(peers[0].id, Default::default());
+    let known = public.get_peer_addresses_call(None, GetPeerAddressesRequest {}).await;
+    assert!(known.as_ref().is_err_and(|error| error.to_string().contains("does not hand out peer addresses")), "{known:?}");
+
+    other.disconnect().await.unwrap();
+    public.disconnect().await.unwrap();
+    other_node.shutdown();
+    public_node.shutdown();
 }

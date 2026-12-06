@@ -1131,6 +1131,27 @@ message GetBlockRewardInfoResponseMessage {
   RPCError error = 1000;
 }
 
+// GetShieldedFrontierRequestMessage asks for the shielded pool as of a block of
+// the chain between the pruning point and the newest block (the newest one if
+// no block is named).
+message GetShieldedFrontierRequestMessage {
+  optional bytes blockHash = 1;
+}
+
+message GetShieldedFrontierResponseMessage {
+  // The block the answer is for (32 bytes).
+  bytes blockHash = 1;
+  uint64 blueScore = 2;
+  uint64 daaScore = 3;
+  // What the pool holds, in sompi.
+  uint64 poolBalance = 4;
+  // The right edge of the note commitment tree, empty for an empty tree:
+  // position of the newest leaf (8 bytes LE) | that leaf (32) | ommers (32 each).
+  bytes frontier = 5;
+
+  RPCError error = 1000;
+}
+
 // GetSeqCommitLaneProofRequestMessage requests the witness needed to prove a
 // single KIP-21 lane against the seq_commit carried in blockHash's header.
 //

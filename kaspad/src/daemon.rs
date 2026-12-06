@@ -1,4 +1,10 @@
-use std::{fs, path::PathBuf, process::exit, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::exit,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_channel::unbounded;
 use kaspa_build_info::git;
@@ -9,7 +15,7 @@ use kaspa_consensus_core::{
     mining_rules::MiningRules,
 };
 use kaspa_consensus_notify::{root::ConsensusNotificationRoot, service::NotifyService};
-use kaspa_core::{core::Core, debug, info};
+use kaspa_core::{core::Core, debug, info, warn};
 use kaspa_core::{kaspad_env::version, task::tick::TickService};
 use kaspa_database::{
     prelude::{CachePolicy, DbWriter, DirectDbWriter, RocksDbPreset},
@@ -17,7 +23,7 @@ use kaspa_database::{
 };
 use kaspa_grpc_server::service::GrpcService;
 use kaspa_notify::{address::tracker::Tracker, subscription::context::SubscriptionContext};
-use kaspa_p2p_lib::Hub;
+use kaspa_p2p_lib::{Hub, OutboundChoice};
 use kaspa_p2p_mining::rule_engine::MiningRuleEngine;
 use kaspa_rpc_service::service::RpcCoreService;
 use kaspa_system_info::SystemInfo;
@@ -69,6 +75,11 @@ const CONSENSUS_DB: &str = "consensus";
 const UTXOINDEX_DB: &str = "utxoindex";
 const META_DB: &str = "meta";
 const META_DB_FILE_LIMIT: i32 = 5;
+/// A file in the main network's data folder: the hash of the first block of the chain the data
+/// belongs to. A node whose first block is another one does not use that data (see `create_core_with_runtime`).
+const FIRST_BLOCK_FILE: &str = "first-block";
+/// The name, before a number, that the data of a chain with another first block is moved to
+const DATA_SET_ASIDE: &str = "datadir-of-another-first-block";
 const DEFAULT_LOG_DIR: &str = "logs";
 
 fn get_home_dir() -> PathBuf {
@@ -79,11 +90,14 @@ fn get_home_dir() -> PathBuf {
 }
 
 /// Get the default application directory.
+/// Where a Tor that runs beside the node listens for SOCKS5, unless told otherwise
+const DEFAULT_PROXY_PORT: u16 = 9050;
+
 pub fn get_app_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
-    return get_home_dir().join("rusty-kaspa");
+    return get_home_dir().join("dahba");
     #[cfg(not(target_os = "windows"))]
-    return get_home_dir().join(".rusty-kaspa");
+    return get_home_dir().join(".dahba");
 }
 
 pub fn validate_args(args: &Args) -> ConfigResult<()> {
@@ -117,14 +131,22 @@ pub fn validate_args(args: &Args) -> ConfigResult<()> {
 }
 
 fn request_database_deletion_approval(approve: bool) -> bool {
-    let msg = "Node database is from a different Kaspad *DB* version and needs to be fully deleted, do you confirm the delete? (y/n)";
+    let msg = "Node database is from a different *DB* version and needs to be fully deleted, do you confirm the delete? (y/n)";
     request_database_deletion_approval_with_message(msg, approve)
 }
 
 fn request_database_deletion_approval_with_message(message: &str, approve: bool) -> bool {
     get_user_approval_or_exit(message, approve);
-    info!("Deleting databases due to incompatible Kaspad DB version");
+    info!("Deleting databases due to incompatible DB version");
     true // Approval was granted; rejection exits the process above.
+}
+
+/// Moves a data folder to a name beside it that is not taken, and returns that name
+fn move_data_aside(db_dir: &Path) -> PathBuf {
+    let network_dir = db_dir.parent().expect("the data folder is inside the network's folder");
+    let aside = (1u32..).map(|n| network_dir.join(format!("{DATA_SET_ASIDE}-{n}"))).find(|path| !path.exists()).unwrap();
+    fs::rename(db_dir, &aside).unwrap();
+    aside
 }
 
 fn get_user_approval_or_exit(message: &str, approve: bool) {
@@ -282,6 +304,12 @@ fn configure_rocksdb(args: &Args) -> (RocksDbPreset, Option<usize>, Option<PathB
 pub fn create_core_with_runtime(runtime: &Runtime, args: &Args, fd_total_budget: i32) -> (Arc<Core>, Arc<RpcCoreService>) {
     let network = args.network();
 
+    // Building the key which shielded transactions are verified with takes a few seconds. Done now, on
+    // the side, the first such transaction does not hold up validation for it.
+    std::thread::spawn(|| {
+        dahba_shielded::verifying_key();
+    });
+
     let mut fd_remaining: u32 = fd_total_budget.try_into().unwrap();
     let utxo_files_limit: i32 = if args.utxoindex {
         let utxo_files_limit = fd_remaining / 10;
@@ -337,7 +365,7 @@ pub fn create_core_with_runtime(runtime: &Runtime, args: &Args, fd_total_budget:
     let db_dir = app_dir.join(network.to_prefixed()).join(DEFAULT_DATA_DIR);
 
     // Print package name and version
-    info!("{} v{}", env!("CARGO_PKG_NAME"), git::with_short_hash(version()));
+    info!("dahbad v{}", git::with_short_hash(version()));
 
     assert!(!db_dir.to_str().unwrap().is_empty());
     info!("Application directory: {}", app_dir.display());
@@ -360,7 +388,7 @@ pub fn create_core_with_runtime(runtime: &Runtime, args: &Args, fd_total_budget:
     // Reset Condition: User explicitly requested a reset
     if is_db_reset_needed && db_dir.exists() {
         let msg = "Reset DB was requested -- this means the current databases will be fully deleted,
-do you confirm? (answer y/n or pass --yes to the Kaspad command line to confirm all interactive questions)";
+do you confirm? (answer y/n or pass --yes on the command line to confirm all interactive questions)";
         get_user_approval_or_exit(msg, args.yes);
         info!("Deleting databases");
         fs::remove_dir_all(&db_dir).unwrap();
@@ -408,39 +436,63 @@ do you confirm? (answer y/n or pass --yes to the Kaspad command line to confirm 
         .build()
         .unwrap();
 
+    // The main network's chain was started over once (December 5, 2026), and a program that is updated
+    // then opens on the data of the chain before: other blocks under the same folder name. Used as it
+    // is, the node would go on from that chain's blocks under this chain's rules. So the main network's
+    // data folder says which first block it belongs to, and data of another first block is moved aside
+    // under a new name. Nothing is deleted and nobody is asked: the chain may be all that a wallet's
+    // funds exist on, and the app has no terminal to ask on. The node then starts at its first block.
+    let main_network = !(args.testnet || args.devnet || args.simnet);
+    let first_block_file = db_dir.join(FIRST_BLOCK_FILE);
+    let first_block = config.genesis.hash.to_string();
+    let recorded_first_block =
+        if main_network { fs::read_to_string(&first_block_file).ok().map(|line| line.trim().to_owned()) } else { None };
+    let mut set_data_aside = false;
+
     // Reset Condition: Need to reset DB if we can't find genesis in current DB
-    if !is_db_reset_needed && (args.testnet || args.devnet || args.simnet) {
-        // Non-mainnet can be restarted, and when it does we need to reset the DB.
-        // This will check if the current Genesis can be found the active consensus
-        // DB (if one exists), and if not then ask to reset the DB.
-        let active_consensus_dir_name = MultiConsensusManagementStore::new(meta_db.clone()).active_consensus_dir_name().unwrap();
+    if !is_db_reset_needed {
+        match recorded_first_block {
+            Some(recorded) if recorded == first_block => debug!("The data folder belongs to this chain's first block."),
+            Some(_) => set_data_aside = true,
+            // Data without the file: a test network's (those can be restarted, and then the DB is
+            // reset), or the main network's from before the file was written. This will check if the
+            // current Genesis can be found the active consensus DB (if one exists). No main network
+            // data without the file has been pruned, so there the header is in the DB if the block is.
+            None => {
+                let active_consensus_dir_name =
+                    MultiConsensusManagementStore::new(meta_db.clone()).active_consensus_dir_name().unwrap();
 
-        match active_consensus_dir_name {
-            Some(dir_name) => {
-                let consensus_db = kaspa_database::prelude::ConnBuilder::default()
-                    .with_db_path(consensus_db_dir.clone().join(dir_name))
-                    .with_files_limit(1)
-                    .with_preset(rocksdb_preset)
-                    .with_wal_dir(wal_dir.clone())
-                    .with_cache_budget(cache_budget)
-                    .build()
-                    .unwrap();
+                match active_consensus_dir_name {
+                    Some(dir_name) => {
+                        let consensus_db = kaspa_database::prelude::ConnBuilder::default()
+                            .with_db_path(consensus_db_dir.clone().join(dir_name))
+                            .with_files_limit(1)
+                            .with_preset(rocksdb_preset)
+                            .with_wal_dir(wal_dir.clone())
+                            .with_cache_budget(cache_budget)
+                            .build()
+                            .unwrap();
 
-                let headers_store = DbHeadersStore::new(consensus_db, CachePolicy::Empty, CachePolicy::Empty);
+                        let headers_store = DbHeadersStore::new(consensus_db, CachePolicy::Empty, CachePolicy::Empty);
 
-                if headers_store.has(config.genesis.hash).unwrap() {
-                    debug!("Genesis is found in active consensus DB. No action needed.");
-                } else {
-                    let msg = "Genesis not found in active consensus DB. This happens when Testnets are restarted and your database needs to be fully deleted. Do you confirm the delete? (y/n)";
-                    get_user_approval_or_exit(msg, args.yes);
+                        if headers_store.has(config.genesis.hash).unwrap() {
+                            debug!("Genesis is found in active consensus DB. No action needed.");
+                        } else if main_network {
+                            set_data_aside = true;
+                        } else {
+                            let msg = "Genesis not found in active consensus DB. This happens when Testnets are restarted and your database needs to be fully deleted. Do you confirm the delete? (y/n)";
+                            get_user_approval_or_exit(msg, args.yes);
 
-                    is_db_reset_needed = true;
+                            is_db_reset_needed = true;
+                        }
+                    }
+                    None => {
+                        debug!("Consensus not initialized yet. Skipping genesis check.");
+                    }
                 }
             }
-            None => {
-                debug!("Consensus not initialized yet. Skipping genesis check.");
-            }
         }
+        is_db_reset_needed |= set_data_aside;
     }
 
     // Reset/upgrade condition: Handle mismatches against the current Kaspad DB version.
@@ -450,7 +502,7 @@ do you confirm? (answer y/n or pass --yes to the Kaspad command line to confirm 
 
         if version > LATEST_DB_VERSION {
             let msg = format!(
-                "Node database is from a newer Kaspad DB version ({version}) than this node supports ({LATEST_DB_VERSION}). Downgrading requires deleting the database, do you confirm the delete? (y/n)"
+                "Node database is from a newer DB version ({version}) than this node supports ({LATEST_DB_VERSION}). Downgrading requires deleting the database, do you confirm the delete? (y/n)"
             );
             is_db_reset_needed = request_database_deletion_approval_with_message(&msg, args.yes);
             continue 'db_upgrade;
@@ -532,8 +584,17 @@ Do you confirm? (y/n)";
         // Drop so that deletion works
         drop(meta_db);
 
-        // Delete
-        fs::remove_dir_all(db_dir.clone()).unwrap();
+        if set_data_aside {
+            let aside = move_data_aside(&db_dir);
+            warn!(
+                "The data in {} is of a chain with another first block. It was moved to {} and is not used. This node starts at its first block.",
+                db_dir.display(),
+                aside.display()
+            );
+        } else {
+            // Delete
+            fs::remove_dir_all(db_dir.clone()).unwrap();
+        }
 
         // Recreate the empty folders
         fs::create_dir_all(consensus_db_dir.as_path()).unwrap();
@@ -554,6 +615,11 @@ Do you confirm? (y/n)";
             .unwrap();
     }
 
+    if main_network {
+        // What is in the folder from here on is this chain's, or nothing yet
+        fs::write(&first_block_file, &first_block).unwrap();
+    }
+
     if !args.archival && MultiConsensusManagementStore::new(meta_db.clone()).is_archival_node().unwrap() {
         get_user_approval_or_exit(
             "--archival is set to false although the node was previously archival. Proceeding may delete archived data. Do you confirm? (y/n)",
@@ -568,6 +634,28 @@ Do you confirm? (y/n)";
     let outbound_target = if connect_peers.is_empty() { args.outbound_target } else { 0 };
     let inbound_limit = if connect_peers.is_empty() { args.inbound_limit } else { 0 };
     let dns_seeders = if connect_peers.is_empty() && !args.disable_dns_seeding { config.dns_seeders } else { &[] };
+
+    // A node that hides its address reaches its peers through Tor or a proxy and takes no
+    // connections from outside. Through Tor it asks for the network's seed names through Tor as
+    // well, so its own machine looks nothing up. Through a plain proxy it asks for none: that
+    // lookup would go out from its own address. Its peers then come from --addpeer or --connect
+    // and from what those peers tell.
+    let outbound = match (args.tor, args.proxy) {
+        (true, _) => OutboundChoice::Tor(get_app_dir_from_args(args).join(network.to_prefixed()).join("tor")),
+        (false, Some(proxy)) => OutboundChoice::Socks5(proxy.normalize(DEFAULT_PROXY_PORT).into()),
+        (false, None) => OutboundChoice::Direct,
+    };
+    let inbound_limit = if outbound.is_private() { 0 } else { inbound_limit };
+    let dns_seeders = if matches!(outbound, OutboundChoice::Socks5(_)) { &[][..] } else { dns_seeders };
+    match &outbound {
+        OutboundChoice::Tor(dir) => {
+            info!("Peers are reached through Tor (files in {}). No connections are taken from outside.", dir.display())
+        }
+        OutboundChoice::Socks5(proxy) => {
+            info!("Peers are reached through the proxy at {proxy}. No connections are taken from outside.")
+        }
+        OutboundChoice::Direct => {}
+    }
 
     let grpc_server_addr = args.rpclisten.unwrap_or(ContextualNetAddress::loopback()).normalize(config.default_rpc_port());
 
@@ -676,17 +764,20 @@ Do you confirm? (y/n)";
         hub.clone(),
         mining_rule_engine.clone(),
     ));
-    let p2p_service = Arc::new(P2pService::new(
-        flow_context.clone(),
-        connect_peers,
-        add_peers,
-        p2p_server_addr,
-        outbound_target,
-        inbound_limit,
-        dns_seeders,
-        config.default_p2p_port(),
-        p2p_tower_counters.clone(),
-    ));
+    let p2p_service = Arc::new(
+        P2pService::new(
+            flow_context.clone(),
+            connect_peers,
+            add_peers,
+            p2p_server_addr,
+            outbound_target,
+            inbound_limit,
+            dns_seeders,
+            config.default_p2p_port(),
+            p2p_tower_counters.clone(),
+        )
+        .with_outbound(outbound),
+    );
 
     let rpc_core_service = Arc::new(RpcCoreService::new(
         consensus_manager.clone(),

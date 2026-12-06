@@ -68,6 +68,8 @@ fn assert_pruning_point_smt_roundtrip(seed: u64) {
     kaspa_core::log::try_init_logger("warn");
 
     let mut params = DEVNET_PARAMS;
+    // The simulator's miners mine to public scripts and spend what they mined
+    params.public_rewards = true;
     apply_pruning_repro_params(&mut params);
     let config = Arc::new(
         ConfigBuilder::new(params)

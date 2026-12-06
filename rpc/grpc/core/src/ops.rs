@@ -91,6 +91,7 @@ pub enum KaspadPayloadOps {
     GetVirtualChainFromBlockV2,
     GetBlockRewardInfo,
     GetSeqCommitLaneProof,
+    GetShieldedFrontier,
 
     // Subscription commands for starting/stopping notifications
     NotifyBlockAdded,

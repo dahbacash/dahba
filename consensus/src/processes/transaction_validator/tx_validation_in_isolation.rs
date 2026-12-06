@@ -1,13 +1,18 @@
 use super::{
-    TransactionValidator,
+    TransactionValidator, UnprovenShielded,
     errors::{TxResult, TxRuleError},
 };
 use crate::constants::{MAX_SOMPI, TX_VERSION_TOCCATA};
+use dahba_shielded::{ShieldedBundle, ShieldedTxError};
+use kaspa_consensus_core::shielded::{SHIELDED_RECORD_SPK_VERSION, SHIELDED_REWARD_SPK_VERSION};
 use kaspa_consensus_core::subnets::{
-    CoinbaseSubnetwork, NativeSubnetwork, SUBNETWORK_NAMESPACE_LEN, SUBNETWORK_ZERO_TAIL_LEN, Subnetwork,
+    CoinbaseSubnetwork, NativeSubnetwork, SUBNETWORK_NAMESPACE_LEN, SUBNETWORK_ZERO_TAIL_LEN, ShieldedPoolsSubnetwork,
+    ShieldedSubnetwork, Subnetwork,
 };
 use kaspa_consensus_core::tx::Transaction;
+use kaspa_hashes::{Hash, HasherBase, ShieldedVerified};
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 
 impl TransactionValidator {
     /// Performs a variety of transaction validation checks which are independent of any
@@ -16,6 +21,17 @@ impl TransactionValidator {
     /// on checks here to be truly independent and avoid calling it multiple times wherever possible
     /// (e.g., BBT relies on mempool in isolation checks even though virtual daa score might have changed)   
     pub fn validate_tx_in_isolation(&self, tx: &Transaction) -> TxResult<()> {
+        match self.validate_tx_in_isolation_deferring_proof(tx)? {
+            Some(unproven) => self.verify_shielded(vec![unproven]).map_err(|(_, err)| err),
+            None => Ok(()),
+        }
+    }
+
+    /// The same checks, except that the proof and signatures of a shielded transaction are left for
+    /// [`Self::verify_shielded`], which takes many at once: verifying the proofs of a block together
+    /// costs a fraction of verifying them one by one. Returns `None` when nothing is left to verify,
+    /// because the transaction is not shielded or because this node verified it before.
+    pub fn validate_tx_in_isolation_deferring_proof(&self, tx: &Transaction) -> TxResult<Option<UnprovenShielded>> {
         self.check_transaction_inputs_in_isolation(tx)?;
         self.check_transaction_outputs_in_isolation(tx)?;
         self.check_coinbase_in_isolation(tx)?;
@@ -25,7 +41,31 @@ impl TransactionValidator {
         check_gas(tx)?;
         check_transaction_subnetwork(tx)?;
         check_transaction_version(tx)?;
-        check_tx_version_specific_fields(tx)
+        check_tx_version_specific_fields(tx)?;
+        if !tx.is_shielded() {
+            return Ok(None);
+        }
+        let (bundles, sighash) = dahba_shielded::check_structure(tx)?;
+        let key = shielded_verified_key(tx, &sighash);
+        Ok(if self.verified_shielded.lock().keys.contains(&key) { None } else { Some(UnprovenShielded { key, bundles, sighash }) })
+    }
+
+    /// Verifies the proofs and signatures of shielded transactions together. On failure, returns the
+    /// position in `unproven` of one that is invalid, and why.
+    pub fn verify_shielded(&self, unproven: Vec<UnprovenShielded>) -> Result<(), (usize, TxRuleError)> {
+        if unproven.is_empty() {
+            return Ok(());
+        }
+        self.shielded_verifications.fetch_add(unproven.len() as u64, Ordering::Relaxed);
+        let all_valid = dahba_shielded::verify_batch(unproven.iter().flat_map(bundles_to_verify)).is_ok();
+        for (index, unproven) in unproven.into_iter().enumerate() {
+            // A failed batch does not say which one was bad, so then they are gone through one by one
+            if !all_valid && let Err(err) = dahba_shielded::verify_batch(bundles_to_verify(&unproven)) {
+                return Err((index, ShieldedTxError::from(err).into()));
+            }
+            self.verified_shielded.lock().insert(unproven.key);
+        }
+        Ok(())
     }
 
     fn check_transaction_inputs_in_isolation(&self, tx: &Transaction) -> TxResult<()> {
@@ -76,7 +116,8 @@ impl TransactionValidator {
     }
 
     fn check_transaction_inputs_count(&self, tx: &Transaction) -> TxResult<()> {
-        if !tx.is_coinbase() && tx.inputs.is_empty() {
+        // A shielded transaction may be funded entirely from the pool
+        if !tx.is_coinbase() && !tx.is_shielded() && tx.inputs.is_empty() {
             return Err(TxRuleError::NoTxInputs);
         }
 
@@ -103,8 +144,20 @@ impl TransactionValidator {
             return Err(TxRuleError::TooBigScriptPublicKey(i, self.max_script_public_key_len));
         }
 
+        // Only consensus itself creates shielded pool records, and only a coinbase transaction pays
+        // block rewards
+        let reserved = |version| version == SHIELDED_RECORD_SPK_VERSION || version == SHIELDED_REWARD_SPK_VERSION && !tx.is_coinbase();
+        if let Some(i) = tx.outputs.iter().position(|out| reserved(out.script_public_key.version())) {
+            return Err(TxRuleError::ReservedScriptPublicKeyVersion(i));
+        }
+
         Ok(())
     }
+}
+
+/// The bundles of a transaction, each with the one hash of that transaction, which all of them sign
+fn bundles_to_verify(unproven: &UnprovenShielded) -> impl Iterator<Item = (&ShieldedBundle, [u8; 32])> {
+    unproven.bundles.iter().map(|bundle| (bundle, unproven.sighash))
 }
 
 fn check_duplicate_transaction_inputs(tx: &Transaction) -> TxResult<()> {
@@ -184,10 +237,27 @@ fn check_transaction_subnetwork(tx: &Transaction) -> TxResult<()> {
     match tx.subnetwork_id.as_bytes() {
         // Native and coinbase (reserved) subnetwork IDs are always allowed
         [NativeSubnetwork::FIRST_BYTE, rest @ ..] | [CoinbaseSubnetwork::FIRST_BYTE, rest @ ..] if rest == ZEROES_19 => Ok(()),
+        // The shielded subnetwork carries a shielded bundle as its payload
+        [ShieldedSubnetwork::FIRST_BYTE, rest @ ..] if rest == ZEROES_19 => Ok(()),
+        // The shielded pools subnetwork carries a list of them. A block may hold such a transaction
+        // only once token pools are on, which is a matter of the block's DAA score and so checked
+        // where that is at hand (`check_token_pools_are_on`).
+        [ShieldedPoolsSubnetwork::FIRST_BYTE, rest @ ..] if rest == ZEROES_19 => Ok(()),
         [_x, rest @ ..] if rest == ZEROES_19 => Err(TxRuleError::SubnetworksDisabled(tx.subnetwork_id)),
         bytes if tx.version >= TX_VERSION_TOCCATA && &bytes[SUBNETWORK_NAMESPACE_LEN..] == ZEROES_16 => Ok(()),
         _ => Err(TxRuleError::SubnetworksDisabled(tx.subnetwork_id)),
     }
+}
+
+/// Checks that the payload of a shielded transaction is a well-formed bundle whose proof and
+/// signatures are valid for this transaction
+/// What a verified bundle is remembered by: a hash of everything verification reads. The signing
+/// hash covers the transaction and what the bundle does; the payload adds the proof and signatures.
+/// It is computed here, from the bytes at hand, so nothing a peer says can stand in for it.
+fn shielded_verified_key(tx: &Transaction, sighash: &[u8; 32]) -> Hash {
+    let mut hasher = ShieldedVerified::new();
+    hasher.update(sighash).update(&tx.payload);
+    hasher.finalize()
 }
 
 fn check_tx_version_specific_fields(tx: &Transaction) -> TxResult<()> {
@@ -336,8 +406,38 @@ mod tests {
         tv.validate_tx_in_isolation(&valid_tx).unwrap();
 
         let mut tx: Transaction = valid_tx.clone();
-        tx.subnetwork_id = SubnetworkId::from_byte(3);
+        tx.subnetwork_id = SubnetworkId::from_byte(5);
         assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::SubnetworksDisabled(_)));
+
+        // The shielded pools subnetwork is known here, but only to transactions which carry a valid list
+        // of bundles. Whether a block may hold one yet is checked with the block's DAA score at hand
+        // (`check_token_pools_are_on`).
+        let mut tx: Transaction = valid_tx.clone();
+        tx.subnetwork_id = SubnetworkId::from_byte(4);
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::InvalidShielded(_)));
+
+        // The shielded subnetwork is open, but only to transactions which carry a valid bundle
+        let mut tx: Transaction = valid_tx.clone();
+        tx.subnetwork_id = SubnetworkId::from_byte(3);
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::InvalidShielded(_)));
+        tx.inputs = vec![];
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::InvalidShielded(_)));
+
+        // Outputs cannot pose as shielded pool records
+        let mut tx: Transaction = valid_tx.clone();
+        tx.outputs[0].script_public_key = ScriptPublicKey::new(u16::MAX, scriptvec![]);
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::ReservedScriptPublicKeyVersion(0)));
+
+        // Nor as block rewards, which only a coinbase transaction pays
+        let reward = kaspa_consensus_core::shielded::reward_script(&[7; 43]);
+        let mut tx: Transaction = valid_tx.clone();
+        tx.outputs[0].script_public_key = reward.clone();
+        assert_match!(tv.validate_tx_in_isolation(&tx), Err(TxRuleError::ReservedScriptPublicKeyVersion(0)));
+        let mut cb = valid_cb.clone();
+        cb.outputs[0].script_public_key = reward;
+        tv.validate_tx_in_isolation(&cb).unwrap();
+        cb.outputs[0].script_public_key = ScriptPublicKey::new(u16::MAX, scriptvec![]);
+        assert_match!(tv.validate_tx_in_isolation(&cb), Err(TxRuleError::ReservedScriptPublicKeyVersion(0)));
 
         let mut tx = valid_tx.clone();
         tx.inputs = vec![];

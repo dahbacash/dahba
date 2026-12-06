@@ -1,0 +1,64 @@
+# Dahba's graphics-card miner. A workspace of its own, apart from the node's:
+# it is Kaspa's open-source miner (github.com/tmrlvi/kaspa-miner, MIT/Apache-2.0)
+# with the last hash of the proof of work swapped for Dahba's.
+[package]
+name = "kaspa-miner"
+version = "0.1.0"
+edition = "2021"
+license = "MIT/Apache-2.0"
+authors = ["Elichai <elichai.turkel@gmail.com>", "Dahba developers"]
+description = "A graphics-card and processor miner for Dahba"
+
+[[bin]]
+name = "dahba-miner"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1.17", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+futures-util = "0.3"
+tokio-stream = { version = "0.1", features = ["net"] }
+num_cpus = "1"
+rand = "0.8"
+blake3 = "1"
+clap = { version = "3.0", features = ["color", "derive"] }
+log = "0.4"
+env_logger = "0.9"
+keccak = "0.1"
+parking = { package = "parking_lot", version = "0.12", optional = true }
+libloading = "0.7"
+tokio-util = { version = "0.7.0", features = ["codec"] }
+serde_json = "1.0"
+serde_repr = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+futures = "0.3.21"
+bytes = "1.1.0"
+async-trait = "0.1"
+num = "0.4"
+hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+nix = "0.25"
+
+[features]
+default = ["parking_lot"]
+parking_lot = ["parking", "tokio/parking_lot"]
+bench = []
+no-asm = []
+
+[target.'cfg(target_os = "windows")'.dependencies]
+kernel32-sys = "0.2"
+win32console = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+sha3 = "0.10"
+
+[workspace]
+members = ["plugins/*"]
+default-members = [".", "plugins/opencl"]

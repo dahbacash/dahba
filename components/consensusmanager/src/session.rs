@@ -429,6 +429,13 @@ impl ConsensusSessionOwned {
         self.clone().spawn_blocking(move |c| c.is_chain_block(hash)).await
     }
 
+    pub async fn async_get_shielded_tip(
+        &self,
+        block: Option<Hash>,
+    ) -> ConsensusResult<(Hash, kaspa_consensus_core::shielded::ShieldedTip)> {
+        self.clone().spawn_blocking(move |c| c.get_shielded_tip(block)).await
+    }
+
     pub async fn async_get_seq_commit_lane_proof(&self, block_hash: Hash, lane_key: Hash) -> ConsensusResult<SeqCommitLaneProof> {
         self.clone().spawn_blocking(move |c| c.get_seq_commit_lane_proof(block_hash, lane_key)).await
     }

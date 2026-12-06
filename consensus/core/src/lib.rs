@@ -33,6 +33,7 @@ pub mod mining_rules;
 pub mod muhash;
 pub mod network;
 pub mod pruning;
+pub mod shielded;
 pub mod sign;
 pub mod subnets;
 pub mod trusted;

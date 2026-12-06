@@ -1552,7 +1552,6 @@ async fn get_config_json() -> String {
             "var_diff_stats": config.global.var_diff_stats,
             "extranonce_size": config.global.extranonce_size,
             "pow2_clamp": config.global.pow2_clamp,
-            "coinbase_tag_suffix": config.global.coinbase_tag_suffix,
             // Instance fields (from first instance for backward compatibility)
             "stratum_port": first_instance.map(|i| &i.stratum_port),
             "min_share_diff": first_instance.map(|i| i.min_share_diff),
@@ -1614,14 +1613,6 @@ async fn update_config_from_json(json_body: &str) -> Result<(), Box<dyn std::err
     }
     if let Some(clamp) = updates.get("pow2_clamp").and_then(|v| v.as_bool()) {
         config.global.pow2_clamp = clamp;
-    }
-    if let Some(suffix) = updates.get("coinbase_tag_suffix") {
-        if suffix.is_null() {
-            config.global.coinbase_tag_suffix = None;
-        } else if let Some(s) = suffix.as_str() {
-            let trimmed = s.trim();
-            config.global.coinbase_tag_suffix = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
-        }
     }
 
     // Update first instance fields if provided (for single-instance mode compatibility)

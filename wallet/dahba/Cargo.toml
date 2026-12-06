@@ -1,0 +1,33 @@
+[package]
+name = "dahba-wallet"
+description = "Dahba wallet engine: one seed phrase, public and private funds"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors = ["Dahba developers"]
+include.workspace = true
+license.workspace = true
+
+[dependencies]
+argon2.workspace = true
+bincode.workspace = true
+blake2b_simd.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+dahba-shielded.workspace = true
+kaspa-addresses.workspace = true
+kaspa-bip32.workspace = true
+kaspa-consensus-core.workspace = true
+kaspa-hashes.workspace = true
+kaspa-rpc-core.workspace = true
+kaspa-txscript.workspace = true
+rand.workspace = true
+rayon.workspace = true
+secp256k1.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+web-time = "1.1"
+zeroize.workspace = true
+
+[lints]
+workspace = true

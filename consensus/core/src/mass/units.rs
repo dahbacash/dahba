@@ -3,6 +3,15 @@ use serde::{Deserialize, Serialize};
 
 pub const GRAMS_PER_COMPUTE_BUDGET_UNIT: u64 = 100;
 pub const GRAMS_PER_SIGOP_COUNT_UNIT: u64 = 1000;
+
+/// Compute mass of one action of a shielded bundle. At this price a block fits five ordinary
+/// (two-action) private payments, fifty a second.
+///
+/// What that costs a node, measured on Apple silicon (`verification_cost` in `dahba-shielded`):
+/// verifying one such payment alone, as when it arrives, takes 21.5 ms of one core (8 ms on four);
+/// verifying the five of a block together takes 30 ms of one core (14 ms on four), and nothing for
+/// the ones the node already verified when they arrived. A signature check is about 0.05 ms.
+pub const GRAMS_PER_SHIELDED_ACTION: u64 = 40_000;
 pub const SCRIPT_UNITS_PER_GRAM: u64 = 100;
 pub const SCRIPT_UNITS_PER_COMPUTE_BUDGET_UNIT: u64 = GRAMS_PER_COMPUTE_BUDGET_UNIT * SCRIPT_UNITS_PER_GRAM;
 

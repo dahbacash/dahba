@@ -127,6 +127,8 @@ impl ConsensusServices {
             params.deflationary_phase_daa_score,
             params.pre_deflationary_phase_base_subsidy,
             params.bps_history(),
+            params.public_rewards,
+            params.untagged_blocks_activation,
         );
 
         let mass_calculator =
@@ -143,6 +145,7 @@ impl ConsensusServices {
             tx_script_cache_counters,
             mass_calculator.clone(),
             params.mass_per_sig_op,
+            params.token_pools_activation,
         );
 
         let pruning_point_manager = PruningPointManager::new(

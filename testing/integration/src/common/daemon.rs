@@ -110,7 +110,8 @@ pub struct Daemon {
     shutdown_requested: Listener,
     workers: Option<Vec<std::thread::JoinHandle<()>>>,
 
-    _appdir_tempdir: TempDir,
+    /// None for a daemon that was given a folder of the test's own (see `Daemon::new_in_dir`)
+    _appdir_tempdir: Option<TempDir>,
 }
 
 fn free_port() -> u16 {
@@ -152,9 +153,21 @@ impl Daemon {
         Self::with_manager(client_manager, fd_total_budget)
     }
 
+    /// A daemon on a folder the test keeps, so that a second daemon can be started on what the
+    /// first one left there
+    pub fn new_in_dir(mut args: Args, appdir: &std::path::Path, fd_total_budget: i32) -> Daemon {
+        Self::fill_args_with_random_ports(&mut args);
+        args.appdir = Some(appdir.to_str().unwrap().to_owned());
+        Self::with_manager_and_dir(Arc::new(ClientManager::new(args)), None, fd_total_budget)
+    }
+
     pub fn with_manager(client_manager: Arc<ClientManager>, fd_total_budget: i32) -> Daemon {
         let appdir_tempdir = get_kaspa_tempdir();
         client_manager.args.write().appdir = Some(appdir_tempdir.path().to_str().unwrap().to_owned());
+        Self::with_manager_and_dir(client_manager, Some(appdir_tempdir), fd_total_budget)
+    }
+
+    fn with_manager_and_dir(client_manager: Arc<ClientManager>, appdir_tempdir: Option<TempDir>, fd_total_budget: i32) -> Daemon {
         let (core, _) = create_core_with_runtime(&Default::default(), &client_manager.args.read(), fd_total_budget);
         let async_service = &Arc::downcast::<AsyncRuntime>(core.find(AsyncRuntime::IDENT).unwrap().into_any_arc()).unwrap();
         let rpc_core_service =

@@ -7,6 +7,7 @@ mod data_stack;
 pub mod error;
 pub mod hex;
 pub mod opcodes;
+pub mod quantum;
 pub mod result;
 pub mod script_builder;
 pub mod script_class;
@@ -29,7 +30,6 @@ pub mod zk_deps {
     pub use ark_serialize;
     pub use ark_snark;
     pub use risc0_binfmt;
-    pub use risc0_circuit_recursion;
     pub use risc0_core;
     pub use risc0_zkp;
 }
@@ -268,6 +268,8 @@ pub fn p2sh_sig_scanner(signature_script: &[u8], spk: &ScriptPublicKey) -> u64 {
             | codes::OpCheckSigECDSA
             | codes::OpCheckSigFromStack
             | codes::OpCheckSigFromStackECDSA => sigops = sigops.saturating_add(1),
+            codes::OpCheckSigMlDsa => sigops = sigops.saturating_add(quantum::ML_DSA_SIG_OPS as u64),
+            codes::OpCheckSigSlhDsa => sigops = sigops.saturating_add(quantum::SLH_DSA_SIG_OPS as u64),
             codes::OpCheckMultiSig | codes::OpCheckMultiSigVerify | codes::OpCheckMultiSigECDSA => {
                 sigops = sigops.saturating_add(multisig_count.unwrap_or(MAX_PUB_KEYS_PER_MUTLTISIG as u64));
             }
@@ -400,6 +402,8 @@ fn get_sig_op_count_by_opcodes<T: VerifiableTransaction, Reused: SigHashReusedVa
             Ok(op) => {
                 match op.value() {
                     codes::OpCheckSig | codes::OpCheckSigVerify | codes::OpCheckSigECDSA => num_sigs += 1,
+                    codes::OpCheckSigMlDsa => num_sigs += quantum::ML_DSA_SIG_OPS as u64,
+                    codes::OpCheckSigSlhDsa => num_sigs += quantum::SLH_DSA_SIG_OPS as u64,
                     codes::OpCheckMultiSig | codes::OpCheckMultiSigVerify | codes::OpCheckMultiSigECDSA => {
                         if i == 0 {
                             num_sigs += MAX_PUB_KEYS_PER_MUTLTISIG as u64;
@@ -870,6 +874,25 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             let valid = sig.verify(&secp_msg, &pk).is_ok();
             self.sig_cache.insert(sig_cache_key, valid);
             Ok(valid)
+        }
+    }
+
+    /// A quantum-safe check: `sig` has to be the signature, in `scheme`, of the same hash a Schnorr
+    /// signature of this input signs. Not cached: the two caches hold secp256k1 values.
+    fn check_quantum_safe_signature(
+        &mut self,
+        scheme: quantum::Scheme,
+        hash_type: SigHashType,
+        key: &[u8],
+        sig: &[u8],
+    ) -> Result<bool, TxScriptError> {
+        match self.script_source {
+            ScriptSource::TxInput { tx, idx, .. } => {
+                self.consume_sig_op_cost(scheme.check_sig_ops())?;
+                let msg_hash = calc_schnorr_signature_hash(tx, idx, hash_type, self.reused_values);
+                scheme.verify(key, sig, &msg_hash.as_bytes())
+            }
+            _ => Err(TxScriptError::NotATransactionInput),
         }
     }
 

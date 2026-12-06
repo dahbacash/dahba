@@ -11,7 +11,8 @@ use std::sync::{Arc, LazyLock};
 static BIG_JOB_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r".*(BzMiner|IceRiverMiner).*").unwrap());
 
 /// Regex for matching wallet addresses
-static WALLET_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"kaspa(test|dev)?:([a-z0-9]{61}|[a-z0-9]{63})").unwrap());
+static WALLET_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"dahba(test|sim|dev)?1([a-z0-9]{61}|[a-z0-9]{63}|[a-z0-9]{79})").unwrap());
 
 /// Default logger configuration
 pub fn default_logger() {
@@ -185,7 +186,6 @@ pub async fn handle_authorize(
     tracing::debug!("[AUTHORIZE] ===== AUTHORIZE REQUEST FROM {} =====", ctx.remote_addr);
     tracing::debug!("[AUTHORIZE] Event ID: {:?}", event.id);
     tracing::debug!("[AUTHORIZE] Params count: {}", event.params.len());
-    tracing::debug!("[AUTHORIZE] Full params: {:?}", event.params);
 
     tracing::info!("[HANDSHAKE] authorize from {}:{} params_count={}", ctx.remote_addr, ctx.remote_port, event.params.len());
 
@@ -196,7 +196,10 @@ pub async fn handle_authorize(
 
     let address_value = event.params.first().ok_or("missing address parameter")?;
 
-    let address_str = address_value.as_str().ok_or("expected param[0] to be address string")?;
+    // A miner may sign in with a mining key in place of an address. The key is put away here, before
+    // anything is logged, and the miner goes by its wallet's address from this line on.
+    let address_str = crate::mining_key::register_login(address_value.as_str().ok_or("expected param[0] to be address string")?);
+    let address_str = address_str.as_str();
 
     tracing::debug!("[AUTHORIZE] Address string from params[0]: '{}'", address_str);
 
@@ -220,6 +223,14 @@ pub async fn handle_authorize(
     tracing::debug!("[AUTHORIZE] Cleaning wallet address: '{}'", address);
     address = clean_wallet(&address)?;
     tracing::debug!("[AUTHORIZE] Cleaned address: '{}'", address);
+
+    // On the main network a miner gives its wallet's mining key, so that every block names a new
+    // address. One that gave an address is told so and gets no work.
+    if let Err(reason) = crate::mining_key::check_miner(&address) {
+        tracing::warn!("[AUTHORIZE] {}:{} turned away: {}", ctx.remote_addr, ctx.remote_port, reason);
+        let _ = ctx.reply(JsonRpcResponse::error(event.id.clone(), 24, &reason, None)).await;
+        return Err(reason.into());
+    }
 
     tracing::debug!("[AUTHORIZE] Final parsed - address: '{}', worker: '{}', canxium: '{}'", address, worker_name, canxium_address);
 
@@ -324,14 +335,15 @@ fn process_canxium_address(address: &str) -> String {
 
 /// Clean and validate wallet address
 fn clean_wallet(input: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    // Try to decode as Kaspa address (supports kaspa:, kaspatest:, kaspadev:)
+    // Try to decode as an address of any network (dahba1..., dahbatest1..., dahbadev1...)
     if Address::try_from(input).is_ok() {
         return Ok(input.to_string());
     }
 
-    // Try with kaspa: prefix if no recognized prefix
-    if !input.starts_with("kaspa:") && !input.starts_with("kaspatest:") && !input.starts_with("kaspadev:") {
-        return clean_wallet(&format!("kaspa:{}", input));
+    // Try with the main network's word if there is none. The body of an address never holds the
+    // separator, so a text without one has no word in front.
+    if !input.contains(kaspa_addresses::SEPARATOR) {
+        return clean_wallet(&format!("dahba{}{}", kaspa_addresses::SEPARATOR, input));
     }
 
     // Try regex match

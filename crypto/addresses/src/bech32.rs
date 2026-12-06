@@ -98,49 +98,60 @@ fn conv5to8(payload: &[u8]) -> Vec<u8> {
     eight_bit
 }
 
+/// The body of an address, which is the text after the separator: `payload` in the address alphabet, followed by a checksum
+/// which also covers `prefix`. Public so that other kinds of address can share the format.
+pub fn encode_body(prefix: &str, payload: &[u8]) -> String {
+    // Convert into 5 bits vector
+    let fivebit_payload = conv8to5(payload);
+    let fivebit_prefix = prefix.as_bytes().iter().copied().map(|c| c & 0x1fu8);
+
+    let checksum = checksum(fivebit_payload.as_slice(), fivebit_prefix);
+
+    String::from_utf8(
+        [fivebit_payload, conv8to5(&checksum.to_be_bytes()[3..])].concat().iter().map(|c| CHARSET[*c as usize]).collect(),
+    )
+    .expect("All character are valid utf-8")
+}
+
+/// The reverse of [`encode_body`]: the payload, if the text is well-formed and its checksum fits `prefix`.
+pub fn decode_body(prefix: &str, body: &str) -> Result<Vec<u8>, AddressError> {
+    // From letters to bytes
+    let mut err = Ok(());
+    let body_u5 = body
+        .as_bytes()
+        .iter()
+        .scan(&mut err, |err, b| match *REV_CHARSET.get(*b as usize).unwrap_or(&100) {
+            100 => {
+                **err = Err(AddressError::DecodingError(*b as char));
+                None
+            }
+            i => Some(i),
+        })
+        .collect::<Vec<u8>>();
+    err?;
+
+    let split_at = body.len().checked_sub(8).ok_or(AddressError::BadPayload)?;
+    let (payload_u5, checksum_u5) = body_u5.split_at(split_at);
+    let fivebit_prefix = prefix.as_bytes().iter().copied().map(|c| c & 0x1fu8);
+
+    // Convert to number
+    let checksum_ =
+        u64::from_be_bytes([vec![0u8; 3], conv5to8(checksum_u5)].concat().try_into().map_err(|_| AddressError::BadChecksumSize)?);
+
+    if checksum(payload_u5, fivebit_prefix) != checksum_ {
+        return Err(AddressError::BadChecksum);
+    }
+
+    Ok(conv5to8(payload_u5))
+}
+
 impl Address {
     pub(crate) fn encode_payload(&self) -> String {
-        // Convert into 5 bits vector
-        let fivebit_payload = conv8to5(&[[self.version as u8].as_slice(), self.payload.as_slice()].concat());
-        let fivebit_prefix = self.prefix.as_str().as_bytes().iter().copied().map(|c| c & 0x1fu8);
-
-        let checksum = checksum(fivebit_payload.as_slice(), fivebit_prefix);
-
-        String::from_utf8(
-            [fivebit_payload, conv8to5(&checksum.to_be_bytes()[3..])].concat().iter().map(|c| CHARSET[*c as usize]).collect(),
-        )
-        .expect("All character are valid utf-8")
+        encode_body(self.prefix.as_str(), &[[self.version as u8].as_slice(), self.payload.as_slice()].concat())
     }
 
     pub(crate) fn decode_payload(prefix: Prefix, address: &str) -> Result<Self, AddressError> {
-        // From letters to bytes
-        let mut err = Ok(());
-        let address_u5 = address
-            .as_bytes()
-            .iter()
-            .scan(&mut err, |err, b| match *REV_CHARSET.get(*b as usize).unwrap_or(&100) {
-                100 => {
-                    **err = Err(AddressError::DecodingError(*b as char));
-                    None
-                }
-                i => Some(i),
-            })
-            .collect::<Vec<u8>>();
-        err?;
-
-        let split_at = address.len().checked_sub(8).ok_or(AddressError::BadPayload)?;
-        let (payload_u5, checksum_u5) = address_u5.split_at(split_at);
-        let fivebit_prefix = prefix.as_str().as_bytes().iter().copied().map(|c| c & 0x1fu8);
-
-        // Convert to number
-        let checksum_ =
-            u64::from_be_bytes([vec![0u8; 3], conv5to8(checksum_u5)].concat().try_into().map_err(|_| AddressError::BadChecksumSize)?);
-
-        if checksum(payload_u5, fivebit_prefix) != checksum_ {
-            return Err(AddressError::BadChecksum);
-        }
-
-        let payload_u8 = conv5to8(payload_u5);
+        let payload_u8 = decode_body(prefix.as_str(), address)?;
         let (version, payload) = payload_u8.split_first().ok_or(AddressError::BadPayload)?;
         Self::try_new(prefix, (*version).try_into()?, payload)
     }

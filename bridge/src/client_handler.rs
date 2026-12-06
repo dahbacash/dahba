@@ -1,5 +1,8 @@
 use crate::{
-    hasher::{calculate_target, generate_iceriver_job_params, generate_job_header, generate_large_job_params, serialize_block_header},
+    hasher::{
+        calculate_target, generate_iceriver_job_params, generate_job_header, generate_large_job_params, serialize_block_header,
+        share_diff_cap,
+    },
     jsonrpc_event::JsonRpcEvent,
     mining_state::{GetMiningState, Job, MiningState},
     prom::*,
@@ -21,8 +24,6 @@ static BIG_JOB_REGEX: once_cell::sync::Lazy<Regex> =
 
 const BALANCE_DELAY: Duration = Duration::from_secs(60);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
-
-static GLOBAL_NEXT_EXTRANONCE: AtomicI32 = AtomicI32::new(0);
 
 pub struct ClientHandler {
     clients: Arc<Mutex<HashMap<i32, Arc<StratumContext>>>>,
@@ -88,61 +89,16 @@ impl ClientHandler {
         self.share_handler.get_create_stats(ctx);
     }
 
-    /// Assign extranonce to a client based on detected miner type
-    /// Called from handle_subscribe after miner type is detected
+    /// The bridge gives no miner an extranonce: every miner picks its whole nonce. Kaspa's bridge
+    /// handed each miner that connected the next number of a counter (0, 1, 2 ...) to put at the front
+    /// of every nonce, so that miners sharing one template would not try the same nonces. The nonce
+    /// is in the block, though, so all blocks of one miner began with its number and could be told
+    /// to be its, and set apart from blocks mined without a bridge. Here a template names a new
+    /// reward address for every miner and the miners pick nonces at random, so no two miners search
+    /// the same numbers anyway.
     pub fn assign_extranonce_for_miner(&self, ctx: &StratumContext, remote_app: &str) {
-        use std::sync::atomic::Ordering;
-
-        // Detect miner type and determine required extranonce size
-        // Bitmain (GodMiner) requires extranonce_size = 0 (no extranonce)
-        // IceRiver, BzMiner, Goldshell require extranonce_size = 2
-        let remote_app_lower = remote_app.to_lowercase();
-        let is_bitmain =
-            remote_app_lower.contains("godminer") || remote_app_lower.contains("bitmain") || remote_app_lower.contains("antminer");
-
-        let required_extranonce_size = if is_bitmain { 0 } else { 2 };
-
-        let extranonce = if required_extranonce_size > 0 {
-            // Calculate max extranonce for size 2
-            let max_extranonce = (2_f64.powi(16) - 1.0) as i32; // 2 bytes = 16 bits = 65535
-
-            #[allow(clippy::arithmetic_side_effects, reason = "val + 1 is evaluated only for val < max_extranonce = 65535.")]
-            let next = GLOBAL_NEXT_EXTRANONCE
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |val| if val < max_extranonce { Some(val + 1) } else { Some(0) });
-
-            if next.is_err() || next.unwrap() >= max_extranonce {
-                warn!("wrapped extranonce! new clients may be duplicating work...");
-            }
-
-            let extranonce_val = next.unwrap_or(0);
-            #[allow(
-                clippy::arithmetic_side_effects,
-                reason = "required_extranonce_size is selected from {0, 2}, so the product is at most 4."
-            )]
-            let extranonce_str = format!("{:0width$x}", extranonce_val, width = (required_extranonce_size * 2) as usize);
-            debug!(
-                "[AUTO-EXTRANONCE] Assigned extranonce '{}' (value: {}, size: {} bytes) to {} miner '{}'",
-                extranonce_str,
-                extranonce_val,
-                required_extranonce_size,
-                if is_bitmain { "Bitmain" } else { "IceRiver/BzMiner/Goldshell" },
-                remote_app
-            );
-            extranonce_str
-        } else {
-            debug!("[AUTO-EXTRANONCE] Assigned empty extranonce (size: 0 bytes) to Bitmain miner '{}'", remote_app);
-            String::new()
-        };
-
-        *ctx.extranonce.lock() = extranonce.clone();
-
-        debug!(
-            "[AUTO-EXTRANONCE] Client {} extranonce set to '{}' (detected miner: '{}', type: {})",
-            ctx.remote_addr,
-            extranonce,
-            remote_app,
-            if is_bitmain { "Bitmain" } else { "IceRiver/BzMiner/Goldshell" }
-        );
+        ctx.extranonce.lock().clear();
+        debug!("[EXTRANONCE] Client {} ('{}') gets none and picks its whole nonce", ctx.remote_addr, remote_app);
     }
 
     pub fn on_disconnect(&self, ctx: &StratumContext) {
@@ -290,6 +246,9 @@ impl ClientHandler {
                     return;
                 }
             };
+
+            // A share is never harder than a block (see `share_diff_cap`)
+            let min_diff = min_diff.min(share_diff_cap(&calculate_target(block.header.bits as u64)));
 
             // Create Job struct with both block and pre_pow_hash
             let job = Job { block: block.clone(), pre_pow_hash };
@@ -572,6 +531,9 @@ impl ClientHandler {
 
                 // Calculate target
                 let big_diff = calculate_target(block.header.bits as u64);
+                // A share is never harder than a block (see `share_diff_cap`)
+                let diff_cap = share_diff_cap(&big_diff);
+                let min_diff = min_diff.min(diff_cap);
                 state.set_big_diff(big_diff);
 
                 // Serialize header - now returns Hash type directly
@@ -651,6 +613,13 @@ impl ClientHandler {
                             share_handler.set_client_vardiff(&client_clone, current_diff);
                             share_handler.start_client_vardiff(&client_clone);
                             var_diff = current_diff;
+                        }
+
+                        // The network got easier than this miner's share difficulty, or the share
+                        // counter asks for more than a block: hold it at the block's difficulty
+                        if var_diff > diff_cap {
+                            share_handler.set_client_vardiff(&client_clone, diff_cap);
+                            var_diff = diff_cap;
                         }
 
                         if var_diff != current_diff {

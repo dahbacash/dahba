@@ -1,6 +1,7 @@
 pub(crate) mod bounds;
 pub mod errors;
 mod processor;
+mod shielded;
 mod utxo_inquirer;
 mod utxo_validation;
 pub use processor::*;

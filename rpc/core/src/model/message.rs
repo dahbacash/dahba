@@ -3741,6 +3741,78 @@ impl Deserializer for GetSeqCommitLaneProofRequest {
     }
 }
 
+/// Asks for the shielded pool as of a block of the chain between the pruning point and the
+/// newest block; with no block named, as of the newest one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetShieldedFrontierRequest {
+    pub block_hash: Option<RpcHash>,
+}
+
+impl GetShieldedFrontierRequest {
+    pub fn new(block_hash: Option<RpcHash>) -> Self {
+        Self { block_hash }
+    }
+}
+
+impl Serializer for GetShieldedFrontierRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Option<RpcHash>, &self.block_hash, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetShieldedFrontierRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(Option<RpcHash>, reader)?;
+        Ok(Self { block_hash })
+    }
+}
+
+/// The shielded pool as of a chain block: what a wallet needs to start reading the chain at that
+/// block instead of at the first one. From there it can follow the note commitment tree, and so
+/// prove the spend of any note it receives later.
+///
+/// `frontier` is the right edge of the tree, empty for a tree with no leaves: the position of the
+/// newest leaf (8 bytes, little endian), that leaf (32 bytes), then, from the leaves up, the root
+/// of every full subtree to the left of the path from that leaf to the root (32 bytes each).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetShieldedFrontierResponse {
+    pub block_hash: RpcHash,
+    pub blue_score: u64,
+    pub daa_score: u64,
+    /// What the pool holds, in sompi
+    pub pool_balance: u64,
+    pub frontier: Vec<u8>,
+}
+
+impl Serializer for GetShieldedFrontierResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.block_hash, writer)?;
+        store!(u64, &self.blue_score, writer)?;
+        store!(u64, &self.daa_score, writer)?;
+        store!(u64, &self.pool_balance, writer)?;
+        store!(Vec<u8>, &self.frontier, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetShieldedFrontierResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let block_hash = load!(RpcHash, reader)?;
+        let blue_score = load!(u64, reader)?;
+        let daa_score = load!(u64, reader)?;
+        let pool_balance = load!(u64, reader)?;
+        let frontier = load!(Vec<u8>, reader)?;
+        Ok(Self { block_hash, blue_score, daa_score, pool_balance, frontier })
+    }
+}
+
 /// Self-contained witness a client can verify locally against the block header's
 /// `seq_commit` (= `accepted_id_merkle_root`).
 ///

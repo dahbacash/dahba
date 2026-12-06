@@ -169,7 +169,8 @@ impl MiningManager {
                         //
                         // For all other errors, we do remove the redeemers.
 
-                        let removal_result = if *err == TxRuleError::MissingTxOutpoints {
+                        // A spent shielded note is the same situation as a missing outpoint.
+                        let removal_result = if matches!(err, TxRuleError::MissingTxOutpoints | TxRuleError::ShieldedNoteSpent) {
                             #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
                             {
                                 missing_outpoint += 1;
@@ -228,7 +229,7 @@ impl MiningManager {
     pub(crate) fn get_realtime_feerate_estimations_verbose(
         &self,
         consensus: &dyn ConsensusApi,
-        prefix: kaspa_addresses::Prefix,
+        _prefix: kaspa_addresses::Prefix,
     ) -> MiningManagerResult<FeeEstimateVerbose> {
         let args = FeerateEstimatorArgs::new(self.config.network_blocks_per_second, self.config.mempool_mass_cofactors.reference);
         let network_mass_per_second = args.network_mass_per_second();
@@ -249,12 +250,8 @@ impl MiningManager {
         };
         // calculate next_block_template_feerate_xxx
         {
-            let script_public_key = kaspa_txscript::pay_to_address_script(&kaspa_addresses::Address::new(
-                prefix,
-                kaspa_addresses::Version::PubKey,
-                &[0u8; 32],
-            ));
-            let miner_data: MinerData = MinerData::new(script_public_key, vec![]);
+            // A template nobody mines, so its reward goes nowhere real
+            let miner_data: MinerData = MinerData::new(dahba_shielded::reward::template_only_script(), vec![]);
 
             let BlockTemplate { block: kaspa_consensus_core::block::MutableBlock { transactions, .. }, calculated_fees, .. } =
                 self.get_block_template(consensus, &miner_data)?;
@@ -712,7 +709,10 @@ impl MiningManager {
                         }
                     }
 
-                    match x.is_fully_populated() {
+                    // A transaction with no inputs (a private payment) has nothing to populate, so "all populated"
+                    // says nothing about it: it goes to consensus, which looks at its notes, and it is announced
+                    // again with the others. Without that a miner that connects after it was sent never hears of it.
+                    match x.is_fully_populated() && !x.tx.inputs.is_empty() {
                         false => Some(x),
                         true => {
                             // If all entries are populated with mempool UTXOs, we already know the transaction is valid
@@ -779,7 +779,8 @@ impl MiningManager {
                             }
                         }
                     }
-                    Err(RuleError::RejectMissingOutpoint) => {
+                    // A spent shielded note is the same situation as a missing outpoint.
+                    Err(RuleError::RejectMissingOutpoint | RuleError::RejectTxRule(TxRuleError::ShieldedNoteSpent)) => {
                         let missing_txs = transaction
                             .entries
                             .iter()
@@ -794,6 +795,7 @@ impl MiningManager {
                         // So we only remove the transaction and keep its redeemers in the mempool because we cannot be sure they are invalid, in
                         // fact in the race condition case they are valid regarding outpoints.
                         let extra_info = match missing_txs.len() {
+                            0 if transaction.tx.inputs.is_empty() => " a note it spends is already spent".to_string(),
                             0 => " but no missing tx!".to_string(), // this is never supposed to happen
                             1 => format!(" missing tx {}", missing_txs[0]),
                             n => format!(" with {} missing txs {}..{}", n, missing_txs[0], missing_txs.last().unwrap()),

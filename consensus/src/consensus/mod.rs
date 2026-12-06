@@ -70,6 +70,7 @@ use kaspa_consensus_core::{
     muhash::MuHashExtensions,
     network::NetworkType,
     pruning::{PruningPointProof, PruningPointTrustedData, PruningPointsList, PruningProofMetadata},
+    shielded::ShieldedTip,
     trusted::{ExternalGhostdagData, TrustedBlock},
     tx::{
         ComputeCommit, MutableTransaction, Transaction, TransactionId, TransactionIndexType, TransactionOutpoint,
@@ -741,6 +742,43 @@ impl ConsensusApi for Consensus {
         self.headers_store.get_timestamp(self.get_sink()).unwrap()
     }
 
+    fn get_shielded_tip(&self, block: Option<Hash>) -> ConsensusResult<(Hash, ShieldedTip)> {
+        use crate::model::stores::{shielded_tips::ShieldedTipsStoreReader, utxo_diffs::UtxoDiffsStoreReader};
+        use kaspa_consensus_core::shielded::tip_outpoint;
+
+        let _guard = self.pruning_lock.blocking_read();
+        let sink = self.get_sink();
+        let block = block.unwrap_or(sink);
+        self.validate_block_exists(block)?;
+        let pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
+        let reachability = &self.services.reachability_service;
+        if !reachability.is_chain_ancestor_of(pruning_point, block) || !reachability.is_chain_ancestor_of(block, sink) {
+            return Err(ConsensusError::General("the block is not on the chain between the pruning point and the newest block"));
+        }
+        let missing = ConsensusError::General("the shielded pool of that block is not at hand, ask again");
+        let tips = &self.storage.shielded_tips_store;
+        let Some(tip_id) = tips.get(block).optional().unwrap() else { return Err(missing) };
+        if tip_id == kaspa_hashes::ZERO_HASH {
+            return Ok((block, ShieldedTip::default()));
+        }
+        // The record is in the UTXO set of the block. It was put there by the chain block that last
+        // moved the pool, whose UTXO diff still has it; at the pruning point the whole set is kept.
+        let outpoint = tip_outpoint(tip_id);
+        let mut current = block;
+        let entry = loop {
+            if current == pruning_point {
+                break self.pruning_meta_stores.read().utxo_set.get(&outpoint).optional().unwrap().map(|entry| (*entry).clone());
+            }
+            let parent = self.ghostdag_store.get_selected_parent(current).unwrap();
+            if tips.get(parent).optional().unwrap() != Some(tip_id) {
+                let Some(diff) = self.storage.utxo_diffs_store.get(current).optional().unwrap() else { return Err(missing) };
+                break diff.add.get(&outpoint).cloned();
+            }
+            current = parent;
+        };
+        entry.and_then(|entry| ShieldedTip::from_utxo(&outpoint, &entry)).map(|tip| (block, tip)).ok_or(missing)
+    }
+
     fn get_sink_blue_score(&self) -> u64 {
         self.headers_store.get_blue_score(self.get_sink()).unwrap()
     }
@@ -1120,6 +1158,12 @@ impl ConsensusApi for Consensus {
         proof: &PruningPointProof,
         proof_metadata: &PruningProofMetadata,
     ) -> Result<(), PruningImportError> {
+        // The headers a proof lets a node skip are the ones the launch chain is checked against.
+        // A proof is taken only where the node names a later block of the chain, which the past
+        // pruning points that come with the proof must hold (see `import_pruning_points`)
+        if !self.config.params.takes_pruning_proofs() {
+            return Err(PruningImportError::NoProofsOnThisNetwork);
+        }
         self.services.pruning_proof_manager.validate_pruning_point_proof(proof, proof_metadata)
     }
 
@@ -1133,6 +1177,12 @@ impl ConsensusApi for Consensus {
     }
 
     fn import_pruning_points(&self, pruning_points: PruningPointsList) -> PruningImportResult<()> {
+        if !self.config.params.takes_pruning_proofs() {
+            return Err(PruningImportError::NoProofsOnThisNetwork);
+        }
+        if let Some(checkpoint) = self.config.params.missing_checkpoint(pruning_points.iter().map(|header| header.hash)) {
+            return Err(PruningImportError::MissingCheckpoint(checkpoint));
+        }
         self.services.pruning_proof_manager.import_pruning_points(&pruning_points)
     }
 

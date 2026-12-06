@@ -1,0 +1,472 @@
+// The browser extension, end to end, on a throwaway dev network of real nodes, in real browsers
+// with the built extension loaded.
+//
+//   DAHBA_BIN=<folder with dahbad and stratum-bridge> node ext/e2e.mjs
+//
+// The wallet engine itself is tried by `web/e2e.mjs`. This tries what the extension adds: the
+// engine in a hidden page that the popup, the side panel and a tab share. It builds the extension
+// for the dev network and then, as people with a browser each: installs it (the wallet opens in a
+// tab), makes a wallet, mines to it, starts a private payment in the popup and closes the popup
+// under it, pays from the popup and from the side panel, lets the wallet lock itself, sees the
+// engine's page close and come back, restores the wallet in a fresh browser, and last switches
+// the toolbar button between popup and side panel.
+// The stratum bridge must be built with the feature `rkstratum_cpu_miner`.
+// Everything it starts it stops, and its files live in $E2E_DIR (default: a new temp folder).
+
+import { spawn, execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, openSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const app = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const playwright = createRequire(process.env.PLAYWRIGHT_FROM ?? import.meta.url)("playwright-core");
+
+// As a full path: what is started runs in another folder
+const bin = path.resolve(process.env.DAHBA_BIN ?? path.resolve(app, "../target/release"));
+const dir = process.env.E2E_DIR ?? mkdtempSync(path.join(tmpdir(), "dahba-ext-e2e-"));
+const shots = process.env.E2E_SHOTS ?? path.join(dir, "shots");
+// A build of its own: `dist-ext` may be the one loaded by hand in a browser, with a real wallet in it
+const extension = path.join(dir, "extension");
+const PORTS = { p2p: 46711, grpc: 46710, borsh: 47710, stratum: 45655, prom: 42214 };
+const NODE = `ws://127.0.0.1:${PORTS.borsh}`;
+const PASSWORD = "correct horse battery";
+const POPUP = { width: 380, height: 600 };
+const PANEL = { width: 400, height: 900 };
+
+const started = [];
+const people = [];
+const times = {};
+const log = (...words) => console.log(`[${new Date().toISOString().slice(11, 19)}]`, ...words);
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+function start(name, command, args) {
+  // What it prints goes straight to a file, so that it can be read while it runs
+  const out = openSync(path.join(dir, `${name}.log`), "a");
+  const child = spawn("nice", ["-n", "10", command, ...args], { cwd: dir, stdio: ["ignore", out, out] });
+  started.push({ name, child });
+  return child;
+}
+
+async function stop(name) {
+  for (const entry of started.filter((each) => each.name === name && each.child.exitCode === null && each.child.signalCode === null)) {
+    entry.child.kill("SIGTERM");
+    // The bridge does not always go when asked while its miner is at work
+    const hard = setTimeout(() => entry.child.kill("SIGKILL"), 5000);
+    await new Promise((done) => entry.child.once("exit", done));
+    clearTimeout(hard);
+  }
+}
+
+async function stopAll() {
+  for (const { name } of [...started].reverse()) await stop(name);
+}
+
+function bridge(miningKey) {
+  writeFileSync(
+    path.join(dir, "bridge.yaml"),
+    `kaspad_address: "127.0.0.1:${PORTS.grpc}"
+block_wait_time: 1000
+print_stats: false
+log_to_file: false
+health_check_port: ""
+web_dashboard_port: ""
+var_diff: true
+shares_per_min: 30
+var_diff_stats: false
+pow2_clamp: true
+extranonce_size: 2
+instances:
+  - stratum_port: ":${PORTS.stratum}"
+    min_share_diff: 4
+    prom_port: ":${PORTS.prom}"
+    log_to_file: false
+`,
+  );
+  return start("bridge", path.join(bin, "stratum-bridge"), [
+    "--config", "bridge.yaml", "--node-mode", "external", "--mine-when-not-synced",
+    "--internal-cpu-miner", "--internal-cpu-miner-address", miningKey, "--internal-cpu-miner-threads", "1",
+  ]);
+}
+
+/** A person with a browser of their own, the extension installed in it. The wallet's tab opens by itself. */
+async function person(name) {
+  const context = await playwright.chromium.launchPersistentContext(path.join(dir, `browser-${name}`), {
+    // The full browser: the headless shell runs no extensions
+    channel: "chromium",
+    headless: true,
+    viewport: { width: 1280, height: 800 },
+    deviceScaleFactor: 2,
+    args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
+  });
+  // What a click on "Copy" would put on the clipboard is kept where this script can read it
+  await context.addInitScript(() => {
+    const keep = (text) => ((window.__copied = text), Promise.resolve());
+    try {
+      Object.defineProperty(navigator, "clipboard", { value: { writeText: keep }, configurable: true });
+    } catch {
+      navigator.clipboard.writeText = keep;
+    }
+  });
+  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker", { timeout: 20_000 }));
+  const who = { name, context, worker, id: new URL(worker.url()).host, errors: [] };
+  people.push(who);
+  who.tab = await until(`${name}'s wallet tab, opened by the install`, async () => context.pages().find((page) => page.url().endsWith("/tab.html")), 20_000);
+  watch(who, who.tab, "tab");
+  return who;
+}
+
+function watch(who, page, label) {
+  page.on("console", (message) => message.type() === "error" && who.errors.push(`${label}: ${message.text()}`));
+  page.on("pageerror", (error) => who.errors.push(`${label}: ${error}`));
+}
+
+/** One of the extension's pages in a tab of the size the browser would give it */
+async function open(who, file, size) {
+  const page = await who.context.newPage();
+  watch(who, page, file);
+  if (size) await page.setViewportSize(size);
+  await page.goto(`chrome-extension://${who.id}/${file}`);
+  return page;
+}
+
+/** What the background worker knows: whether the engine's page is there, and what the toolbar button opens */
+const browserSide = (who) =>
+  who.worker.evaluate(async () => ({
+    engine: await chrome.offscreen.hasDocument(),
+    popup: (await chrome.action.getPopup({})).split("/").pop(),
+    panel: (await chrome.sidePanel.getPanelBehavior()).openPanelOnActionClick,
+  }));
+
+/** Asks the engine a command the way a screen does, for what no screen of the extension shows */
+const ask = (page, command, args) =>
+  page.evaluate(
+    ([command, args]) =>
+      new Promise((resolve, reject) => {
+        const port = chrome.runtime.connect({ name: "dahba-wallet" });
+        port.onMessage.addListener((message) => {
+          if (message.type === "ready") port.postMessage({ type: "ask", id: 1, command, args });
+          if (message.type === "answer") {
+            port.disconnect();
+            (message.ok ? resolve : reject)(message.value);
+          }
+        });
+      }),
+    [command, args],
+  );
+
+const button = (page, name) => page.getByRole("button", { name, exact: true });
+
+/** Makes a new wallet and returns its seed phrase */
+async function create(page) {
+  await button(page, "Create a new wallet").click();
+  await page.locator(".words span").first().waitFor();
+  const words = await page.locator(".words span").allTextContents();
+  const [first, again] = await page.locator(".secret input").all();
+  await first.fill(PASSWORD);
+  await again.fill(PASSWORD);
+  await page.locator(".check input").check();
+  await button(page, "Create wallet").click();
+  await button(page, "Send").waitFor({ timeout: 60_000 });
+  return words.join(" ");
+}
+
+async function restore(page, phrase) {
+  await button(page, "I already have a wallet").click();
+  await page.locator("textarea").fill(phrase);
+  const [first, again] = await page.locator(".secret input").all();
+  await first.fill(PASSWORD);
+  await again.fill(PASSWORD);
+  await button(page, "Restore wallet").click();
+  await button(page, "Send").waitFor({ timeout: 60_000 });
+}
+
+/** The balances on Home: total, and for public and private what is there and what can be spent */
+async function balances(page) {
+  return page.evaluate(() => {
+    // The whole figure is written on each, whether the screen shows it whole or in short (8.4B)
+    const figure = (element) => Number(element?.dataset.exact ?? "");
+    const rows = [...document.querySelectorAll(".balance")].map((row) => {
+      const all = figure(row.querySelector(".amount"));
+      // Not the line that says what is on its way to the balance
+      const available = row.querySelector(".right .muted:not(.coming)");
+      return { all, spendable: available ? figure(available) : all };
+    });
+    return { total: figure(document.querySelector(".total")), public: rows[0], private: rows[1] };
+  });
+}
+
+async function until(what, check, timeout = 180_000) {
+  const begun = Date.now();
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() - begun > timeout) throw new Error(`Waited ${timeout / 1000}s for: ${what}`);
+    await sleep(500);
+  }
+}
+
+const place = (page, name) => page.locator(".sidebar .nav", { hasText: name }).click();
+
+async function addresses(page) {
+  await button(page, "Receive").click();
+  const kinds = page.locator(".dialog .segments button");
+  await kinds.nth(0).click();
+  const publicAddress = (await page.locator(".dialog .address").textContent()).trim();
+  await kinds.nth(1).click();
+  const privateAddress = (await page.locator(".dialog .address").textContent()).trim();
+  await page.locator(".dialog .close").click();
+  return { publicAddress, privateAddress };
+}
+
+/** Fills in the Send or the Move window and presses its button */
+async function fill(page, { to, from, amount }) {
+  await button(page, to ? "Send" : "Move").click();
+  const dialog = page.locator(".dialog");
+  if (to) await dialog.getByPlaceholder("Address").fill(to);
+  await dialog.getByPlaceholder("0").fill(String(amount));
+  // Send: the "From" pair. Move: the pair of directions, which starts with public to private.
+  await dialog.locator(".segments button").nth(from === "public" ? 0 : 1).click();
+  // The window prices itself; the fee line fills in
+  await until("a price for the payment", async () => (await dialog.locator(".lines .row").first().locator("span").nth(1).textContent()).trim() !== "", 30_000);
+  await dialog.locator("form .btn.primary").click();
+}
+
+/** A whole payment. Returns the seconds until the window said it was done. */
+async function pay(page, payment) {
+  const { to } = payment;
+  const begun = Date.now();
+  await fill(page, payment);
+  await button(page, "Done").waitFor({ timeout: 900_000 });
+  // The node has it: the window says "On its way" until a block has it, then Sent or Moved
+  await page.locator(".dialog h1", { hasText: to ? "Sent" : "Moved" }).waitFor({ timeout: 120_000 });
+  if (!(await page.locator(".dialog .tick:not(.coming)").isVisible())) throw new Error("done without its tick");
+  const seconds = (Date.now() - begun) / 1000;
+  await button(page, "Done").click();
+  return seconds;
+}
+
+async function shot(page, label) {
+  mkdirSync(shots, { recursive: true });
+  const file = path.join(shots, `${label}.png`);
+  await page.screenshot({ path: file, caret: "initial" });
+  log("screenshot", file);
+}
+
+try {
+  for (const file of ["dahbad", "stratum-bridge"]) if (!existsSync(path.join(bin, file))) throw new Error(`missing ${path.join(bin, file)}`);
+  log("files in", dir);
+
+  log("building the extension for the dev network");
+  execFileSync("pnpm", ["ext:build"], { cwd: app, stdio: "inherit", env: { ...process.env, VITE_DAHBA_NETWORK: "devnet", VITE_DAHBA_NODE: NODE, DAHBA_EXT_OUT: extension } });
+
+  start("node", path.join(bin, "dahbad"), [
+    "--devnet", "--utxoindex", "--enable-unsynced-mining", "--nodnsseed", "--disable-upnp", "--yes", "--nologfiles", "--ram-scale=0.3",
+    "--appdir", path.join(dir, "node"), `--listen=127.0.0.1:${PORTS.p2p}`, `--rpclisten=127.0.0.1:${PORTS.grpc}`, `--rpclisten-borsh=127.0.0.1:${PORTS.borsh}`,
+  ]);
+  await sleep(5000);
+
+  // Alice installs the extension: the wallet opens in a tab, and she makes a wallet there
+  const alice = await person("alice");
+  log("chromium", alice.context.browser()?.version() ?? "", "extension", alice.id);
+  await button(alice.tab, "Create a new wallet").waitFor({ timeout: 60_000 });
+  times.engine = await alice.tab.evaluate(() => ({ engine: document.documentElement.dataset.engine, isolated: self.crossOriginIsolated, cores: navigator.hardwareConcurrency }));
+  log("engine", times.engine);
+  if (times.engine.engine !== "threads") throw new Error(`the ${times.engine.engine} engine runs`);
+
+  // A popup opened before there is a wallet sends her to that tab and closes
+  const early = await alice.context.newPage();
+  const closed = early.waitForEvent("close", { timeout: 15_000 }).then(() => true, () => false);
+  await early.goto(`chrome-extension://${alice.id}/popup.html`).catch(() => undefined);
+  if (!(await closed)) throw new Error("a popup without a wallet stayed open");
+  if (alice.context.pages().filter((page) => page.url().endsWith("/tab.html")).length !== 1) throw new Error("a second wallet tab was opened");
+
+  const phrase = await create(alice.tab);
+  log("alice has a wallet");
+  const aliceKey = await ask(alice.tab, "mining_key");
+  if (!aliceKey?.startsWith("dahbaminedev1")) throw new Error(`not a mining key: ${aliceKey}`);
+  if ((await alice.tab.locator(".item", { hasText: "Mining key" }).count()) !== 0) throw new Error("the extension shows a mining key");
+
+  // The popup shows the same wallet, open already
+  let popup = await open(alice, "popup.html", POPUP);
+  await button(popup, "Send").waitFor({ timeout: 30_000 });
+  const size = await popup.evaluate(() => ({ width: document.documentElement.offsetWidth, height: document.documentElement.offsetHeight }));
+  if (size.width !== POPUP.width || size.height !== POPUP.height) throw new Error(`the popup's page is ${JSON.stringify(size)}`);
+
+  // Blocks are mined to it: every reward is a private coin of hers
+  bridge(aliceKey);
+  await until("alice's first spendable reward", async () => (await balances(popup)).private.spendable > 0, 240_000);
+  log("alice was paid", (await balances(popup)).private);
+
+  // Carol's wallet takes the mining over, so that Alice's balance holds still and blocks keep coming
+  const carol = await person("carol");
+  await create(carol.tab);
+  const carolKey = await ask(carol.tab, "mining_key");
+  await stop("bridge");
+  bridge(carolKey);
+
+  // Bob gives Alice his two addresses
+  const bob = await person("bob");
+  await create(bob.tab);
+  const bobAt = await addresses(bob.tab);
+  if (!bobAt.publicAddress.startsWith("dahbadev1q") || !bobAt.privateAddress.startsWith("dahbadev1z")) throw new Error(`addresses: ${JSON.stringify(bobAt)}`);
+
+  await until("alice's rewards all spendable", async () => {
+    const now = await balances(popup);
+    return now.private.all > 0 && now.private.all === now.private.spendable;
+  });
+  const before = await balances(popup);
+  await shot(popup, "1-popup-home");
+
+  // Private to public, the first proof, with the popup closed under it: the engine's page goes on
+  const moveBegun = Date.now();
+  await fill(popup, { from: "private", amount: 1000 });
+  await sleep(300);
+  await popup.close();
+  await alice.tab.close();
+  if (!(await browserSide(alice)).engine) throw new Error("the engine's page went with the popup");
+  // Nobody looks for a while
+  await sleep(4000);
+  popup = await open(alice, "popup.html", POPUP);
+  await button(popup, "Send").waitFor({ timeout: 30_000 });
+  await until("the moved coins to arrive", async () => (await balances(popup)).public.spendable === 1000);
+  times.moveWithPopupClosed = (Date.now() - moveBegun) / 1000;
+  log(`moved 1000 to public in ${times.moveWithPopupClosed.toFixed(1)}s, the popup closed meanwhile`);
+
+  // A public payment to Bob from the popup
+  times.publicSend = await pay(popup, { to: bobAt.publicAddress, from: "public", amount: 100 });
+  await until("bob's public payment", async () => (await balances(bob.tab)).public.all === 100);
+  log(`sent 100 publicly from the popup in ${times.publicSend.toFixed(1)}s`);
+
+  // A private payment to Bob from the side panel, while the popup is open too
+  const panel = await open(alice, "panel.html", PANEL);
+  await button(panel, "Send").waitFor({ timeout: 30_000 });
+  await until("alice's private coins to be spendable", async () => {
+    const now = await balances(panel);
+    return now.private.all === now.private.spendable;
+  });
+  times.privateSend = await pay(panel, { to: bobAt.privateAddress, from: "private", amount: 50 });
+  log(`sent 50 privately from the side panel in ${times.privateSend.toFixed(1)}s`);
+  await until("bob's private payment", async () => (await balances(bob.tab)).private.all === 50);
+  // Both of her screens show the same wallet
+  await until("the popup and the side panel to agree", async () => JSON.stringify(await balances(popup)) === JSON.stringify(await balances(panel)), 30_000);
+  await until("alice's change", async () => {
+    const now = await balances(panel);
+    return now.private.all === now.private.spendable && now.public.all === now.public.spendable;
+  });
+  const after = await balances(panel);
+  const spent = before.total - after.total;
+  // 150 sent, the fees of three payments, and the fees of the combining the wallet does by itself
+  if (!(spent >= 150 && spent < 160)) throw new Error(`alice had ${before.total}, has ${after.total}`);
+  log("alice", after);
+  await shot(panel, "2-panel-home");
+  await place(popup, "Transactions");
+  await shot(popup, "3-popup-transactions");
+
+  // The wallet locks itself, on every screen at once
+  await place(popup, "Settings");
+  await shot(popup, "4-popup-settings");
+  const lengths = await popup.locator("select.pick option").allTextContents();
+  if (lengths.join() !== "1 minute,5 minutes,15 minutes,1 hour,4 hours,8 hours,24 hours,7 days,Never") throw new Error(`auto-lock offers ${lengths.join()}`);
+  // Never: it stays open past the shortest time, with no press and no key
+  await popup.locator("select.pick").selectOption("0");
+  await sleep(75_000);
+  if (!(await popup.locator("select.pick").isVisible()) || !(await button(panel, "Send").isVisible())) throw new Error("locked while auto-lock was Never");
+  log("stayed open 75s with auto-lock at Never");
+  // A time picked now counts from the last press, which is longer ago than a minute
+  await popup.locator("select.pick").selectOption("1");
+  const lockBegun = Date.now();
+  await button(popup, "Unlock").waitFor({ timeout: 100_000 });
+  await button(panel, "Unlock").waitFor({ timeout: 5_000 });
+  times.autoLock = (Date.now() - lockBegun) / 1000;
+  log(`locked by itself after ${times.autoLock.toFixed(0)}s`);
+  await shot(popup, "5-popup-locked");
+
+  // Locked and nobody looks: the engine's page closes
+  await popup.close();
+  await panel.close();
+  const goneBegun = Date.now();
+  await until("the engine's page to close", async () => !(await browserSide(alice)).engine, 60_000);
+  log(`the engine's page closed ${((Date.now() - goneBegun) / 1000).toFixed(0)}s after the last screen`);
+
+  // It comes back with the popup, which takes the password from the keyboard at once
+  const openBegun = Date.now();
+  popup = await open(alice, "popup.html", POPUP);
+  await button(popup, "Unlock").waitFor({ timeout: 30_000 });
+  times.coldPopupMs = Date.now() - openBegun;
+  await popup.keyboard.type("not the password");
+  await popup.keyboard.press("Enter");
+  await popup.getByText("Wrong password.").waitFor();
+  await popup.locator(".secret input").fill("");
+  await popup.keyboard.type(PASSWORD);
+  await popup.keyboard.press("Enter");
+  await button(popup, "Send").waitFor({ timeout: 60_000 });
+  // Its coins, less the fees of what the wallet combined by itself while it stood open at Never
+  await until(
+    "the reopened wallet to show its coins",
+    async () => {
+      const { total } = await balances(popup);
+      return total <= after.total && total > after.total - 10;
+    },
+    60_000,
+  );
+  log(`a popup on a closed engine showed Unlock after ${times.coldPopupMs} ms, and the wallet has its coins`);
+
+  // Lock is a button in Settings, not one of the places
+  if ((await popup.locator(".sidebar .nav", { hasText: "Lock" }).count()) !== 0) throw new Error("the bar of places has a Lock");
+  await place(popup, "Settings");
+  await popup.locator(".item", { hasText: "Lock wallet" }).getByRole("button", { name: "Lock" }).click();
+  await button(popup, "Unlock").waitFor({ timeout: 10_000 });
+  await popup.keyboard.type(PASSWORD);
+  await popup.keyboard.press("Enter");
+  await button(popup, "Send").waitFor({ timeout: 60_000 });
+
+  // Her seed phrase in a fresh browser finds the same coins
+  const again = await person("alice-restored");
+  const restoreBegun = Date.now();
+  await restore(again.tab, phrase);
+  await until("the restored wallet to read the chain", async () => (await balances(again.tab)).total === (await balances(popup)).total && (await again.tab.locator(".status").textContent()).trim() !== "Syncing", 600_000);
+  times.restore = (Date.now() - restoreBegun) / 1000;
+  log("restored", await balances(again.tab), `in ${times.restore.toFixed(1)}s`);
+  await shot(again.tab, "6-tab-home");
+
+  // Last, what the toolbar button opens. These open a real side panel and a real popup in her browser.
+  const start0 = await browserSide(alice);
+  if (start0.popup !== "popup.html" || start0.panel) throw new Error(`at first: ${JSON.stringify(start0)}`);
+  let gone = popup.waitForEvent("close", { timeout: 15_000 }).then(() => true, () => false);
+  await button(popup, "Open as side panel").click();
+  if (!(await gone)) throw new Error("the popup stayed open beside the side panel");
+  const asPanel = await browserSide(alice);
+  if (asPanel.popup !== "" || !asPanel.panel) throw new Error(`as side panel: ${JSON.stringify(asPanel)}`);
+  const real = await alice.worker.evaluate(async () => (await chrome.runtime.getContexts({ contextTypes: ["SIDE_PANEL"] })).length);
+  if (real !== 1) throw new Error(`${real} side panels are open`);
+  const second = await open(alice, "panel.html", PANEL);
+  gone = second.waitForEvent("close", { timeout: 15_000 }).then(() => true, () => false);
+  await button(second, "Open as popup").click();
+  if (!(await gone)) throw new Error("the side panel stayed open");
+  await sleep(1000);
+  const asPopup = await browserSide(alice);
+  if (asPopup.popup !== "popup.html" || asPopup.panel) throw new Error(`as popup again: ${JSON.stringify(asPopup)}`);
+  log("the toolbar button opens the side panel, and the popup again");
+
+  for (const who of people) if (who.errors.length) throw new Error(`${who.name}'s pages reported: ${who.errors.join(" | ")}`);
+  console.log("TIMES", JSON.stringify(times));
+  log("PASSED");
+} catch (error) {
+  console.error("FAILED", error);
+  // What every page showed and said when it went wrong
+  for (const who of people) {
+    for (const page of who.context.pages()) {
+      const text = await page.locator("body").innerText().catch(() => "");
+      console.error("PAGE", who.name, page.url().split("/").pop(), text.replace(/\n+/g, " | ").slice(0, 400));
+    }
+    if (who.errors.length) console.error("ERRORS", who.name, who.errors.join(" | ").slice(0, 800));
+  }
+  process.exitCode = 1;
+} finally {
+  await stopAll();
+  for (const who of people) await who.context.close().catch(() => undefined);
+  if (!process.env.E2E_DIR && process.exitCode !== 1) rmSync(dir, { recursive: true, force: true });
+  process.exit(process.exitCode ?? 0);
+}

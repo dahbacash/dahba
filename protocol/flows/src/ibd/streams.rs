@@ -24,6 +24,18 @@ use tokio::time::timeout;
 
 pub const IBD_BATCH_SIZE: usize = 99;
 
+/// How many block bodies a node that fetches the chain asks a peer for at a time. A request and its
+/// answers are one trip to the peer and back, and the next request leaves when the answers are in.
+/// Through Tor a trip takes most of a second, so at 99 bodies a trip a node fetched about 145 blocks
+/// a second however fast it was (December 5, 2026: half an hour for a chain of 215,000 blocks). The
+/// peer answers a request body by body and never counted how many are asked for, and its sending
+/// queue holds 131,072 messages, so the nodes that are out already serve the larger request.
+pub const BODIES_BATCH_SIZE: usize = 990;
+
+/// Room in the queue of the flow that fetches the chain: the answers to one request for bodies may
+/// all be in before the first is looked at, and a full queue ends the connection.
+pub const IBD_INCOMING_CAPACITY: usize = BODIES_BATCH_SIZE + 256;
+
 /// Maximum number of SMT lane entries carried by a single `SmtLaneChunkMessage`.
 #[cfg(not(feature = "test-smt-small-chunks"))]
 pub const SMT_CHUNK_SIZE: usize = 4096;

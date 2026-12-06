@@ -1,5 +1,6 @@
 use kaspa_consensus_core::{
     BlockHashSet, HashMapCustomHasher,
+    shielded::is_shielded_record,
     tx::{TransactionOutpoint, UtxoEntry},
     utxo::utxo_diff::UtxoDiff,
 };
@@ -9,6 +10,9 @@ use kaspa_utils::hashmap::NestedHashMapExtensions;
 use crate::model::{CirculatingSupplyDiff, CompactUtxoEntry, UtxoChanges, UtxoSetByScriptPublicKey};
 
 /// A struct holding all changes to the utxoindex with on-the-fly conversions and processing.
+///
+/// Shielded pool records count towards the circulating supply (the tip record carries the pool's
+/// balance) but are not indexed by script: they belong to no address and nobody looks them up.
 pub struct UtxoIndexChanges {
     pub utxo_changes: UtxoChanges,
     pub supply_change: CirculatingSupplyDiff,
@@ -31,6 +35,9 @@ impl UtxoIndexChanges {
 
         for (transaction_outpoint, utxo_entry) in to_add.into_iter() {
             self.supply_change += utxo_entry.amount as CirculatingSupplyDiff;
+            if is_shielded_record(&utxo_entry) {
+                continue;
+            }
 
             self.utxo_changes.added.insert_into_nested(
                 utxo_entry.script_public_key,
@@ -41,6 +48,9 @@ impl UtxoIndexChanges {
 
         for (transaction_outpoint, utxo_entry) in to_remove.into_iter() {
             self.supply_change -= utxo_entry.amount as CirculatingSupplyDiff;
+            if is_shielded_record(&utxo_entry) {
+                continue;
+            }
 
             self.utxo_changes.removed.insert_into_nested(
                 utxo_entry.script_public_key,
@@ -56,6 +66,9 @@ impl UtxoIndexChanges {
     pub fn add_utxos_from_vector(&mut self, utxo_vector: Vec<(TransactionOutpoint, UtxoEntry)>) {
         for (transaction_outpoint, utxo_entry) in utxo_vector.into_iter() {
             self.supply_change += utxo_entry.amount as CirculatingSupplyDiff;
+            if is_shielded_record(&utxo_entry) {
+                continue;
+            }
 
             self.utxo_changes.added.insert_into_nested(
                 utxo_entry.script_public_key,

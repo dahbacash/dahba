@@ -1,4 +1,8 @@
-use super::{VirtualStateProcessor, bounds::SeqCommitBounds};
+use super::{
+    VirtualStateProcessor,
+    bounds::SeqCommitBounds,
+    shielded::{Pools, ShieldedProcessing, add_nullifier_records},
+};
 use crate::{
     errors::{
         BlockProcessResult,
@@ -16,6 +20,7 @@ use crate::{
     processes::{
         pruning::PruningPointReply,
         transaction_validator::{
+            TransactionValidator,
             errors::{TxResult, TxRuleError},
             tx_validation_in_utxo_context::TxValidationFlags,
         },
@@ -29,6 +34,7 @@ use kaspa_consensus_core::{
     hashing,
     header::Header,
     muhash::MuHashExtensions,
+    shielded::{ShieldedTip, pool_bundles},
     tx::{MutableTransaction, PopulatedTransaction, Transaction, ValidatedTransaction, VerifiableTransaction},
     utxo::{
         utxo_diff::UtxoDiff,
@@ -80,10 +86,15 @@ pub(super) struct UtxoProcessingContext<'a> {
     pub mergeset_acceptance_data: Vec<MergesetBlockAcceptanceData>,
     pub mergeset_rewards: BlockHashMap<BlockRewardData>,
     pub pruning_sample_from_pov: Option<Hash>,
+    pub(super) shielded: ShieldedProcessing,
 }
 
 impl<'a> UtxoProcessingContext<'a> {
-    pub fn new(ghostdag_data: Refs<'a, GhostdagData>, selected_parent_multiset_hash: MuHash) -> Self {
+    pub fn new(
+        ghostdag_data: Refs<'a, GhostdagData>,
+        selected_parent_multiset_hash: MuHash,
+        selected_parent_shielded_tip: ShieldedTip,
+    ) -> Self {
         let mergeset_size = ghostdag_data.mergeset_size();
         Self {
             ghostdag_data,
@@ -93,6 +104,7 @@ impl<'a> UtxoProcessingContext<'a> {
             mergeset_rewards: BlockHashMap::with_capacity(mergeset_size),
             mergeset_acceptance_data: Vec::with_capacity(mergeset_size),
             pruning_sample_from_pov: Default::default(),
+            shielded: ShieldedProcessing::new(selected_parent_shielded_tip),
         }
     }
 
@@ -112,8 +124,11 @@ impl VirtualStateProcessor {
         let selected_parent_transactions = self.block_transactions_store.get(ctx.selected_parent()).unwrap();
         let validated_coinbase = ValidatedTransaction::new_coinbase(&selected_parent_transactions[0]);
 
+        // The rewards the selected parent pays: into the pool as notes (public ones, where a network
+        // has them, become UTXOs)
         ctx.mergeset_diff.add_transaction(&validated_coinbase, pov_daa_score).unwrap();
         ctx.multiset_hash.add_transaction(&validated_coinbase, pov_daa_score);
+        ctx.shielded.accept_rewards(validated_coinbase.tx());
         let validated_coinbase_id = validated_coinbase.id();
 
         for (i, (merged_block, txs)) in once((ctx.selected_parent(), selected_parent_transactions))
@@ -139,7 +154,7 @@ impl VirtualStateProcessor {
             // context is not monotonic (the threshold can be crossed), but it is only used by script checks,
             // which we skip for selected-parent transactions.
             let validation_flags = if is_selected_parent { TxValidationFlags::SkipScriptChecks } else { TxValidationFlags::Full };
-            let (validated_transactions, inner_multiset) = self.validate_transactions_with_muhash_in_parallel(
+            let (mut validated_transactions, mut inner_multiset) = self.validate_transactions_with_muhash_in_parallel(
                 &txs,
                 &composed_view,
                 pov_daa_score,
@@ -148,11 +163,26 @@ impl VirtualStateProcessor {
                 ctx.selected_parent(),
             );
 
+            // Shielded transactions additionally go through their pools one by one, in block order. A pool
+            // only refuses a transaction which passed validation if the note commitment tree is full or
+            // the pool balance would go negative, so the re-hashing below is not a path worth optimizing.
+            let validated_count = validated_transactions.len();
+            validated_transactions.retain(|(validated_tx, _)| ctx.shielded.accept(validated_tx.tx(), selected_parent_utxo_view));
+            if validated_transactions.len() < validated_count {
+                inner_multiset = MuHash::new();
+                validated_transactions
+                    .iter()
+                    .for_each(|(validated_tx, _)| inner_multiset.add_transaction(validated_tx, pov_daa_score));
+            }
+
             ctx.multiset_hash.combine(&inner_multiset);
 
             let mut block_fee = 0u64;
             for (validated_tx, _) in validated_transactions.iter() {
                 ctx.mergeset_diff.add_transaction(validated_tx, pov_daa_score).unwrap();
+                if validated_tx.tx().is_shielded() {
+                    add_nullifier_records(&mut ctx.multiset_hash, &mut ctx.mergeset_diff, validated_tx.tx(), pov_daa_score);
+                }
                 block_fee += validated_tx.calculated_fee;
             }
 
@@ -176,6 +206,8 @@ impl VirtualStateProcessor {
                 BlockRewardData::new(coinbase_data.subsidy, block_fee, coinbase_data.miner_data.script_public_key),
             );
         }
+
+        ctx.seal_shielded(selected_parent_utxo_view, pov_daa_score);
     }
 
     /// Verify that the current block fully respects its own UTXO view. We define a block as
@@ -257,6 +289,16 @@ impl VirtualStateProcessor {
         if validated_transactions.len() < txs.len() - 1 {
             // Some non-coinbase transactions are invalid
             return Err(InvalidTransactionsInUtxoContext(txs.len() - 1 - validated_transactions.len(), txs.len() - 1));
+        }
+
+        // The block's shielded transactions must also go through their pools together, in order, from
+        // where the mergeset left each pool
+        if txs.iter().any(|tx| tx.is_shielded()) {
+            let mut pools = Pools::new(&ctx.shielded.tip);
+            let refused = txs.iter().filter(|tx| pools.apply(tx, &current_utxo_view).is_err()).count();
+            if refused > 0 {
+                return Err(InvalidTransactionsInUtxoContext(refused, txs.len() - 1));
+            }
         }
 
         Ok(smt_build)
@@ -357,6 +399,8 @@ impl VirtualStateProcessor {
         flags: TxValidationFlags,
         selected_parent: Hash,
     ) -> TxResult<ValidatedTransaction<'a>> {
+        Self::check_shielded_in_utxo_context(transaction, utxo_view)?;
+
         let mut entries = Vec::with_capacity(transaction.inputs.len());
         for input in transaction.inputs.iter() {
             if let Some(entry) = utxo_view.get(&input.previous_outpoint) {
@@ -387,6 +431,15 @@ impl VirtualStateProcessor {
                 Err(tx_rule_error)
             }
         }
+    }
+
+    /// Checks every bundle of a shielded transaction against the state of its pool held in the UTXO
+    /// view: the anchor is a root that pool has had and no note is already spent
+    pub(super) fn check_shielded_in_utxo_context(transaction: &Transaction, utxo_view: &impl UtxoView) -> TxResult<()> {
+        for bundle in pool_bundles(transaction)?.iter() {
+            dahba_shielded::check_in_utxo_context(bundle, utxo_view)?;
+        }
+        Ok(())
     }
 
     /// Populates the mempool transaction with maximally found UTXO entry data
@@ -423,7 +476,11 @@ impl VirtualStateProcessor {
         args: &TransactionValidationArgs,
         selected_parent: Hash,
     ) -> TxResult<()> {
+        Self::check_shielded_in_utxo_context(&mutable_tx.tx, utxo_view)?;
         self.populate_mempool_transaction_in_utxo_context(mutable_tx, utxo_view)?;
+        // A record of the shielded pools is in the UTXO set and is no coin: it cannot be spent, and most
+        // hold no coins to weigh a transaction by. So this is settled before the mass is worked out.
+        TransactionValidator::check_no_shielded_record_spends(&mutable_tx.as_verifiable())?;
 
         // Calc the contextual storage mass
         let contextual_mass = self

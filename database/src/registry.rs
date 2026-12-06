@@ -38,6 +38,7 @@ pub enum DatabaseStorePrefixes {
     VirtualUtxoset = 27,
     VirtualState = 28,
     PruningSamples = 29,
+    ShieldedTips = 34,
 
     // ---- Decomposed reachability stores ----
     ReachabilityTreeChildren = 30,

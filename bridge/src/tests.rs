@@ -251,34 +251,19 @@ instances:
 
 #[cfg(test)]
 #[test]
-fn test_config_coinbase_tag_suffix_empty_string() {
+fn test_config_from_before_blocks_lost_their_tag() {
+    // Blocks carry no tag on this network, so the bridge has no option for one. A config written
+    // when it had one still loads.
     let yaml = r#"
 kaspad_address: "127.0.0.1:16110"
 stratum_port: ":5555"
 min_share_diff: 8192
-coinbase_tag_suffix: ""
+coinbase_tag_suffix: "somepool"
 "#;
 
-    let config = BridgeConfig::from_yaml(yaml);
-    assert!(config.is_ok());
-    let config = config.unwrap();
-    assert_eq!(config.global.coinbase_tag_suffix, None);
-}
-
-#[cfg(test)]
-#[test]
-fn test_config_coinbase_tag_suffix_with_value() {
-    let yaml = r#"
-kaspad_address: "127.0.0.1:16110"
-stratum_port: ":5555"
-min_share_diff: 8192
-coinbase_tag_suffix: "test"
-"#;
-
-    let config = BridgeConfig::from_yaml(yaml);
-    assert!(config.is_ok());
-    let config = config.unwrap();
-    assert_eq!(config.global.coinbase_tag_suffix, Some("test".to_string()));
+    let config = BridgeConfig::from_yaml(yaml).unwrap();
+    assert_eq!(config.global.kaspad_address, "127.0.0.1:16110");
+    assert!(!serde_yaml::to_string(&config.global).unwrap().contains("coinbase_tag"));
 }
 
 #[cfg(test)]
@@ -621,7 +606,9 @@ fn test_jsonrpc_response_error() {
     use kaspa_stratum_bridge::jsonrpc_event::JsonRpcResponse;
     use serde_json::Value;
     let response = JsonRpcResponse::error(Some(Value::String("1".to_string())), -1, "Invalid request", None);
-    assert!(response.result.is_none());
+    // An error goes out with `"result": null`, which miners that read every reply's result need
+    assert_eq!(response.result, Some(Value::Null));
+    assert!(serde_json::to_string(&response).unwrap().contains(r#""result":null"#));
     assert!(response.error.is_some());
     if let Some(error_vec) = response.error {
         assert_eq!(error_vec.len(), 3);
@@ -1126,7 +1113,7 @@ mod integration {
 
         // Create KaspaApi client
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let kaspa_api = KaspaApi::new(rpc_address.clone(), None, shutdown_rx.clone()).await.unwrap();
+        let kaspa_api = KaspaApi::new(rpc_address.clone(), shutdown_rx.clone()).await.unwrap();
 
         // Create bridge config
         let bridge_config = StratumBridgeConfig {
@@ -1144,7 +1131,6 @@ mod integration {
             var_diff_stats: false,
             extranonce_size: 4,
             pow2_clamp: false,
-            coinbase_tag_suffix: None,
         };
 
         // Start the bridge server (with a timeout to prevent hanging)
@@ -1199,13 +1185,13 @@ mod integration {
 
         // Create KaspaApi client
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let kaspa_api = KaspaApi::new(rpc_address.clone(), None, shutdown_rx.clone()).await.unwrap();
+        let kaspa_api = KaspaApi::new(rpc_address.clone(), shutdown_rx.clone()).await.unwrap();
 
         // Test that CPU miner module is available when feature is enabled
         use kaspa_stratum_bridge::InternalCpuMinerConfig;
         let miner_config = InternalCpuMinerConfig {
             enabled: false, // Don't actually mine in test
-            mining_address: "kaspatest:test".to_string(),
+            mining_address: "dahbatest1test".to_string(),
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
@@ -1231,7 +1217,6 @@ mod integration {
             var_diff_stats: false,
             extranonce_size: 4,
             pow2_clamp: false,
-            coinbase_tag_suffix: None,
         };
 
         // Start the bridge server
@@ -1382,8 +1367,8 @@ mod comprehensive_tests {
 
     #[tokio::test]
     async fn test_stratum_protocol_subscribe_with_client_handler() {
-        // Test: mining.subscribe with ClientHandler for extranonce assignment
-        // This demonstrates how extranonce is auto-assigned based on miner type
+        // Test: mining.subscribe with ClientHandler. No miner gets an extranonce, whatever its kind:
+        // the nonce is in the block, and a number given out per miner would mark its blocks
 
         let share_handler = Arc::new(ShareHandler::new("test-instance".to_string()));
         let client_handler = Arc::new(ClientHandler::new(share_handler, 8192.0, 2, "test-instance".to_string()));
@@ -1395,10 +1380,8 @@ mod comprehensive_tests {
         let result = handle_subscribe(ctx.clone(), event, Some(client_handler.clone())).await;
         assert!(result.is_ok(), "Subscribe should succeed");
 
-        // Verify extranonce was assigned (IceRiver needs extranonce_size=2)
-        let extranonce = ctx.extranonce.lock().clone();
-        assert!(!extranonce.is_empty(), "IceRiver should get extranonce assigned");
-        assert_eq!(extranonce.len(), 4, "Extranonce should be 2 bytes (4 hex chars)");
+        // Not even IceRiver, which Kaspa's bridge gave two bytes: the miner picks its whole nonce
+        assert!(ctx.extranonce.lock().is_empty(), "no miner gets an extranonce");
     }
 
     #[tokio::test]
@@ -1440,8 +1423,7 @@ mod comprehensive_tests {
         *ctx.remote_app.lock() = "IceRiver KS2L".to_string();
         client_handler.assign_extranonce_for_miner(&ctx, "IceRiver KS2L");
 
-        let extranonce = ctx.extranonce.lock().clone();
-        assert!(!extranonce.is_empty(), "IceRiver should get extranonce");
+        assert!(ctx.extranonce.lock().is_empty(), "IceRiver gets no extranonce either");
     }
 
     #[test]
@@ -1468,8 +1450,7 @@ mod comprehensive_tests {
         *ctx.remote_app.lock() = "BzMiner".to_string();
         client_handler.assign_extranonce_for_miner(&ctx, "BzMiner");
 
-        let extranonce = ctx.extranonce.lock().clone();
-        assert!(!extranonce.is_empty(), "BzMiner should get extranonce");
+        assert!(ctx.extranonce.lock().is_empty(), "BzMiner gets no extranonce either");
     }
 
     // ========================================================================
@@ -1780,7 +1761,7 @@ mod comprehensive_tests {
         let handler = ShareHandler::new("test-instance".to_string());
         let ctx = create_test_context_sync();
         *ctx.worker_name.lock() = "worker1".to_string();
-        *ctx.wallet_addr.lock() = "kaspatest:test".to_string();
+        *ctx.wallet_addr.lock() = "dahbatest1test".to_string();
 
         let stats = handler.get_create_stats(&ctx);
         assert_eq!(*stats.worker_name.lock(), "worker1");
@@ -1802,7 +1783,7 @@ mod comprehensive_tests {
         let stats_before_wallet = handler.get_create_stats(&ctx);
         assert_eq!(*stats_before_wallet.worker_name.lock(), "ks0");
 
-        let wallet = "kaspa:qr8example123456789012345678901234567890123456789012345678901234567890".to_string();
+        let wallet = "dahba1qr8example123456789012345678901234567890123456789012345678901234567890".to_string();
         *ctx.wallet_addr.lock() = wallet.clone();
 
         // Reusing the same in-memory stats entry must still sync prom start time for the wallet.
@@ -1837,7 +1818,7 @@ mod comprehensive_tests {
         let handler = ShareHandler::new("test-instance".to_string());
         let ctx = create_test_context_sync();
         *ctx.worker_name.lock() = "worker1".to_string();
-        *ctx.wallet_addr.lock() = "kaspatest:test".to_string();
+        *ctx.wallet_addr.lock() = "dahbatest1test".to_string();
         handler.get_create_stats(&ctx);
 
         // Set initial difficulty
@@ -1891,7 +1872,7 @@ mod comprehensive_tests {
         let handler = ShareHandler::new("test-instance".to_string());
         let ctx = create_test_context_sync();
         *ctx.worker_name.lock() = "worker1".to_string();
-        *ctx.wallet_addr.lock() = "kaspatest:test".to_string();
+        *ctx.wallet_addr.lock() = "dahbatest1test".to_string();
         handler.get_create_stats(&ctx);
 
         // Set initial difficulty
@@ -1945,9 +1926,8 @@ mod comprehensive_tests {
         let result = handle_subscribe(ctx.clone(), subscribe_event, Some(client_handler.clone())).await;
         assert!(result.is_ok(), "Subscribe should succeed");
 
-        // 3. Verify extranonce was assigned
-        let extranonce = ctx.extranonce.lock().clone();
-        assert!(!extranonce.is_empty(), "Extranonce should be assigned");
+        // 3. No extranonce: the miner picks its whole nonce
+        assert!(ctx.extranonce.lock().is_empty(), "no miner gets an extranonce");
 
         // 4. Verify miner type was detected
         let remote_app = ctx.remote_app.lock().clone();
@@ -2039,7 +2019,7 @@ mod comprehensive_tests {
 
         let config = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 4,
             throttle: Some(Duration::from_millis(10)),
             template_poll_interval: Duration::from_millis(250),
@@ -2047,7 +2027,7 @@ mod comprehensive_tests {
 
         assert!(config.enabled);
         assert_eq!(config.threads, 4);
-        assert_eq!(config.mining_address, "kaspatest:test123456789012345678901234567890123456789012345678901234567890");
+        assert_eq!(config.mining_address, "dahbatest1test123456789012345678901234567890123456789012345678901234567890");
         assert!(config.throttle.is_some());
         assert_eq!(config.template_poll_interval, Duration::from_millis(250));
     }
@@ -2074,7 +2054,7 @@ mod comprehensive_tests {
 
         let config_valid = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
@@ -2120,7 +2100,7 @@ mod comprehensive_tests {
 
         let config_zero_threads = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 0, // Should be clamped to 1
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
@@ -2143,7 +2123,7 @@ mod comprehensive_tests {
 
         let config_disabled = InternalCpuMinerConfig {
             enabled: false,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 4,
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
@@ -2167,7 +2147,7 @@ mod comprehensive_tests {
         // For this test, we'll just verify the disabled path doesn't require a real API
         let config = InternalCpuMinerConfig {
             enabled: false,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
@@ -2192,7 +2172,7 @@ mod comprehensive_tests {
         // Test with throttle enabled
         let config_with_throttle = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 1,
             throttle: Some(Duration::from_millis(1)), // 1ms sleep per hash
             template_poll_interval: Duration::from_millis(250),
@@ -2204,7 +2184,7 @@ mod comprehensive_tests {
         // Test without throttle (maximum CPU usage)
         let config_no_throttle = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 1,
             throttle: None, // No sleep between hashes
             template_poll_interval: Duration::from_millis(250),
@@ -2225,7 +2205,7 @@ mod comprehensive_tests {
         // Fast polling (more frequent template updates)
         let config_fast = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(100), // Poll every 100ms
@@ -2236,7 +2216,7 @@ mod comprehensive_tests {
         // Slow polling (less frequent template updates, less API load)
         let config_slow = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(1000), // Poll every 1 second
@@ -2300,7 +2280,7 @@ mod comprehensive_tests {
         // Create a valid config
         let config = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 2,
             throttle: Some(Duration::from_millis(1)),
             template_poll_interval: Duration::from_millis(500),
@@ -2459,7 +2439,7 @@ mod comprehensive_tests {
         // Example 1: Single-threaded, throttled (low CPU usage)
         let config_low_cpu = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 1,
             throttle: Some(Duration::from_millis(10)),           // 10ms sleep per hash
             template_poll_interval: Duration::from_millis(1000), // Poll every second
@@ -2471,7 +2451,7 @@ mod comprehensive_tests {
         // Example 2: Multi-threaded, no throttle (maximum CPU usage)
         let config_max_cpu = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 8,                                         // Use all CPU cores
             throttle: None,                                     // No throttling
             template_poll_interval: Duration::from_millis(100), // Frequent template updates
@@ -2483,7 +2463,7 @@ mod comprehensive_tests {
         // Example 3: Balanced configuration
         let config_balanced = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 4,
             throttle: Some(Duration::from_millis(1)),           // Light throttling
             template_poll_interval: Duration::from_millis(250), // Default polling
@@ -2503,7 +2483,7 @@ mod comprehensive_tests {
         use kaspa_stratum_bridge::InternalCpuMinerConfig;
         let _config = InternalCpuMinerConfig {
             enabled: true,
-            mining_address: "kaspatest:test123456789012345678901234567890123456789012345678901234567890".to_string(),
+            mining_address: "dahbatest1test123456789012345678901234567890123456789012345678901234567890".to_string(),
             threads: 1,
             throttle: None,
             template_poll_interval: std::time::Duration::from_millis(250),
@@ -2533,65 +2513,65 @@ mod comprehensive_tests {
 
     #[tokio::test]
     async fn test_wallet_address_cleaning_with_prefix() {
-        // Test: Wallet addresses with kaspa:/kaspatest:/kaspadev: prefixes
+        // Test: Wallet addresses that start with dahba1/dahbatest1/dahbadev1
         // These should be accepted as-is
         let ctx = create_test_context().await;
         // Note: State is already created in create_test_context, no need to create another
 
-        // Test kaspa: prefix
+        // Test the main network's word
         let event1 = JsonRpcEvent::new(
             Some("1".to_string()),
             "mining.authorize",
-            vec![json!("kaspa:qr8example123456789012345678901234567890123456789012345678901234567890")],
+            vec![json!("dahba1qr8example123456789012345678901234567890123456789012345678901234567890")],
         );
         // Verify event was created with proper prefix before calling handle_authorize
         assert_eq!(event1.params.len(), 1);
         let addr1 = event1.params[0].as_str().unwrap();
-        assert!(addr1.starts_with("kaspa:"), "Address should have kaspa: prefix");
+        assert!(addr1.starts_with("dahba1"), "Address should start with dahba1");
         let _result1: Result<(), _> = handle_authorize(ctx.clone(), event1, None, None).await;
         // Note: This will fail with invalid address, but we're testing the cleaning logic
         // In real scenario, valid addresses would work
 
-        // Test kaspatest: prefix
+        // Test the test network's word
         let ctx2 = create_test_context().await;
         let event2 = JsonRpcEvent::new(
             Some("2".to_string()),
             "mining.authorize",
-            vec![json!("kaspatest:qr8example123456789012345678901234567890123456789012345678901234567890")],
+            vec![json!("dahbatest1qr8example123456789012345678901234567890123456789012345678901234567890")],
         );
         assert_eq!(event2.params.len(), 1);
         let addr2 = event2.params[0].as_str().unwrap();
-        assert!(addr2.starts_with("kaspatest:"), "Address should have kaspatest: prefix");
+        assert!(addr2.starts_with("dahbatest1"), "Address should start with dahbatest1");
         let _result2: Result<(), _> = handle_authorize(ctx2.clone(), event2, None, None).await;
 
-        // Test kaspadev: prefix
+        // Test the development network's word
         let ctx3 = create_test_context().await;
         let event3 = JsonRpcEvent::new(
             Some("3".to_string()),
             "mining.authorize",
-            vec![json!("kaspadev:qr8example123456789012345678901234567890123456789012345678901234567890")],
+            vec![json!("dahbadev1qr8example123456789012345678901234567890123456789012345678901234567890")],
         );
         assert_eq!(event3.params.len(), 1);
         let addr3 = event3.params[0].as_str().unwrap();
-        assert!(addr3.starts_with("kaspadev:"), "Address should have kaspadev: prefix");
+        assert!(addr3.starts_with("dahbadev1"), "Address should start with dahbadev1");
         let _result3: Result<(), _> = handle_authorize(ctx3.clone(), event3, None, None).await;
     }
 
     #[tokio::test]
     async fn test_wallet_address_cleaning_without_prefix() {
-        // Test: Wallet addresses without prefix should get kaspa: prefix added
+        // Test: Wallet addresses without the network's word should get dahba1 put in front
         let ctx = create_test_context().await;
         let event = JsonRpcEvent::new(
             Some("1".to_string()),
             "mining.authorize",
-            vec![json!("qr8example123456789012345678901234567890123456789012345678901234567890")],
+            vec![json!("qr8exampleqpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54kh")],
         );
         // Verify event was created with address without prefix (before calling handle_authorize)
         assert_eq!(event.params.len(), 1);
         let addr_param = event.params[0].as_str().unwrap();
-        assert!(!addr_param.starts_with("kaspa:"), "Test address should not have prefix initially");
+        assert!(!addr_param.starts_with("dahba1"), "Test address should not have the word initially");
 
-        // handle_authorize will call clean_wallet which should add kaspa: prefix
+        // handle_authorize will call clean_wallet which should put dahba1 in front
         let _result: Result<(), _> = handle_authorize(ctx.clone(), event, None, None).await;
         // Note: Actual validation requires valid address format
     }
@@ -2620,7 +2600,7 @@ mod comprehensive_tests {
         let event = JsonRpcEvent::new(
             Some("1".to_string()),
             "mining.authorize",
-            vec![json!("  kaspa:qr8example123456789012345678901234567890123456789012345678901234567890  ")],
+            vec![json!("  dahba1qr8example123456789012345678901234567890123456789012345678901234567890  ")],
         );
         // Verify event was created with whitespace (before calling handle_authorize)
         assert_eq!(event.params.len(), 1);
@@ -2653,7 +2633,7 @@ mod comprehensive_tests {
             Some("1".to_string()),
             "mining.submit",
             vec![
-                json!("kaspatest:qr8example123456789012345678901234567890123456789012345678901234567890.worker1"),
+                json!("dahbatest1qr8example123456789012345678901234567890123456789012345678901234567890.worker1"),
                 json!("1"),
                 json!("0000"),     // extranonce2
                 json!("00000000"), // ntime
@@ -2677,7 +2657,7 @@ mod comprehensive_tests {
             Some("1".to_string()),
             "mining.submit",
             vec![
-                json!("kaspatest:qr8example123456789012345678901234567890123456789012345678901234567890.worker1"),
+                json!("dahbatest1qr8example123456789012345678901234567890123456789012345678901234567890.worker1"),
                 json!("1"),
                 json!("00000000"), // nonce
             ],
@@ -2718,7 +2698,7 @@ mod comprehensive_tests {
         let handler = ShareHandler::new("test-instance".to_string());
         let ctx = create_test_context_sync();
         *ctx.worker_name.lock() = "worker1".to_string();
-        *ctx.wallet_addr.lock() = "kaspatest:test".to_string();
+        *ctx.wallet_addr.lock() = "dahbatest1test".to_string();
         handler.get_create_stats(&ctx);
 
         // Test minimum difficulty (1.0)
@@ -2744,7 +2724,7 @@ mod comprehensive_tests {
         let handler = ShareHandler::new("test-instance".to_string());
         let ctx = create_test_context_sync();
         *ctx.worker_name.lock() = "worker1".to_string();
-        *ctx.wallet_addr.lock() = "kaspatest:test".to_string();
+        *ctx.wallet_addr.lock() = "dahbatest1test".to_string();
         handler.get_create_stats(&ctx);
 
         // Set initial difficulty
@@ -2769,34 +2749,19 @@ mod comprehensive_tests {
     // ========================================================================
 
     #[test]
-    fn test_client_handler_extranonce_wrapping_edge() {
-        // Test: Extranonce wrapping at MAX_EXTRANONCE boundary
-        // This tests the extranonce assignment logic when reaching the maximum value
+    fn test_client_handler_gives_no_miner_an_extranonce() {
+        // Test: Kaspa's bridge gave every miner that connected the next number of a counter, which the
+        // miner put at the front of all its nonces, so one miner's blocks shared a number. Here no
+        // miner gets one, however many connect and of whatever kind, and one set before is cleared.
         let share_handler = Arc::new(ShareHandler::new("test-instance".to_string()));
         let handler = ClientHandler::new(share_handler, 8192.0, 2, "test-instance".to_string());
 
-        // Create multiple contexts to test extranonce assignment
-        let ctx1 = create_test_context_sync();
-        let ctx2 = create_test_context_sync();
-        let ctx3 = create_test_context_sync();
-
-        // Assign extranonces
-        handler.assign_extranonce_for_miner(&ctx1, "IceRiverMiner");
-        handler.assign_extranonce_for_miner(&ctx2, "BzMiner");
-        handler.assign_extranonce_for_miner(&ctx3, "Goldshell");
-
-        // Verify extranonces were assigned
-        let extranonce1 = ctx1.extranonce.lock().clone();
-        let extranonce2 = ctx2.extranonce.lock().clone();
-        let extranonce3 = ctx3.extranonce.lock().clone();
-
-        assert!(!extranonce1.is_empty(), "IceRiver should get extranonce");
-        assert!(!extranonce2.is_empty(), "BzMiner should get extranonce");
-        assert!(!extranonce3.is_empty(), "Goldshell should get extranonce");
-
-        // Verify they're different
-        assert_ne!(extranonce1, extranonce2, "Extranonces should be different");
-        assert_ne!(extranonce2, extranonce3, "Extranonces should be different");
+        for app in ["IceRiverMiner", "BzMiner", "Goldshell", "GodMiner", "dahba-miner/0.2.1", ""] {
+            let ctx = create_test_context_sync();
+            *ctx.extranonce.lock() = "0001".to_string();
+            handler.assign_extranonce_for_miner(&ctx, app);
+            assert!(ctx.extranonce.lock().is_empty(), "{app:?} gets no extranonce");
+        }
     }
 
     #[test]
@@ -2809,15 +2774,11 @@ mod comprehensive_tests {
         let ctx_iceriver = create_test_context_sync();
         let ctx_bitmain = create_test_context_sync();
 
-        // Test BzMiner detection
+        // BzMiner and IceRiver keep their job format but get no extranonce (Kaspa's bridge gave them two bytes)
         handler.assign_extranonce_for_miner(&ctx_bzminer, "BzMiner");
-        let bz_extranonce = ctx_bzminer.extranonce.lock().clone();
-        assert!(!bz_extranonce.is_empty(), "BzMiner should get extranonce (big job format)");
-
-        // Test IceRiver detection
+        assert!(ctx_bzminer.extranonce.lock().is_empty(), "BzMiner gets no extranonce");
         handler.assign_extranonce_for_miner(&ctx_iceriver, "IceRiverMiner");
-        let ice_extranonce = ctx_iceriver.extranonce.lock().clone();
-        assert!(!ice_extranonce.is_empty(), "IceRiver should get extranonce (big job format)");
+        assert!(ctx_iceriver.extranonce.lock().is_empty(), "IceRiver gets no extranonce");
 
         // Test Bitmain detection (no extranonce)
         handler.assign_extranonce_for_miner(&ctx_bitmain, "GodMiner");
@@ -2985,7 +2946,7 @@ mod comprehensive_tests {
         let ctx = create_test_context_sync();
 
         // Set wallet and worker
-        *ctx.wallet_addr.lock() = "kaspatest:qr8example123456789012345678901234567890123456789012345678901234567890".to_string();
+        *ctx.wallet_addr.lock() = "dahbatest1qr8example123456789012345678901234567890123456789012345678901234567890".to_string();
         *ctx.worker_name.lock() = "worker1".to_string();
         *ctx.remote_app.lock() = "BzMiner".to_string();
 
@@ -2993,7 +2954,7 @@ mod comprehensive_tests {
         assert_eq!(summary.remote_addr, "127.0.0.1", "Summary should contain remote address");
         assert_eq!(summary.remote_port, 12345, "Summary should contain remote port");
         assert_eq!(
-            summary.wallet_addr, "kaspatest:qr8example123456789012345678901234567890123456789012345678901234567890",
+            summary.wallet_addr, "dahbatest1qr8example123456789012345678901234567890123456789012345678901234567890",
             "Summary should contain wallet address"
         );
         assert_eq!(summary.worker_name, "worker1", "Summary should contain worker name");

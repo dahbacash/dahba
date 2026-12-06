@@ -183,6 +183,7 @@ async fn main() -> Result<(), anyhow::Error> {
     init_allocator_with_default_settings();
 
     let cli = Cli::parse();
+    kaspa_stratum_bridge::set_mine_when_not_synced(cli.mine_when_not_synced);
 
     // Single-config model: default to `config.yaml` for both mainnet and testnet runs.
     // `--testnet` affects the network behavior, but does not imply a different config file.
@@ -240,6 +241,8 @@ async fn main() -> Result<(), anyhow::Error> {
         if cli.testnet && !node_args.iter().any(|arg| arg == "--testnet") {
             node_args.push("--testnet".to_string());
         }
+        let node_args = cli::with_hidden_address(node_args, cli.no_tor);
+        let mut node_args = node_args;
 
         // Add appdir if not provided in kaspad_args
         if !node_args.iter().any(|arg| arg.starts_with("--appdir")) {
@@ -284,10 +287,9 @@ async fn main() -> Result<(), anyhow::Error> {
     }
 
     // Create shared kaspa API client (all instances use the same node)
-    let kaspa_api =
-        KaspaApi::new(config.global.kaspad_address.clone(), config.global.coinbase_tag_suffix.clone(), shutdown_rx.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create Kaspa API client: {}", e))?;
+    let kaspa_api = KaspaApi::new(config.global.kaspad_address.clone(), shutdown_rx.clone())
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to create Kaspa API client: {}", e))?;
 
     if !config.global.web_dashboard_port.is_empty() {
         let web_dashboard_port = config.global.web_dashboard_port.clone();
@@ -313,7 +315,10 @@ async fn main() -> Result<(), anyhow::Error> {
             let mining_address = cli
                 .internal_cpu_miner_address
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("--internal-cpu-miner requires --internal-cpu-miner-address <kaspa:...>"))?;
+                .ok_or_else(|| anyhow::anyhow!("--internal-cpu-miner requires --internal-cpu-miner-address <dahbamine1...>"))?;
+            // A mining key is put away and the miner goes by its wallet's address
+            let mining_address = kaspa_stratum_bridge::mining_key::register(&mining_address).unwrap_or(mining_address);
+            kaspa_stratum_bridge::mining_key::check_miner(&mining_address).map_err(|reason| anyhow::anyhow!(reason))?;
 
             let threads = cli.internal_cpu_miner_threads.unwrap_or(1);
             let throttle = cli.internal_cpu_miner_throttle_ms.map(Duration::from_millis);
@@ -333,6 +338,10 @@ async fn main() -> Result<(), anyhow::Error> {
                 cli.internal_cpu_miner_throttle_ms,
                 cfg.template_poll_interval.as_millis()
             );
+            if let Some(secs) = cli.internal_cpu_miner_block_when_needed_secs {
+                tracing::info!("[InternalMiner] a block when a payment waits, and one every {secs} s otherwise");
+            }
+            kaspa_stratum_bridge::set_block_when_needed(cli.internal_cpu_miner_block_when_needed_secs.map(Duration::from_secs));
 
             kaspa_stratum_bridge::prom::set_internal_cpu_mining_address(cfg.mining_address.clone());
 
@@ -436,7 +445,6 @@ async fn main() -> Result<(), anyhow::Error> {
                 var_diff_stats: instance.var_diff_stats.unwrap_or(global.var_diff_stats),
                 extranonce_size: instance.extranonce_size.unwrap_or(global.extranonce_size),
                 pow2_clamp: instance.pow2_clamp.unwrap_or(global.pow2_clamp),
-                coinbase_tag_suffix: global.coinbase_tag_suffix.clone(),
             };
 
             listen_and_serve_with_shutdown(

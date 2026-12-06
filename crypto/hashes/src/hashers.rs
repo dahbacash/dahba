@@ -18,7 +18,8 @@ pub trait Hasher: HasherBase + Clone + Default {
 // Implemented manually in pow_hashers:
 //  struct PowHash => `cSHAKE256("ProofOfWorkHash")
 //  struct KHeavyHash => `cSHAKE256("HeavyHash")
-pub use crate::pow_hashers::{KHeavyHash, PowHash};
+//  struct DahbaHeavyHash => BLAKE3 keyed with "DahbaHeavyHash"
+pub use crate::pow_hashers::{DahbaHeavyHash, KHeavyHash, PowHash};
 blake2b_hasher! {
     struct TransactionHash => b"TransactionHash",
     struct TransactionID => b"TransactionID",
@@ -30,6 +31,11 @@ blake2b_hasher! {
     struct MuHashFinalizeHash => b"MuHashFinalize",
     struct PersonalMessageSigningHash => b"PersonalMessageSigningHash",
     struct CovenantID => b"CovenantID",
+    struct ShieldedSigningHash => b"ShieldedSigningHash",
+    struct ShieldedRecord => b"ShieldedRecord",
+    struct ShieldedVerified => b"ShieldedVerified",
+    struct ShieldedRewardRho => b"ShieldedRewardRho",
+    struct ShieldedRewardSeed => b"ShieldedRewardSeed",
 }
 
 sha256_hasher! {

@@ -1,5 +1,6 @@
 use crate::common::ProtocolError;
 use crate::core::hub::HubEvent;
+use crate::core::outbound::Outbound;
 use crate::pb::{
     KaspadMessage, p2p_client::P2pClient as ProtoP2pClient, p2p_server::P2p as ProtoP2p, p2p_server::P2pServer as ProtoP2pServer,
 };
@@ -55,10 +56,24 @@ struct PendingInboundHandshakes {
     by_ip: HashMap<IpAddr, usize>,
 }
 
+/// Whether connections from `ip` are passed on by something in front of the node (a hosting
+/// service's balancer, a tunnel, a program on the same machine) and so belong to many peers. Such
+/// addresses are never a peer's own on the open internet.
+fn is_shared_source(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        // fc00::/7, the addresses of private networks
+        IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 impl PendingInboundHandshakes {
     fn try_reserve(&mut self, ip: IpAddr) -> bool {
         let ip_count = self.by_ip.get(&ip).copied().unwrap_or_default();
-        if self.total >= MAX_PENDING_INBOUND_HANDSHAKES || ip_count >= MAX_PENDING_INBOUND_HANDSHAKES_PER_IP {
+        // Behind a balancer every newcomer arrives from the balancer's address: the limit for one
+        // address would let two of them in at a time. The limit on all of them together still holds.
+        let per_ip_limit = if is_shared_source(ip) { MAX_PENDING_INBOUND_HANDSHAKES } else { MAX_PENDING_INBOUND_HANDSHAKES_PER_IP };
+        if self.total >= MAX_PENDING_INBOUND_HANDSHAKES || ip_count >= per_ip_limit {
             return false;
         }
 
@@ -108,6 +123,8 @@ pub struct ConnectionHandler {
     initializer: Arc<dyn ConnectionInitializer>,
     counters: Arc<TowerConnectionCounters>,
     pending_inbound_handshakes: Arc<Mutex<PendingInboundHandshakes>>,
+    /// How peers are reached
+    outbound: Outbound,
 }
 
 impl ConnectionHandler {
@@ -115,8 +132,10 @@ impl ConnectionHandler {
         hub_sender: MpscSender<HubEvent>,
         initializer: Arc<dyn ConnectionInitializer>,
         counters: Arc<TowerConnectionCounters>,
+        outbound: Outbound,
     ) -> Self {
-        Self { hub_sender, initializer, counters, pending_inbound_handshakes: Default::default() }
+        outbound.announce();
+        Self { hub_sender, initializer, counters, pending_inbound_handshakes: Default::default(), outbound }
     }
 
     /// Launches a P2P server listener loop
@@ -157,12 +176,17 @@ impl ConnectionHandler {
         };
         let peer_address = format!("http://{}", peer_address); // Add scheme prefix as required by Tonic
 
-        let channel = tonic::transport::Endpoint::new(peer_address)?
+        let endpoint = tonic::transport::Endpoint::new(peer_address)?
             .timeout(Duration::from_millis(Self::communication_timeout()))
-            .connect_timeout(Duration::from_millis(Self::connect_timeout()))
-            .tcp_keepalive(Some(Duration::from_millis(Self::keep_alive())))
-            .connect()
-            .await?;
+            .connect_timeout(Duration::from_millis(Self::connect_timeout(&self.outbound)))
+            .tcp_keepalive(Some(Duration::from_millis(Self::keep_alive())));
+        // Through a proxy or Tor the socket is not this side's to tune, so the connection is kept
+        // alive from inside it
+        let endpoint = match self.outbound.is_private() {
+            true => endpoint.http2_keep_alive_interval(Duration::from_millis(Self::keep_alive())).keep_alive_while_idle(true),
+            false => endpoint,
+        };
+        let channel = self.outbound.connect(endpoint, socket_address).await?;
 
         let channel = ServiceBuilder::new()
             .layer(MapResponseBodyLayer::new(move |body| {
@@ -249,8 +273,15 @@ impl ConnectionHandler {
         10_000
     }
 
-    fn connect_timeout() -> u64 {
-        1_000
+    /// Tor first builds a path of three relays and its exit then dials the peer, which takes seconds
+    /// where a direct connection takes milliseconds
+    /// The addresses of `name`, asked the way this node reaches its peers
+    pub(crate) async fn lookup(&self, name: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        self.outbound.lookup(name, port).await
+    }
+
+    fn connect_timeout(outbound: &Outbound) -> u64 {
+        if outbound.is_private() { 30_000 } else { 1_000 }
     }
 }
 
@@ -318,9 +349,25 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
+    fn newcomers_behind_one_private_address_share_the_whole_limit() {
+        // The address a hosting service's balancer hands connections on from, and a tunnel's end
+        for ip in [IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)), IpAddr::V4(Ipv4Addr::LOCALHOST), "fd12:3456:789a::2".parse().unwrap()] {
+            let pending = Arc::new(Mutex::new(PendingInboundHandshakes::default()));
+            let guards: Vec<_> =
+                (0..MAX_PENDING_INBOUND_HANDSHAKES).map(|_| PendingInboundHandshakeGuard::try_new(pending.clone(), ip).unwrap()).collect();
+            assert!(PendingInboundHandshakeGuard::try_new(pending.clone(), ip).is_none(), "the limit on all of them holds");
+            drop(guards);
+            assert!(pending.lock().by_ip.is_empty());
+        }
+        // An address of the open internet is one peer's own
+        assert!(!is_shared_source(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_shared_source("2001:4860:4860::8888".parse().unwrap()));
+    }
+
+    #[test]
     fn pending_inbound_handshake_limits_and_reuses_slots() {
         let pending = Arc::new(Mutex::new(PendingInboundHandshakes::default()));
-        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
 
         let first = PendingInboundHandshakeGuard::try_new(pending.clone(), ip).unwrap();
         let second = PendingInboundHandshakeGuard::try_new(pending.clone(), ip).unwrap();
@@ -332,10 +379,10 @@ mod tests {
 
         let mut guards = Vec::with_capacity(MAX_PENDING_INBOUND_HANDSHAKES);
         for i in 0..MAX_PENDING_INBOUND_HANDSHAKES {
-            let ip = IpAddr::V6(Ipv6Addr::from(u128::try_from(i).unwrap()));
+            let ip = IpAddr::V6(Ipv6Addr::from((0x2a09u128 << 112) + u128::try_from(i).unwrap()));
             guards.push(PendingInboundHandshakeGuard::try_new(pending.clone(), ip).unwrap());
         }
-        let next_ip = IpAddr::V6(Ipv6Addr::from(u128::try_from(MAX_PENDING_INBOUND_HANDSHAKES).unwrap()));
+        let next_ip = IpAddr::V6(Ipv6Addr::from((0x2a09u128 << 112) + u128::try_from(MAX_PENDING_INBOUND_HANDSHAKES).unwrap()));
         assert!(PendingInboundHandshakeGuard::try_new(pending.clone(), next_ip).is_none());
 
         drop(guards);

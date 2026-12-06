@@ -137,7 +137,7 @@ Recommended setup:
 Example (external bridge on `:3031` + Stratum `:16120`):
 
 ```bash
-cargo run -p kaspa-stratum-bridge --release --features rkstratum_cpu_miner --bin stratum-bridge -- --config config.yaml --web-dashboard-port :3031 --node-mode external --kaspad-address 127.0.0.1:16210 --instance "port=:16120,diff=1" --internal-cpu-miner --internal-cpu-miner-address "kaspatest:address" --internal-cpu-miner-threads 1
+cargo run -p kaspa-stratum-bridge --release --features rkstratum_cpu_miner --bin stratum-bridge -- --config config.yaml --web-dashboard-port :3031 --node-mode external --kaspad-address 127.0.0.1:16210 --instance "port=:16120,diff=1" --internal-cpu-miner --internal-cpu-miner-address "dahbatest:address" --internal-cpu-miner-threads 1
 ```
 
 Open:
@@ -147,18 +147,14 @@ Open:
 ### Miner / ASIC connection
 
 - **Pool URL:** `<your_pc_IPv4>:<stratum_port>` (e.g. `192.168.1.10:5555`)
-- **Username / wallet:** `kaspa:YOUR_WALLET_ADDRESS.WORKERNAME`
+- **Username / wallet:** `dahbamine1YOUR_MINING_KEY.WORKERNAME` (the wallet's mining key; the main network takes no address)
 
 #### Supported Miners
 
-The bridge supports multiple ASIC miner types with automatic detection:
-
-- **IceRiver** (KS2L, KS3M, KS5, etc.): Requires extranonce, single hex string job format
-- **Bitmain** (Antminer, GodMiner): No extranonce, array + timestamp job format
-- **BzMiner**: Requires extranonce, single hex string job format
-- **Goldshell**: Requires extranonce, single hex string job format
-
-The bridge automatically detects miner type and adjusts protocol handling accordingly.
+Dahba's own miner is `miner/` (`dahba-miner`). The bridge still speaks the job formats Kaspa's
+bridge detected (a single hex string for IceRiver, BzMiner and Goldshell, an array plus timestamp
+for Bitmain), but it gives no miner an extranonce: every miner picks its whole nonce, so no number
+repeats in the nonces of one miner's blocks.
 
 #### Connectivity
 
@@ -237,7 +233,7 @@ cargo build -p kaspa-stratum-bridge --release --features rkstratum_cpu_miner
 Run (external node mode + internal CPU miner enabled):
 
 ```bash
-cargo run -p kaspa-stratum-bridge --release --features rkstratum_cpu_miner --bin stratum-bridge -- --config bridge/config.yaml --node-mode external --internal-cpu-miner --internal-cpu-miner-address kaspa:YOUR_WALLET_ADDRESS --internal-cpu-miner-threads 1
+cargo run -p kaspa-stratum-bridge --release --features rkstratum_cpu_miner --bin stratum-bridge -- --config bridge/config.yaml --node-mode external --internal-cpu-miner --internal-cpu-miner-address dahbamine1YOUR_MINING_KEY --internal-cpu-miner-threads 1
 ```
 
 ### Testing

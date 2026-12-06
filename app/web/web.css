@@ -1,0 +1,375 @@
+/* The wallet in a browser. The desktop app's style sheet does the work; this adds what a page
+   needs that a window does not, and the layout for a phone. */
+
+/* No window to drag */
+.titlebar {
+  display: none;
+}
+
+html,
+body,
+#root {
+  /* The part of the screen that is really free on a phone, with its bars showing or hidden */
+  height: 100dvh;
+}
+
+body {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+}
+
+/* A page has no window buttons to clear */
+.sidebar {
+  padding-top: 22px;
+}
+
+.content {
+  padding-top: 30px;
+}
+
+/* A pick out of a few, in a Settings row */
+.pick {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  padding: 8px 32px 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239b978b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E")
+    no-repeat right 10px center / 14px;
+  color: var(--text);
+  font: inherit;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.pick:hover {
+  border-color: #3a3a40;
+}
+
+.pick:focus-visible {
+  outline: 2px solid var(--gold-lo);
+  outline-offset: 2px;
+}
+
+@media (max-width: 700px) {
+  /* The places move from the side to the bottom, where a thumb reaches them */
+  .shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  /*
+   * The name and what the network is doing sit across the top, on a strip of their own with the
+   * bottom bar's colour and line. The page begins under the strip and scrolls there: nothing of
+   * it shows behind the name.
+   */
+  .shell {
+    --top: calc(48px + env(safe-area-inset-top, 0px));
+    padding-top: var(--top);
+  }
+
+  .shell::before {
+    content: "";
+    position: fixed;
+    inset: 0 0 auto;
+    height: var(--top);
+    background: #101011;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .content {
+    grid-row: 1;
+    padding: 16px 16px 20px;
+  }
+
+  .sidebar {
+    grid-row: 2;
+    flex-direction: row;
+    align-items: stretch;
+    gap: 4px;
+    padding: 6px max(8px, env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) max(8px, env(safe-area-inset-left, 0px));
+    border-right: 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .sidebar .spacer {
+    display: none;
+  }
+
+  .sidebar .nav {
+    flex: 1 1 0;
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    padding: 7px 2px 5px;
+    font-size: 11px;
+    text-align: center;
+  }
+
+  .sidebar .nav svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .brand {
+    position: fixed;
+    top: calc(12px + env(safe-area-inset-top, 0px));
+    left: 16px;
+    padding: 0;
+    font-size: 15px;
+  }
+
+  .brand img {
+    width: 24px;
+    height: 24px;
+  }
+
+  .brand .wordmark {
+    width: auto;
+    height: 14px;
+  }
+
+  .status {
+    position: fixed;
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    right: 16px;
+    min-height: 32px;
+    padding: 0;
+  }
+
+  /* Across the top there is room for how far, not for how long */
+  .status .left {
+    display: none;
+  }
+
+  .page {
+    gap: 14px;
+  }
+
+  /*
+   * As large as keeps the amount and its DAH on one line: a figure is about 0.58 of the size wide.
+   * The line is as tall whatever the size, so that nothing under it moves.
+   */
+  .total {
+    font-size: min(34px, calc((100vw - 32px - 52px) / (var(--chars, 12) * 0.58)));
+    line-height: 40px;
+  }
+
+  .total small {
+    font-size: 15px;
+    /* It does not make the line taller, whatever the size of the amount beside it */
+    line-height: 1;
+  }
+
+  .actions,
+  .actions.two {
+    max-width: none;
+  }
+
+  /* Three of them still fit the narrowest screen */
+  .actions .btn {
+    min-width: 0;
+    padding-inline: 8px;
+  }
+
+  .card {
+    padding: 16px;
+  }
+
+  .balances,
+  .list,
+  .table {
+    padding: 0;
+  }
+
+  /*
+   * Each balance: its name, and under it the amount with the whole width to itself. What of it can
+   * be spent is said at the end of the name's line, so the row is as tall with it as without.
+   */
+  .balance {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 2px 12px;
+    min-height: 0;
+    padding: 12px 16px;
+  }
+
+  /* Its two lines are placed one by one */
+  .balance .right {
+    display: contents;
+  }
+
+  .balance .amount {
+    grid-area: 2 / 1 / 3 / 3;
+    font-size: min(17px, 4.8vw);
+    text-align: left;
+    white-space: nowrap;
+  }
+
+  .balance .right .muted {
+    grid-area: 1 / 2;
+    justify-self: end;
+    /* Billions with every decimal still fit beside the name */
+    font-size: min(12.5px, 3.1vw);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* On the narrowest screens it has a line of its own, under the amount */
+  @media (max-width: 340px) {
+    .balance .right .muted {
+      grid-area: 3 / 1 / 4 / 3;
+      justify-self: start;
+    }
+  }
+
+  /* Transactions: what and how much on the first line, which and when on the second */
+  .table .tr {
+    grid-template-columns: 30px minmax(0, 1fr) auto;
+    gap: 3px 10px;
+    padding: 13px 16px;
+  }
+
+  .table .tr > .glyph {
+    grid-area: 1 / 1 / 3 / 2;
+  }
+
+  /* Its two lines are placed one by one */
+  .table .tr > div:nth-child(2) {
+    display: contents;
+  }
+
+  .table .what {
+    grid-area: 1 / 2;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  /*
+   * An amount of billions with every decimal is drawn smaller, as much as keeps it and the words
+   * beside it whole on the line: a figure is about 0.6 of the size wide, a letter of the words 7px.
+   * The amount itself is never cut short. On the narrowest screens the words then give way.
+   */
+  .table .amt {
+    grid-area: 1 / 3;
+    font-size: clamp(10.5px, calc((100vw - 119px - var(--kind, 18) * 7px) / (var(--chars, 12) * 0.61)), 13px);
+    text-align: right;
+  }
+
+  /* Every amount in the list is in DAH, and the room goes to what happened */
+  .table .amt .unit {
+    display: none;
+  }
+
+  /* The second line is shared by which and when alone, however wide the amount above is */
+  .table .ref {
+    grid-area: 2 / 2 / 3 / 4;
+    justify-self: start;
+  }
+
+  .table .copy {
+    font-size: 11px;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+  }
+
+  .table .age {
+    grid-area: 2 / 2 / 3 / 4;
+    justify-self: end;
+    font-size: 12px;
+  }
+
+  /* The balances to choose from, one over the other: an amount of any length has the whole width */
+  .form .segments {
+    grid-auto-flow: row;
+  }
+
+  .form .segments button small {
+    white-space: nowrap;
+  }
+
+  .done .sum {
+    font-size: min(24px, 5.6vw);
+    white-space: nowrap;
+  }
+
+  .item {
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 12px 16px;
+  }
+
+  .item .secret {
+    width: 170px;
+  }
+
+  /* A phone's browser zooms in on any box whose letters are smaller than this */
+  input,
+  textarea {
+    font-size: 16px;
+  }
+
+  /* A window fills the width and stands on the bottom edge */
+  .dialog {
+    width: 100%;
+    max-width: 100%;
+    max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px));
+    margin: auto 0 0;
+    border-width: 1px 0 0;
+    border-radius: 18px 18px 0 0;
+  }
+
+  .sheet {
+    padding: 16px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* The screens before the wallet is open: as wide as the phone, in the middle when they are
+     short, and from the top down when they are taller than the screen */
+  .center,
+  .center.tight {
+    place-items: start stretch;
+    padding: calc(20px + env(safe-area-inset-top, 0px)) 16px calc(20px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .center .box {
+    width: 100%;
+    min-width: 0;
+    margin-block: auto;
+  }
+
+  .setup h1 {
+    font-size: 19px;
+  }
+
+  .setup .segments.compact button {
+    padding: 6px 9px;
+    white-space: nowrap;
+  }
+
+  /* The two password boxes stand one over the other */
+  .pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Twenty-four words still stand four in a row, in the same six rows as twelve in two */
+  .words {
+    gap: 5px;
+  }
+
+  .words span {
+    padding: 6px 4px;
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .words span::before {
+    margin-right: 3px;
+    font-size: 10px;
+  }
+}

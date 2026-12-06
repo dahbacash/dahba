@@ -1,6 +1,8 @@
 pub mod bps;
+pub mod checkpoints;
 pub mod constants;
 pub mod genesis;
+pub mod launch_chain;
 pub mod params;
 
 use kaspa_utils::networking::{ContextualNetAddress, NetAddress};
@@ -44,6 +46,14 @@ pub struct Config {
 
     /// Enable RPC commands which affect the state of the node
     pub unsafe_rpc: bool,
+
+    /// Refuse the two calls a miner makes (a block to work on, a found block). For a node whose RPC
+    /// port anybody can reach: wallets are served, and nobody mines through it.
+    pub no_mining_rpc: bool,
+
+    /// Hand out no peer's address or id over RPC. For a node whose RPC port anybody can reach:
+    /// who is connected to it, and which addresses it knows, is not for every caller to read.
+    pub hide_peers: bool,
 
     /// Allow the node to accept blocks from RPC while not synced
     /// (required when initiating a new network from genesis)
@@ -90,6 +100,8 @@ impl Config {
             enable_sanity_checks: false,
             utxoindex: false,
             unsafe_rpc: false,
+            no_mining_rpc: false,
+            hide_peers: false,
             enable_unsynced_mining: false,
             enable_mainnet_mining: false,
             user_agent_comments: Default::default(),
@@ -160,8 +172,13 @@ impl ConfigBuilder {
         self
     }
 
+    /// For tests: blocks need no work. Such a test makes its own first blocks, so the network's
+    /// fixed ones (`Params::launch_chain`) and its named later blocks (`Params::checkpoints`) are
+    /// dropped with the work.
     pub fn skip_proof_of_work(mut self) -> Self {
         self.config.params.skip_proof_of_work = true;
+        self.config.params.launch_chain = &[];
+        self.config.params.checkpoints = &[];
         self
     }
 

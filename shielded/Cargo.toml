@@ -1,0 +1,31 @@
+[package]
+name = "dahba-shielded"
+description = "Shielded pool rules (Orchard) for Dahba"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors = ["Dahba developers"]
+include.workspace = true
+license.workspace = true
+
+[dependencies]
+incrementalmerkletree = "0.9"
+kaspa-addresses.workspace = true
+kaspa-consensus-core.workspace = true
+kaspa-hashes.workspace = true
+nonempty = "0.11"
+# orchard's own default features, less `multicore`, which is added below
+orchard = { version = "0.16", default-features = false, features = ["circuit", "std", "zeroize"] }
+# orchard 0.16 is on rand 0.10; the rest of the workspace is on rand 0.8.
+rand = { version = "0.10", default-features = false, features = ["std", "sys_rng"] }
+thiserror.workspace = true
+zip32 = "0.3"
+
+# Proofs are made on every processor core wherever there are threads: everywhere but in a
+# browser page that was not given shared memory (the proof library does not build with
+# `multicore` there). On every other target this adds up to orchard's default features.
+[target.'cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))'.dependencies]
+orchard = { version = "0.16", default-features = false, features = ["multicore"] }
+
+[lints]
+workspace = true

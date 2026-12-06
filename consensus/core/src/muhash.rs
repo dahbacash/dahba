@@ -1,5 +1,6 @@
 use crate::{
     hashing::HasherExtensions,
+    shielded::is_shielded_reward,
     tx::{TransactionOutpoint, UtxoEntry, VerifiableTransaction},
 };
 use kaspa_hashes::HasherBase;
@@ -8,6 +9,7 @@ use kaspa_muhash::MuHash;
 pub trait MuHashExtensions {
     fn add_transaction(&mut self, tx: &impl VerifiableTransaction, block_daa_score: u64);
     fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry);
+    fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry);
     fn from_transaction(tx: &impl VerifiableTransaction, block_daa_score: u64) -> Self;
     fn from_utxo(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Self;
 }
@@ -21,6 +23,10 @@ impl MuHashExtensions for MuHash {
             writer.finalize();
         }
         for (i, output) in tx.outputs().iter().enumerate() {
+            // Mirrors `UtxoDiff::add_transaction`: a block reward is not a UTXO
+            if is_shielded_reward(&output.script_public_key) {
+                continue;
+            }
             let outpoint = TransactionOutpoint::new(tx_id, i as u32);
             let entry = UtxoEntry::new(
                 output.value,
@@ -35,6 +41,12 @@ impl MuHashExtensions for MuHash {
 
     fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
         let mut writer = self.add_element_builder();
+        write_utxo(&mut writer, entry, outpoint);
+        writer.finalize();
+    }
+
+    fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
+        let mut writer = self.remove_element_builder();
         write_utxo(&mut writer, entry, outpoint);
         writer.finalize();
     }

@@ -2,7 +2,10 @@ use super::{
     utxo_collection::*,
     utxo_error::{UtxoAlgebraError, UtxoResult},
 };
-use crate::tx::{TransactionOutpoint, UtxoEntry, VerifiableTransaction};
+use crate::{
+    shielded::is_shielded_reward,
+    tx::{TransactionOutpoint, UtxoEntry, VerifiableTransaction},
+};
 use kaspa_utils::mem_size::MemSizeEstimator;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::Entry::Vacant;
@@ -230,6 +233,10 @@ impl UtxoDiff {
         let tx_id = transaction.id();
 
         for (i, output) in transaction.outputs().iter().enumerate() {
+            // A block reward goes into the shielded pool as a note, not into the UTXO set
+            if is_shielded_reward(&output.script_public_key) {
+                continue;
+            }
             let outpoint = TransactionOutpoint::new(tx_id, i as u32);
             let entry = UtxoEntry::new(
                 output.value,
@@ -243,7 +250,7 @@ impl UtxoDiff {
         Ok(())
     }
 
-    fn remove_entry(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> UtxoResult<()> {
+    pub fn remove_entry(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> UtxoResult<()> {
         if self.add.contains_with_daa_score(outpoint, entry.block_daa_score) {
             self.add.remove(outpoint);
         } else if let Vacant(e) = self.remove.entry(*outpoint) {
@@ -254,7 +261,7 @@ impl UtxoDiff {
         Ok(())
     }
 
-    fn add_entry(&mut self, outpoint: TransactionOutpoint, entry: UtxoEntry) -> UtxoResult<()> {
+    pub fn add_entry(&mut self, outpoint: TransactionOutpoint, entry: UtxoEntry) -> UtxoResult<()> {
         if self.remove.contains_with_daa_score(&outpoint, entry.block_daa_score) {
             self.remove.remove(&outpoint);
         } else if let Vacant(e) = self.add.entry(outpoint) {

@@ -1613,6 +1613,28 @@ mod mockery {
 
     test!(GetSeqCommitLaneProofResponse);
 
+    impl Mock for GetShieldedFrontierRequest {
+        fn mock() -> Self {
+            GetShieldedFrontierRequest { block_hash: mock() }
+        }
+    }
+
+    test!(GetShieldedFrontierRequest);
+
+    impl Mock for GetShieldedFrontierResponse {
+        fn mock() -> Self {
+            GetShieldedFrontierResponse {
+                block_hash: mock(),
+                blue_score: mock(),
+                daa_score: mock(),
+                pool_balance: mock(),
+                frontier: vec![mock(), mock(), mock(), mock()],
+            }
+        }
+    }
+
+    test!(GetShieldedFrontierResponse);
+
     struct Misalign;
 
     impl Mock for Misalign {

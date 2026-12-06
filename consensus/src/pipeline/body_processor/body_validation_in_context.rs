@@ -77,6 +77,14 @@ impl BlockBodyProcessor {
                     return Err(RuleError::WrongSubsidy(expected_subsidy, data.subsidy));
                 }
 
+                // The reward goes to a shielded address (or, where the network allows it, a public script)
+                self.coinbase_manager.check_miner_script(&data.miner_data.script_public_key).map_err(RuleError::BadCoinbasePayload)?;
+
+                // Nothing follows the reward script: no node version, no software or pool name
+                self.coinbase_manager
+                    .check_untagged(block.header.daa_score, data.miner_data.extra_data)
+                    .map_err(RuleError::BadCoinbasePayload)?;
+
                 Ok(())
             }
             Err(e) => Err(RuleError::BadCoinbasePayload(e)),
@@ -97,7 +105,8 @@ mod tests {
     };
     use kaspa_consensus_core::{
         api::ConsensusApi,
-        config::params::MAINNET_PARAMS,
+        config::params::{ForkActivation, MAINNET_PARAMS},
+        errors::coinbase::CoinbaseError,
         merkle::calc_hash_merkle_root,
         subnets::SUBNETWORK_ID_NATIVE,
         tx::{Transaction, TransactionInput, TransactionOutpoint},
@@ -131,7 +140,7 @@ mod tests {
             block.header.hash_merkle_root = calc_hash_merkle_root(block.transactions.iter());
 
             assert_match!(
-                consensus.validate_and_insert_block(block.clone().to_immutable()).virtual_state_task.await, Err(RuleError::WrongSubsidy(expected,_)) if expected == 50000000000);
+                consensus.validate_and_insert_block(block.clone().to_immutable()).virtual_state_task.await, Err(RuleError::WrongSubsidy(expected,_)) if expected == 665_000_000_000_000);
 
             // The second time we send an invalid block we expect it to be a known invalid.
             assert_match!(
@@ -169,7 +178,7 @@ mod tests {
             let mut block = consensus.build_block_with_parents_and_transactions(7.into(), vec![6.into()], vec![]);
             block.transactions[0].payload[8..16].copy_from_slice(&(5_u64).to_le_bytes());
             block.header.hash_merkle_root = calc_hash_merkle_root(block.transactions.iter());
-            assert_match!(consensus.validate_and_insert_block(block.to_immutable()).virtual_state_task.await, Err(RuleError::WrongSubsidy(expected,_)) if expected == 44000000000);
+            assert_match!(consensus.validate_and_insert_block(block.to_immutable()).virtual_state_task.await, Err(RuleError::WrongSubsidy(expected,_)) if expected == 538_803_331); // a tenth of the first month's per-second reward, rounded up
         }
 
         {
@@ -205,6 +214,43 @@ mod tests {
             check_for_lock_time_and_sequence(&consensus, valid_block_child.header.hash, 15.into(), tip_daa_score + 1, u64::MAX, true)
                 .await;
         }
+
+        consensus.shutdown(wait_handles);
+    }
+
+    /// From the rule's DAA score on, a block carrying anything after its reward script is refused.
+    /// Below it, where the main network's first blocks carry the node's version, that is allowed.
+    #[tokio::test]
+    async fn tagged_blocks_are_refused_from_the_rule_on() {
+        let config = ConfigBuilder::new(MAINNET_PARAMS)
+            .skip_proof_of_work()
+            .edit_consensus_params(|p| p.untagged_blocks_activation = ForkActivation::new(p.genesis.daa_score + 2))
+            .build();
+        let consensus = TestConsensus::new(&config);
+        let wait_handles = consensus.init();
+        let activation = config.untagged_blocks_activation.daa_score();
+
+        let (mut parent, mut allowed, mut refused) = (config.genesis.hash, 0, 0);
+        for i in 1..=4u64 {
+            let mut tagged = consensus.build_block_with_parents_and_transactions(i.into(), vec![parent], vec![]);
+            tagged.transactions[0].payload.extend_from_slice(b"2.1.0/");
+            tagged.header.hash_merkle_root = calc_hash_merkle_root(tagged.transactions.iter());
+            let daa_score = tagged.header.daa_score;
+            let result = consensus.validate_and_insert_block(tagged.to_immutable()).virtual_state_task.await;
+            if daa_score < activation {
+                result.unwrap();
+                parent = i.into();
+                allowed += 1;
+            } else {
+                assert_match!(result, Err(RuleError::BadCoinbasePayload(CoinbaseError::PayloadTagged(6))));
+                // The same block without the tag is valid
+                let untagged = consensus.build_block_with_parents_and_transactions((100 + i).into(), vec![parent], vec![]);
+                consensus.validate_and_insert_block(untagged.to_immutable()).virtual_state_task.await.unwrap();
+                parent = (100 + i).into();
+                refused += 1;
+            }
+        }
+        assert!(allowed > 0 && refused > 0, "{allowed} allowed, {refused} refused");
 
         consensus.shutdown(wait_handles);
     }

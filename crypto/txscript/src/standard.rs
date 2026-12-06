@@ -6,7 +6,10 @@ use crate::{
 };
 use blake2b_simd::Params;
 use kaspa_addresses::{Address, Prefix, Version};
-use kaspa_consensus_core::tx::{ScriptPublicKey, ScriptVec};
+use kaspa_consensus_core::{
+    shielded::{SHIELDED_REWARD_SPK_VERSION, is_shielded_reward},
+    tx::{ScriptPublicKey, ScriptVec},
+};
 use kaspa_txscript_errors::TxScriptError;
 use smallvec::SmallVec;
 use std::iter::once;
@@ -43,6 +46,11 @@ pub fn pay_to_address_script(address: &Address) -> ScriptPublicKey {
         Version::PubKey => pay_to_pub_key(address.payload.as_slice()),
         Version::PubKeyECDSA => pay_to_pub_key_ecdsa(address.payload.as_slice()),
         Version::ScriptHash => pay_to_script_hash(address.payload.as_slice()),
+        // The receiver of a block reward. Only a coinbase output may carry this script, so a
+        // payment built with it is refused by every node rather than lost.
+        Version::Shielded => {
+            return ScriptPublicKey::new(SHIELDED_REWARD_SPK_VERSION, ScriptVec::from_slice(address.payload.as_slice()));
+        }
     };
     ScriptPublicKey::new(ScriptClass::from(address.version).version(), script)
 }
@@ -80,6 +88,9 @@ pub fn pay_to_script_hash_signature_script_with_flags(
 ///    or use `address.version` directly instead, where address is the successfully
 ///    returned address.
 pub fn extract_script_pub_key_address(script_public_key: &ScriptPublicKey, prefix: Prefix) -> Result<Address, TxScriptError> {
+    if is_shielded_reward(script_public_key) {
+        return Address::try_new(prefix, Version::Shielded, script_public_key.script()).map_err(|_| TxScriptError::PubKeyFormat);
+    }
     let class = ScriptClass::from_script(script_public_key);
     if script_public_key.version() > class.version() {
         return Err(TxScriptError::PubKeyFormat);
@@ -165,6 +176,18 @@ mod tests {
     use kaspa_utils::hex::FromHex;
 
     #[test]
+    fn a_shielded_address_is_the_script_of_a_block_reward() {
+        let address = Address::new(Prefix::Devnet, Version::Shielded, &[7; 43]);
+        let script = pay_to_address_script(&address);
+        assert_eq!(script.version(), SHIELDED_REWARD_SPK_VERSION);
+        assert_eq!(script.script(), [7; 43]);
+        assert_eq!(extract_script_pub_key_address(&script, Prefix::Devnet), Ok(address));
+        // A reward script of the wrong length names no address
+        let short = ScriptPublicKey::new(SHIELDED_REWARD_SPK_VERSION, ScriptVec::from_slice(&[7; 42]));
+        assert_eq!(extract_script_pub_key_address(&short, Prefix::Devnet), Err(TxScriptError::PubKeyFormat));
+    }
+
+    #[test]
     fn test_extract_address_and_encode_script() {
         struct Test {
             name: &'static str,
@@ -182,7 +205,7 @@ mod tests {
                     ScriptVec::from_hex("207bc04196f1125e4f2676cd09ed14afb77223b1f62177da5488346323eaa91a69ac").unwrap(),
                 ),
                 prefix: Prefix::Mainnet,
-                expected_address: Ok("kaspa:qpauqsvk7yf9unexwmxsnmg547mhyga37csh0kj53q6xxgl24ydxjsgzthw5j".try_into().unwrap()),
+                expected_address: Ok("dahba1qpauqsvk7yf9unexwmxsnmg547mhyga37csh0kj53q6xxgl24ydxj65rlyhgx".try_into().unwrap()),
             },
             Test {
                 name: "Testnet PubKeyECDSA script and address",
@@ -191,7 +214,7 @@ mod tests {
                     ScriptVec::from_hex("21ba01fc5f4e9d9879599c69a3dafdb835a7255e5f2e934e9322ecd3af190ab0f60eab").unwrap(),
                 ),
                 prefix: Prefix::Testnet,
-                expected_address: Ok("kaspatest:qxaqrlzlf6wes72en3568khahq66wf27tuhfxn5nytkd8tcep2c0vrse6gdmpks".try_into().unwrap()),
+                expected_address: Ok("dahbatest1qxaqrlzlf6wes72en3568khahq66wf27tuhfxn5nytkd8tcep2c0vrs0wlms02l".try_into().unwrap()),
             },
             Test {
                 name: "Testnet non standard script",

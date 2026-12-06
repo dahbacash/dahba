@@ -231,6 +231,14 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_shielded_frontier_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetShieldedFrontierRequest,
+    ) -> RpcResult<GetShieldedFrontierResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_subnetwork_call(
         &self,
         _connection: Option<&DynRpcConnection>,

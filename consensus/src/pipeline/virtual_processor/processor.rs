@@ -28,6 +28,7 @@ use crate::{
             reachability::DbReachabilityStore,
             relations::{DbRelationsStore, RelationsStoreReader},
             selected_chain::{DbSelectedChainStore, SelectedChainStore},
+            shielded_tips::DbShieldedTipsStore,
             statuses::{DbStatusesStore, StatusesStore, StatusesStoreBatchExtensions, StatusesStoreReader},
             tips::{DbTipsStore, TipsStoreReader},
             utxo_diffs::{DbUtxoDiffsStore, UtxoDiffsStoreReader},
@@ -59,6 +60,7 @@ use kaspa_consensus_core::{
     merkle::calc_hash_merkle_root,
     mining_rules::MiningRules,
     pruning::PruningPointsList,
+    shielded::ShieldedTip,
     tx::{MutableTransaction, Transaction},
     utxo::{
         utxo_diff::UtxoDiff,
@@ -83,6 +85,7 @@ use once_cell::unsync::Lazy;
 
 use super::bounds::SeqCommitBounds;
 use super::errors::{PruningImportError, PruningImportResult};
+use super::shielded::{Pools, tip_id};
 use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender};
 use itertools::Itertools;
 use kaspa_consensus_core::tx::ValidatedTransaction;
@@ -137,6 +140,7 @@ pub struct VirtualStateProcessor {
     // Utxo-related stores
     pub(super) utxo_diffs_store: Arc<DbUtxoDiffsStore>,
     pub(super) utxo_multisets_store: Arc<DbUtxoMultisetsStore>,
+    pub(super) shielded_tips_store: Arc<DbShieldedTipsStore>,
     pub(super) acceptance_data_store: Arc<DbAcceptanceDataStore>,
     pub(super) virtual_stores: Arc<RwLock<VirtualStores>>,
     pub(super) pruning_meta_stores: Arc<RwLock<PruningMetaStores>>,
@@ -220,6 +224,7 @@ impl VirtualStateProcessor {
             pruning_samples_store: storage.pruning_samples_store.clone(),
             utxo_diffs_store: storage.utxo_diffs_store.clone(),
             utxo_multisets_store: storage.utxo_multisets_store.clone(),
+            shielded_tips_store: storage.shielded_tips_store.clone(),
             acceptance_data_store: storage.acceptance_data_store.clone(),
             virtual_stores: storage.virtual_stores.clone(),
             pruning_meta_stores: storage.pruning_meta_stores.clone(),
@@ -449,8 +454,10 @@ impl VirtualStateProcessor {
 
                     let selected_parent_multiset_hash = self.utxo_multisets_store.get(selected_parent).unwrap();
                     let selected_parent_utxo_view = (&stores.utxo_set).compose(&*diff);
+                    let selected_parent_shielded_tip = self.shielded_tip_of(selected_parent, &selected_parent_utxo_view);
 
-                    let mut ctx = UtxoProcessingContext::new(mergeset_data.into(), selected_parent_multiset_hash);
+                    let mut ctx =
+                        UtxoProcessingContext::new(mergeset_data.into(), selected_parent_multiset_hash, selected_parent_shielded_tip);
 
                     self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, pov_daa_score);
                     let res = self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header);
@@ -481,6 +488,7 @@ impl VirtualStateProcessor {
                                 ctx.pruning_sample_from_pov.expect("verified"),
                                 smt_build,
                                 header.blue_score,
+                                tip_id(&ctx.shielded.tip),
                             );
                             // Count the number of UTXO-processed chain blocks
                             chain_block_counter += 1;
@@ -509,10 +517,12 @@ impl VirtualStateProcessor {
         pruning_sample_from_pov: Hash,
         smt_build: Option<kaspa_smt_store::processor::SmtBuild>,
         blue_score: u64,
+        shielded_tip_id: Hash,
     ) {
         let mut batch = WriteBatch::default();
         self.utxo_diffs_store.insert_batch(&mut batch, current, Arc::new(mergeset_diff)).unwrap();
         self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
+        self.shielded_tips_store.set_batch(&mut batch, current, shielded_tip_id).unwrap();
         self.acceptance_data_store.insert_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
         // Note we call idempotent since this field can be populated during IBD with headers proof
         self.pruning_samples_store.insert_batch(&mut batch, current, pruning_sample_from_pov).idempotent().unwrap();
@@ -560,7 +570,9 @@ impl VirtualStateProcessor {
         accumulated_diff: &mut UtxoDiff,
     ) -> Result<Arc<VirtualState>, RuleError> {
         let selected_parent_utxo_view = (&virtual_stores.utxo_set).compose(&*accumulated_diff);
-        let mut ctx = UtxoProcessingContext::new((&virtual_ghostdag_data).into(), selected_parent_multiset);
+        let selected_parent_shielded_tip = self.shielded_tip_of(virtual_ghostdag_data.selected_parent, &selected_parent_utxo_view);
+        let mut ctx =
+            UtxoProcessingContext::new((&virtual_ghostdag_data).into(), selected_parent_multiset, selected_parent_shielded_tip);
 
         // Calc virtual DAA score, difficulty bits and past median time
         let virtual_daa_window = self.window_manager.block_daa_window(&virtual_ghostdag_data)?;
@@ -580,7 +592,8 @@ impl VirtualStateProcessor {
         let accepted_id_digests = vec![self.compute_seq_commit(&ctx, &virtual_ghostdag_data, virtual_daa_window.daa_score)];
 
         // Build the new virtual state
-        let virtual_state = Arc::new(VirtualState::new(
+        let shielded_tip = std::mem::take(&mut ctx.shielded.tip);
+        let mut virtual_state = VirtualState::new(
             virtual_parents,
             virtual_daa_window.daa_score,
             virtual_bits,
@@ -591,8 +604,9 @@ impl VirtualStateProcessor {
             ctx.mergeset_rewards,
             virtual_daa_window.mergeset_non_daa,
             virtual_ghostdag_data,
-        ));
-        Ok(virtual_state)
+        );
+        virtual_state.shielded_tip = shielded_tip;
+        Ok(Arc::new(virtual_state))
     }
 
     /// KIP-21: Compute the sequencing commitment for the virtual block.
@@ -1196,7 +1210,15 @@ impl VirtualStateProcessor {
         virtual_past_median_time: u64,
         args: &TransactionValidationArgs,
         selected_parent: Hash,
+        virtual_shielded_tip: &ShieldedTip,
     ) -> TxResult<()> {
+        // A kind of transaction that is not on yet is turned away before anything is looked up
+        self.transaction_validator.check_token_pools_are_on(&mutable_tx.tx, virtual_daa_score)?;
+        // What the pool and the UTXO set say about a shielded transaction costs a few lookups, and its
+        // proof costs tens of milliseconds. So these go first: a transaction replayed after it was mined
+        // is then turned away for next to nothing.
+        Self::check_shielded_pool(&mutable_tx.tx, virtual_shielded_tip, virtual_utxo_view)?;
+        Self::check_shielded_in_utxo_context(&mutable_tx.tx, virtual_utxo_view)?;
         self.transaction_validator.validate_tx_in_isolation(&mutable_tx.tx)?;
         self.transaction_validator.validate_tx_in_header_context_with_args(
             &mutable_tx.tx,
@@ -1205,6 +1227,14 @@ impl VirtualStateProcessor {
         )?;
         self.validate_mempool_transaction_in_utxo_context(mutable_tx, virtual_utxo_view, virtual_daa_score, args, selected_parent)?;
         Ok(())
+    }
+
+    /// A shielded transaction which the pools as of virtual would refuse is not worth keeping
+    fn check_shielded_pool(tx: &Transaction, virtual_shielded_tip: &ShieldedTip, virtual_utxo_view: &impl UtxoView) -> TxResult<()> {
+        if !tx.is_shielded() {
+            return Ok(());
+        }
+        Pools::new(virtual_shielded_tip).apply(tx, virtual_utxo_view)
     }
 
     pub fn validate_mempool_transaction(&self, mutable_tx: &mut MutableTransaction, args: &TransactionValidationArgs) -> TxResult<()> {
@@ -1224,6 +1254,7 @@ impl VirtualStateProcessor {
                 virtual_past_median_time,
                 args,
                 sp,
+                &virtual_state.shielded_tip,
             )
         })
     }
@@ -1250,6 +1281,7 @@ impl VirtualStateProcessor {
                         virtual_past_median_time,
                         args.get(&mtx.id()),
                         virtual_sp,
+                        &virtual_state.shielded_tip,
                     )
                 })
                 .collect::<Vec<TxResult<()>>>()
@@ -1261,6 +1293,8 @@ impl VirtualStateProcessor {
         mutable_tx: &mut MutableTransaction,
         virtual_utxo_view: &impl UtxoView,
     ) -> TxResult<()> {
+        // A shielded transaction can have no inputs at all: what can have gone since it came in is its notes
+        Self::check_shielded_in_utxo_context(&mutable_tx.tx, virtual_utxo_view)?;
         self.populate_mempool_transaction_in_utxo_context(mutable_tx, virtual_utxo_view)?;
         Ok(())
     }
@@ -1342,10 +1376,15 @@ impl VirtualStateProcessor {
         let virtual_state = virtual_read.state.get().unwrap();
         let virtual_utxo_view = &virtual_read.utxo_set;
 
+        // The block's shielded transactions go through their pools together and in order when the block
+        // is validated, so the same is done here: one which a pool refuses would cost the miner the block
+        let mut pools = Lazy::new(|| Pools::new(&virtual_state.shielded_tip));
+        let mut pool_verdict = |tx: &Transaction| if tx.is_shielded() { pools.apply(tx, virtual_utxo_view) } else { Ok(()) };
+
         let mut invalid_transactions = HashMap::new();
         let results = self.validate_block_template_transactions_in_parallel(&txs, &virtual_state, &virtual_utxo_view);
         for (tx, res) in txs.iter().zip(results) {
-            match res {
+            match res.and_then(|fee| pool_verdict(tx).map(|()| fee)) {
                 Err(e) => {
                     invalid_transactions.insert(tx.id(), e);
                     tx_selector.reject_selection(tx.id());
@@ -1367,7 +1406,7 @@ impl VirtualStateProcessor {
             let next_batch_results =
                 self.validate_block_template_transactions_in_parallel(&next_batch, &virtual_state, &virtual_utxo_view);
             for (tx, res) in next_batch.into_iter().zip(next_batch_results) {
-                match res {
+                match res.and_then(|fee| pool_verdict(&tx).map(|()| fee)) {
                     Err(e) => {
                         invalid_transactions.insert(tx.id(), e);
                         tx_selector.reject_selection(tx.id());
@@ -1425,6 +1464,12 @@ impl VirtualStateProcessor {
         let pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
         let header_pruning_point =
             self.pruning_point_manager.expected_header_pruning_point(virtual_state.ghostdag_data.to_compact()).pruning_point;
+        // A block naming this script for its reward would be refused, so no template is built for it.
+        // The miner hears why.
+        self.coinbase_manager.check_miner_script(&miner_data.script_public_key).map_err(RuleError::BadCoinbasePayload)?;
+        self.coinbase_manager
+            .check_untagged(virtual_state.daa_score, &miner_data.extra_data)
+            .map_err(RuleError::BadCoinbasePayload)?;
         let coinbase = self
             .coinbase_manager
             .expected_coinbase_transaction(
@@ -1434,7 +1479,7 @@ impl VirtualStateProcessor {
                 &virtual_state.mergeset_rewards,
                 &virtual_state.mergeset_non_daa,
             )
-            .unwrap();
+            .map_err(RuleError::BadCoinbasePayload)?;
         txs.insert(0, coinbase.tx);
         let version = self.block_version;
         assert_eq!(virtual_state.ghostdag_data.selected_parent, virtual_state.parents[0]);
@@ -1499,7 +1544,16 @@ impl VirtualStateProcessor {
     /// Note that pruning point-related stores are initialized by `init`
     pub fn process_genesis(self: &Arc<Self>) {
         // Write the UTXO state of genesis
-        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None, 0);
+        self.commit_utxo_state(
+            self.genesis.hash,
+            UtxoDiff::default(),
+            MuHash::new(),
+            AcceptanceData::default(),
+            ZERO_HASH,
+            None,
+            0,
+            ZERO_HASH, // The shielded pool starts empty
+        );
 
         // Init the virtual selected chain store
         let mut batch = WriteBatch::default();
@@ -1545,13 +1599,21 @@ impl VirtualStateProcessor {
             drop(pruning_meta_write);
         }
 
+        let mut imported_shielded_tip = ShieldedTip::default();
         {
             // Copy the pruning-point UTXO set into virtual's UTXO set
             let pruning_meta_read = self.pruning_meta_stores.read();
             let mut virtual_write = self.virtual_stores.write();
 
             virtual_write.utxo_set.clear().unwrap();
-            for chunk in &pruning_meta_read.utxo_set.iterator().map(|iter_result| iter_result.unwrap()).chunks(1000) {
+            let utxos = pruning_meta_read.utxo_set.iterator().map(|iter_result| iter_result.unwrap()).inspect(|(outpoint, entry)| {
+                // The shielded tip is not sent separately. A UTXO set holds at most one tip record,
+                // and this one was just verified against the header commitment.
+                if let Some(tip) = ShieldedTip::from_utxo(outpoint, entry) {
+                    imported_shielded_tip = tip;
+                }
+            });
+            for chunk in &utxos.chunks(1000) {
                 virtual_write.utxo_set.write_from_iterator_without_cache(chunk).unwrap();
             }
         }
@@ -1571,7 +1633,14 @@ impl VirtualStateProcessor {
             TxValidationFlags::Full,
             sp,
         );
-        if validated_transactions.len() < new_pruning_point_transactions.len() - 1 {
+        // As for any other block, its shielded transactions also go through their pools together, in
+        // order, starting from the pools as of the block itself. Token pools are read from the imported
+        // UTXO set as they are from any other.
+        let pool_refusals = {
+            let mut pools = Pools::new(&imported_shielded_tip);
+            new_pruning_point_transactions.iter().filter(|tx| pools.apply(tx, &virtual_read.utxo_set).is_err()).count()
+        };
+        if validated_transactions.len() < new_pruning_point_transactions.len() - 1 || pool_refusals > 0 {
             // TODO: handle this failure together with pruning point body merkle validation, not as a
             // plain UTXO-set validation failure. No alternate UTXO set can satisfy this pruning point
             // commitment, so the node likely needs a DB reset.
@@ -1587,6 +1656,7 @@ impl VirtualStateProcessor {
             // Note we only have and need the multiset; acceptance data and utxo-diff are irrelevant.
             let mut batch = WriteBatch::default();
             self.utxo_multisets_store.set_batch(&mut batch, new_pruning_point, imported_utxo_multiset.clone()).unwrap();
+            self.shielded_tips_store.set_batch(&mut batch, new_pruning_point, tip_id(&imported_shielded_tip)).unwrap();
 
             let statuses_write = self.statuses_store.set_batch(&mut batch, new_pruning_point, StatusUTXOValid).unwrap();
             self.db.write(batch).unwrap();

@@ -203,6 +203,8 @@ fn main_impl(mut args: Args) {
     params.crescendo_activation = ForkActivation::always();
     params.coinbase_maturity = 200;
     params.storage_mass_parameter = 10_000;
+    // The simulator's miners mine to public scripts and spend what they mined
+    params.public_rewards = true;
     let mut builder = ConfigBuilder::new(params)
         .apply_args(|config| apply_args_to_consensus_params(&args, &mut config.params))
         .apply_args(|config| apply_args_to_perf_params(&args, &mut config.perf))

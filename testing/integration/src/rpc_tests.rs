@@ -726,6 +726,18 @@ async fn sanity_test() {
                 })
             }
 
+            KaspadPayloadOps::GetShieldedFrontier => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    // The newest block of a chain with no rewards paid yet: an empty tree
+                    let response = rpc_client.get_shielded_frontier(None).await.unwrap();
+                    assert_eq!(response.block_hash, rpc_client.get_block_dag_info().await.unwrap().sink);
+                    assert!(response.frontier.is_empty() || response.frontier.len() >= 40);
+                    // A block the node does not have
+                    assert!(rpc_client.get_shielded_frontier(Some(0.into())).await.is_err());
+                })
+            }
+
             KaspadPayloadOps::GetSeqCommitLaneProof => {
                 let rpc_client = client.clone();
                 tst!(op, {

@@ -2,6 +2,7 @@ use crate::constants::{MAX_SOMPI, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIM
 use kaspa_consensus_core::{
     hashing::sighash::{SigHashReusedValuesSync, SigHashReusedValuesUnsync},
     mass::Gram,
+    shielded::{coin_bundle, is_shielded_record, pool_bundles},
     tx::{TransactionInput, VerifiableTransaction},
 };
 use kaspa_txscript::{
@@ -43,9 +44,14 @@ impl TransactionValidator {
         mass_and_feerate_threshold: Option<(u64, f64)>,
         seq_commit_accessor: Option<&dyn SeqCommitAccessor>,
     ) -> TxResult<u64> {
+        Self::check_no_shielded_record_spends(tx)?;
+        Self::check_token_pool_moves(tx)?;
         self.check_transaction_coinbase_maturity(tx, pov_daa_score)?;
-        let total_in = self.check_transaction_input_amounts(tx)?;
-        let total_out = Self::check_transaction_output_values(tx, total_in)?;
+        // Value leaving the shielded pool counts as an input, value entering it as an output.
+        // Both are bounded by MAX_SOMPI (validation in isolation), as are the transparent totals.
+        let (unshielded, shielded) = Self::shielded_amounts(tx)?;
+        let total_in = self.check_transaction_input_amounts(tx)? + unshielded;
+        let total_out = Self::check_transaction_output_values(tx, total_in, shielded)?;
         let fee = total_in - total_out;
         if flags != TxValidationFlags::SkipMassCheck {
             self.check_mass_commitment(tx)?;
@@ -113,9 +119,37 @@ impl TransactionValidator {
         Ok(total)
     }
 
-    fn check_transaction_output_values(tx: &impl VerifiableTransaction, total_in: u64) -> TxResult<u64> {
+    /// Shielded pool records look like UTXO entries but belong to consensus and are never spent
+    pub(crate) fn check_no_shielded_record_spends(tx: &impl VerifiableTransaction) -> TxResult<()> {
+        match tx.populated_inputs().position(|(_, entry)| is_shielded_record(entry)) {
+            Some(i) => Err(TxRuleError::ShieldedRecordSpend(i)),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns the amounts a transaction takes out of the coin's shielded pool and puts into it (one of
+    /// them is zero). The bundles it may carry for token pools count tokens and move no coins.
+    fn shielded_amounts(tx: &impl VerifiableTransaction) -> TxResult<(u64, u64)> {
+        Ok(coin_bundle(tx.tx())?.map_or((0, 0), |payload| (payload.unshielded(), payload.shielded())))
+    }
+
+    /// A token goes into its shielded pool or comes out of it only in a transaction that spends an
+    /// output of that token. The token's script then runs, sees the amount (`OpCovPoolBalance`) and
+    /// rules on it, as it rules on everything else that happens to the token. Without this anyone
+    /// could pay tokens that do not exist into a pool. A bundle that only moves the token within its
+    /// pool needs no such input.
+    fn check_token_pool_moves(tx: &impl VerifiableTransaction) -> TxResult<()> {
+        for bundle in pool_bundles(tx.tx())?.iter().filter(|bundle| !bundle.is_coin() && bundle.payload.value_balance() != 0) {
+            if !tx.populated_inputs().any(|(_, entry)| entry.covenant_id == Some(bundle.pool)) {
+                return Err(TxRuleError::TokenPoolMoveWithoutToken(bundle.pool));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_transaction_output_values(tx: &impl VerifiableTransaction, total_in: u64, shielded: u64) -> TxResult<u64> {
         // There's no need to check for overflow here because it was already checked by check_transaction_output_value_ranges
-        let total_out: u64 = tx.outputs().iter().map(|out| out.value).sum();
+        let total_out: u64 = tx.outputs().iter().map(|out| out.value).sum::<u64>() + shielded;
         if total_in < total_out {
             return Err(TxRuleError::SpendTooHigh(total_out, total_in));
         }
@@ -164,10 +198,13 @@ impl TransactionValidator {
         &self,
         tx: &(impl VerifiableTransaction + Sync),
         covenants_ctx: CovenantsContext,
-        _block_daa_score: u64,
+        block_daa_score: u64,
         seq_commit_accessor: Option<&dyn SeqCommitAccessor>,
     ) -> TxResult<()> {
-        let ctx = EngineCtx::new(&self.sig_cache).with_covenants_ctx(&covenants_ctx).with_seq_commit_accessor_opt(seq_commit_accessor);
+        let ctx = EngineCtx::new(&self.sig_cache)
+            .with_covenants_ctx(&covenants_ctx)
+            .with_seq_commit_accessor_opt(seq_commit_accessor)
+            .with_token_pools(self.token_pools_activation.is_active(block_daa_score));
         let flags: EngineFlags = EngineFlags { sigop_script_units: Gram(self.mass_per_sig_op).into() };
 
         check_scripts(tx, ctx, flags)
@@ -301,6 +338,64 @@ mod tests {
         (Transaction::new(1, inputs, outputs, 0, SubnetworkId::default(), 0, vec![]), entries)
     }
 
+    /// A token goes into its shielded pool or comes out of it only in a transaction that spends an
+    /// output of that token, so that the token's script rules on the move
+    #[test]
+    fn a_token_moves_in_or_out_of_its_pool_only_with_an_output_of_the_token() {
+        use kaspa_consensus_core::shielded::{COIN_POOL, payload_size};
+        use kaspa_consensus_core::subnets::{SUBNETWORK_ID_SHIELDED, SUBNETWORK_ID_SHIELDED_POOLS};
+        use kaspa_hashes::Hash;
+
+        let (token, other) = (Hash::from_bytes([5; 32]), Hash::from_bytes([9; 32]));
+        let bundle = |value_balance: i64| {
+            let mut bundle = vec![0u8; payload_size(1)];
+            bundle[0] = 1;
+            bundle[2..10].copy_from_slice(&value_balance.to_le_bytes());
+            bundle
+        };
+        let input = || TransactionInput {
+            previous_outpoint: TransactionOutpoint { transaction_id: TransactionId::from_bytes([1; 32]), index: 0 },
+            signature_script: vec![],
+            sequence: 0,
+            compute_commit: ComputeBudget(0).into(),
+        };
+        // A transaction with a bundle for each named pool, which spends one output of each named token
+        let check = |bundles: &[(Hash, i64)], spends: &[Option<Hash>]| {
+            let mut payload = vec![bundles.len() as u8];
+            for (pool, value_balance) in bundles {
+                payload.extend_from_slice(&pool.as_bytes());
+                payload.extend_from_slice(&bundle(*value_balance));
+            }
+            let tx =
+                Transaction::new(1, spends.iter().map(|_| input()).collect(), vec![], 0, SUBNETWORK_ID_SHIELDED_POOLS, 0, payload);
+            let entries = spends.iter().map(|&token| UtxoEntry::new(1000, ScriptPublicKey::default(), 0, false, token)).collect();
+            TransactionValidator::check_token_pool_moves(&PopulatedTransaction::new(&tx, entries))
+        };
+        let refused = |token| Err(TxRuleError::TokenPoolMoveWithoutToken(token));
+
+        // Paying into the pool or taking out of it, with nothing of the token spent
+        assert_eq!(check(&[(token, -5)], &[]), refused(token));
+        assert_eq!(check(&[(token, 5)], &[]), refused(token));
+        assert_eq!(check(&[(token, -5)], &[None]), refused(token), "an ordinary output is not the token");
+        assert_eq!(check(&[(token, -5)], &[Some(other)]), refused(token), "nor is another token");
+        assert_eq!(check(&[(token, -5)], &[None, Some(token)]), Ok(()));
+        assert_eq!(check(&[(token, 5)], &[Some(token)]), Ok(()));
+        // Every token that moves needs its own
+        assert_eq!(check(&[(token, -5), (other, 3)], &[Some(token)]), refused(other));
+        assert_eq!(check(&[(token, -5), (other, 3)], &[Some(other), Some(token)]), Ok(()));
+        // A payment within the pool is the pool's business alone
+        assert_eq!(check(&[(token, 0)], &[]), Ok(()));
+        assert_eq!(check(&[(token, 0), (other, 0)], &[None]), Ok(()));
+        // Coins are no token: their bundle moves coins as it always did
+        assert_eq!(check(&[(COIN_POOL, -5)], &[]), Ok(()));
+        assert_eq!(check(&[(COIN_POOL, 5), (token, 0)], &[]), Ok(()));
+        assert_eq!(check(&[(COIN_POOL, 5), (token, 1)], &[]), refused(token));
+
+        // And a transaction of the older kind, whose one bundle is the coin's, is not asked anything
+        let single = Transaction::new(0, vec![], vec![], 0, SUBNETWORK_ID_SHIELDED, 0, bundle(-5));
+        assert_eq!(TransactionValidator::check_token_pool_moves(&PopulatedTransaction::new(&single, vec![])), Ok(()));
+    }
+
     #[test]
     fn check_scripts_parallel_budget_behavior() {
         let sig_cache = kaspa_txscript::caches::Cache::new(10_000);
@@ -346,6 +441,7 @@ mod tests {
             Default::default(),
             MassCalculator::new(0, 0, 0),
             params.mass_per_sig_op,
+            params.token_pools_activation,
         );
 
         let schnorr_key = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[7u8; 32]).unwrap();

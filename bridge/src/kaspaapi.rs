@@ -7,8 +7,9 @@ use kaspa_grpc_client::GrpcClient;
 use kaspa_notify::{listener::ListenerId, scope::NewBlockTemplateScope};
 use kaspa_rpc_core::notify::mode::NotificationMode;
 use kaspa_rpc_core::{
-    GetBlockDagInfoRequest, GetBlockTemplateRequest, GetConnectedPeerInfoRequest, GetCurrentBlockColorRequest, GetInfoRequest,
-    GetServerInfoRequest, Notification, RpcHash, RpcRawBlock, SubmitBlockRequest, SubmitBlockResponse, api::rpc::RpcApi,
+    GetBlockCountRequest, GetBlockDagInfoRequest, GetBlockTemplateRequest, GetConnectedPeerInfoRequest, GetCurrentBlockColorRequest,
+    GetInfoRequest, GetServerInfoRequest, Notification, RpcHash, RpcRawBlock, SubmitBlockRequest, SubmitBlockResponse,
+    api::rpc::RpcApi,
 };
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -20,40 +21,6 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
-
-const STRATUM_COINBASE_TAG_BYTES: &[u8] = b"RK-Stratum";
-const MAX_COINBASE_TAG_SUFFIX_LEN: usize = 64;
-
-fn sanitize_coinbase_tag_suffix(suffix: &str) -> Option<String> {
-    let suffix = suffix.trim().trim_start_matches('/');
-    if suffix.is_empty() {
-        return None;
-    }
-
-    let mut out = String::with_capacity(suffix.len().min(MAX_COINBASE_TAG_SUFFIX_LEN));
-    for ch in suffix.chars() {
-        if out.len() >= MAX_COINBASE_TAG_SUFFIX_LEN {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-            out.push(ch);
-        } else if ch.is_ascii_whitespace() {
-            out.push('_');
-        }
-    }
-
-    let out = out.trim_matches('_').to_string();
-    if out.is_empty() { None } else { Some(out) }
-}
-
-fn build_coinbase_tag_bytes(suffix: Option<&str>) -> Vec<u8> {
-    let mut tag = STRATUM_COINBASE_TAG_BYTES.to_vec();
-    if let Some(suffix) = suffix.and_then(sanitize_coinbase_tag_suffix) {
-        tag.push(b'/');
-        tag.extend_from_slice(suffix.as_bytes());
-    }
-    tag
-}
 
 struct BlockSubmitGuard {
     ttl: Duration,
@@ -134,17 +101,30 @@ pub struct KaspaApi {
     client: Arc<GrpcClient>,
     notification_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<Notification>>>>,
     connected: Arc<Mutex<bool>>,
-    coinbase_tag: Vec<u8>,
+}
+
+/// Whether work is handed out although the node says it is not in sync. The first node of a new
+/// network has nobody to sync with, so without this nobody could mine its first blocks. The node
+/// itself needs `--enable-unsynced-mining` for the same reason.
+static MINE_WHEN_NOT_SYNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many blocks the node may know of without having them in its chain and still count as having
+/// the chain: ten seconds' worth, which a node on a small machine can be behind for a moment. While
+/// it fetches the chain it is thousands.
+const HEADERS_AHEAD_AT_MOST: u64 = 100;
+
+pub fn set_mine_when_not_synced(value: bool) {
+    MINE_WHEN_NOT_SYNCED.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn mine_when_not_synced() -> bool {
+    MINE_WHEN_NOT_SYNCED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl KaspaApi {
     /// Create a new Kaspa API client
-    pub async fn new(
-        address: String,
-        coinbase_tag_suffix: Option<String>,
-        mut shutdown_rx: watch::Receiver<bool>,
-    ) -> Result<Arc<Self>> {
-        info!("Connecting to Kaspa node at {}", address);
+    pub async fn new(address: String, mut shutdown_rx: watch::Receiver<bool>) -> Result<Arc<Self>> {
+        info!("Connecting to the node at {}", address);
 
         // GrpcClient requires explicit "grpc://" prefix for connection
         // Always add it if not present (avoids unnecessary connection failure)
@@ -269,8 +249,7 @@ impl KaspaApi {
             Arc::new(Mutex::new(Some(rx)))
         };
 
-        let coinbase_tag = build_coinbase_tag_bytes(coinbase_tag_suffix.as_deref());
-        let api = Arc::new(Self { client, notification_rx, connected: Arc::new(Mutex::new(true)), coinbase_tag });
+        let api = Arc::new(Self { client, notification_rx, connected: Arc::new(Mutex::new(true)) });
 
         // Start network stats thread
         let api_clone = Arc::clone(&api);
@@ -448,7 +427,7 @@ impl KaspaApi {
                     warn!(
                         "{} {}",
                         LogColors::api("[API]"),
-                        LogColors::validation(&format!("===== BLOCK REJECTED BY KASPA NODE ===== Hash: {}", block_hash))
+                        LogColors::validation(&format!("===== BLOCK REJECTED BY THE NODE ===== Hash: {}", block_hash))
                     );
                     warn!(
                         "{} {} {}",
@@ -469,7 +448,7 @@ impl KaspaApi {
                 info!(
                     "{} {}",
                     LogColors::api("[API]"),
-                    LogColors::block(&format!("===== BLOCK ACCEPTED BY KASPA NODE ===== Hash: {}", block_hash))
+                    LogColors::block(&format!("===== BLOCK ACCEPTED BY THE NODE ===== Hash: {}", block_hash))
                 );
                 // Detailed acceptance logs moved to debug
                 debug!(
@@ -541,7 +520,7 @@ impl KaspaApi {
                     warn!(
                         "{} {}",
                         LogColors::api("[API]"),
-                        LogColors::validation(&format!("===== BLOCK REJECTED BY KASPA NODE: STALE ===== Hash: {}", block_hash))
+                        LogColors::validation(&format!("===== BLOCK REJECTED BY THE NODE: STALE ===== Hash: {}", block_hash))
                     );
                     warn!(
                         "{} {} {}",
@@ -562,7 +541,7 @@ impl KaspaApi {
                     error!(
                         "{} {}",
                         LogColors::api("[API]"),
-                        LogColors::error(&format!("===== BLOCK REJECTED BY KASPA NODE: INVALID ===== Hash: {}", block_hash))
+                        LogColors::error(&format!("===== BLOCK REJECTED BY THE NODE: INVALID ===== Hash: {}", block_hash))
                     );
                     error!("{} {} {}", LogColors::api("[API]"), LogColors::label("REJECTION REASON:"), "Block failed node validation");
                     error!("{} {}", LogColors::api("[API]"), LogColors::label("  - Possible validation failures:"));
@@ -587,6 +566,9 @@ impl KaspaApi {
 
     /// Wait for node to sync
     async fn wait_for_sync(&self) -> Result<()> {
+        if mine_when_not_synced() {
+            return Ok(());
+        }
         loop {
             match self.client.get_sync_status().await {
                 Ok(is_synced) => {
@@ -607,6 +589,10 @@ impl KaspaApi {
 
     pub async fn wait_for_sync_with_shutdown(&self, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
         debug!("checking kaspad sync state");
+        if mine_when_not_synced() {
+            info!("Not waiting for the node to be in sync (--mine-when-not-synced)");
+            return Ok(());
+        }
 
         loop {
             let sync_fut = self.client.get_sync_status();
@@ -629,7 +615,9 @@ impl KaspaApi {
                 }
             }
 
-            warn!("Kaspa is not synced, waiting for sync before starting bridge");
+            warn!(
+                "The node is not in sync, waiting for it before starting (the first node of a new network needs --mine-when-not-synced)"
+            );
 
             tokio::select! {
                 _ = shutdown_rx.wait_for(|v| *v) => {
@@ -647,6 +635,29 @@ impl KaspaApi {
         *self.connected.lock()
     }
 
+    /// Whether the node is among others and is not fetching blocks it lacks from one of them.
+    ///
+    /// "In sync" as the node tells it is not enough to mine on: it goes by the age of the node's
+    /// newest block, and a miner that goes on finding blocks on a piece of the chain keeps that
+    /// block young. On December 5, 2026 the always-on miner mined on a chain of its own for half an
+    /// hour that way, while its node fetched the network's. With --mine-when-not-synced (the first
+    /// node of a new network) this is not asked.
+    pub async fn has_the_chain(&self) -> bool {
+        if mine_when_not_synced() {
+            return true;
+        }
+        match self.client.get_connected_peer_info_call(None, GetConnectedPeerInfoRequest {}).await {
+            Ok(peers) if !peers.peer_info.is_empty() && !peers.peer_info.iter().any(|peer| peer.is_ibd_peer) => {}
+            _ => return false,
+        }
+        // Between two stretches of fetching the node fetches from nobody and is still not there:
+        // it then knows of blocks (their headers) that are not yet part of its chain
+        self.client
+            .get_block_count_call(None, GetBlockCountRequest {})
+            .await
+            .is_ok_and(|chain| chain.header_count <= chain.block_count + HEADERS_AHEAD_AT_MOST)
+    }
+
     /// Get block template for a client
     pub async fn get_block_template(&self, wallet_addr: &str, _remote_app: &str, _canxium_addr: &str) -> Result<Block> {
         // Retry up to 3 times if we get "Odd number of digits" error
@@ -655,16 +666,13 @@ impl KaspaApi {
         let mut last_error = None;
 
         for attempt in 0..max_retries {
-            // Parse wallet address each time (in case Address doesn't implement Clone)
-            let address =
-                Address::try_from(wallet_addr).map_err(|e| anyhow::anyhow!("Could not decode address {}: {}", wallet_addr, e))?;
+            // The address this block names for its reward: a new one of the miner's wallet with every
+            // template if the miner gave a mining key, the address it gave otherwise
+            let address = crate::mining_key::reward_address(wallet_addr).map_err(|e| anyhow::anyhow!(e))?;
 
-            // Request block template using RPC client wrapper
-            let response = match self
-                .client
-                .get_block_template_call(None, GetBlockTemplateRequest::new(address, self.coinbase_tag.clone()))
-                .await
-            {
+            // Request block template using RPC client wrapper. Blocks carry no tag on this network, so
+            // the bridge asks for none (the node would drop it).
+            let response = match self.client.get_block_template_call(None, GetBlockTemplateRequest::new(address, vec![])).await {
                 Ok(r) => r,
                 Err(e) => {
                     if attempt < max_retries - 1 {

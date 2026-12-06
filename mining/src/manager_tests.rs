@@ -25,7 +25,7 @@ mod tests {
         constants::{MAX_TX_IN_SEQUENCE_NUM, SOMPI_PER_KASPA, TX_VERSION},
         errors::tx::TxRuleError,
         mass::{BlockLaneLimits, BlockMassLimits, NonContextualMasses, transaction_estimated_serialized_size},
-        subnets::{SUBNETWORK_ID_COINBASE, SUBNETWORK_ID_NATIVE},
+        subnets::{SUBNETWORK_ID_COINBASE, SUBNETWORK_ID_NATIVE, SUBNETWORK_ID_SHIELDED},
         tx::{
             MutableTransaction, ScriptPublicKey, Transaction, TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput,
             UtxoEntry, scriptvec,
@@ -1047,6 +1047,44 @@ mod tests {
                 assert_eq!(unorphaned_txs[1].id(), child_txs[i].id(), "the unorphaned transaction should match the inserted parent");
             }
         }
+    }
+
+    /// A private payment has no inputs. It still has to be looked at again and announced again while it
+    /// waits, or a miner that connects after it was sent never hears of it, and it has to leave the
+    /// mempool once its note is spent, without taking along what spends its outputs.
+    #[test]
+    fn test_revalidate_a_transaction_with_no_inputs() {
+        let consensus = Arc::new(ConsensusMock::new());
+        // The stand-in consensus reads a fee from inputs only, so the fee floor is left out here
+        let mining_manager = MiningManager::new(
+            TARGET_TIME_PER_BLOCK,
+            true,
+            BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS),
+            BLOCK_LANE_LIMITS,
+            None,
+            Arc::new(MiningCounters::default()),
+        );
+
+        let payment = Transaction::new(TX_VERSION, vec![], vec![], 0, SUBNETWORK_ID_SHIELDED, 0, vec![7; 64]);
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            payment.clone(),
+            Priority::High,
+            Orphan::Allowed,
+            RbfPolicy::Forbidden,
+        );
+        assert!(result.is_ok(), "the payment did not get into the mempool: {result:?}");
+
+        let (tx, mut rx) = unbounded_channel();
+        mining_manager.revalidate_high_priority_transactions(consensus.as_ref(), tx);
+        assert_eq!(Ok(vec![payment.id()]), rx.try_recv(), "a waiting payment with no inputs must be announced again");
+
+        consensus.set_status(payment.id(), Err(TxRuleError::ShieldedNoteSpent));
+        let (tx, mut rx) = unbounded_channel();
+        mining_manager.revalidate_high_priority_transactions(consensus.as_ref(), tx);
+        assert_eq!(Err(TryRecvError::Disconnected), rx.try_recv(), "a payment whose note is spent must not be announced");
+        let (populated_txs, orphan_txs) = mining_manager.get_all_transactions(TransactionQuery::All);
+        assert!(populated_txs.is_empty() && orphan_txs.is_empty(), "a payment whose note is spent must leave the mempool");
     }
 
     /// test_revalidate_high_priority_transactions verifies that a transaction spending an output of a transaction initially

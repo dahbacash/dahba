@@ -1,0 +1,65 @@
+[package]
+name = "dahba-app"
+description = "Dahba desktop wallet with a built-in node"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors = ["Dahba developers"]
+license.workspace = true
+
+[[bin]]
+name = "dahba"
+path = "src/main.rs"
+
+[features]
+# A build for testing only, never the one that is handed out: it runs a script inside the window and
+# writes down what the script reports (see app/e2e)
+e2e = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+async-channel.workspace = true
+bincode.workspace = true
+dahba-wallet.workspace = true
+kaspa-consensus-core.workspace = true
+kaspa-core.workspace = true
+kaspa-notify.workspace = true
+# The connection to the network's always-on node goes the way the node's own connections go
+kaspa-p2p-lib.workspace = true
+kaspa-pow.workspace = true
+kaspa-rpc-core.workspace = true
+kaspa-rpc-service.workspace = true
+kaspa-utils.workspace = true
+# Asks the network's always-on node on its wallet port (src/server.rs)
+kaspa-wrpc-client.workspace = true
+kaspad.workspace = true
+log.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The processor's name, for the mining figures. The node already uses it.
+sysinfo.workspace = true
+tauri = { version = "2", features = [] }
+tokio = { workspace = true, features = ["io-util", "net"] }
+# TLS for that connection, with the certificate authorities the web trusts. Both are in the build
+# already (the node's own libraries use them); nothing new is brought in.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+
+# The desktop app replaces itself with a newer version; a phone gets its updates from its store
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# Without its "zip" feature: that is for updates packed as a zip (Windows) or a compressed AppImage
+# (Linux). Ours are the installer itself on Windows and a .app.tar.gz on a Mac, which do not need
+# it, and the zip library it brings has known faults (DESIGN.md, "Libraries with known faults").
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
+# New screens alone are taken as a signed file (src/screens.rs). Its signature is checked with the
+# library the updater checks a whole new version with; all three are in the build already.
+base64.workspace = true
+minisign-verify = "0.3"
+semver.workspace = true
+
+[dev-dependencies]
+# The test of a named node asks a second node, in its own process, what it holds
+kaspa-grpc-client.workspace = true

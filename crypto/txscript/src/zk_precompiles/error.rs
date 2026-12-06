@@ -11,4 +11,6 @@ pub enum ZkIntegrityError {
     TxScript(#[from] TxScriptError),
     #[error("Unknown tag: {0}")]
     UnknownTag(u8),
+    #[error("Refused tag: {0} (its verifier accepts forged proofs)")]
+    RefusedTag(u8),
 }

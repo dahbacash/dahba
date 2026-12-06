@@ -6,6 +6,12 @@ use thiserror::Error;
 
 #[derive(Error, Debug, Clone)]
 pub enum PruningImportError {
+    #[error("this network takes no pruning proofs: its first blocks are fixed, and a node reads the headers from the first block")]
+    NoProofsOnThisNetwork,
+
+    #[error("the past pruning points do not hold {0}, a block of this network's chain that the node names")]
+    MissingCheckpoint(Hash),
+
     #[error("pruning proof doesn't have {0} levels")]
     ProofNotEnoughLevels(usize),
 

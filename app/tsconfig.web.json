@@ -1,0 +1,28 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable",
+      "WebWorker"
+    ],
+    "allowJs": true,
+    "paths": {
+      "@tauri-apps/api/core": [
+        "./web/core.ts"
+      ],
+      "@tauri-apps/api/event": [
+        "./web/event.ts"
+      ]
+    }
+  },
+  "include": [
+    "src",
+    "web"
+  ],
+  "exclude": [
+    "src/main.tsx",
+    "src/mock.ts"
+  ]
+}

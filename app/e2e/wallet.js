@@ -1,0 +1,726 @@
+// Drives the whole app from inside its own window: the real screens on the real backend, on the
+// local test network. The test build runs this once the page has loaded (see run.sh beside it).
+// The line `const PHASE = ...; const EXPECT = ...;` is put in front of it by run.sh.
+//
+// Phases: "fresh" (first launch to a locked and reopened wallet), "reopen" (the same data folder
+// after the app was quit), "restore" (another folder, the wallet brought back from its words, and
+// mining with no end), "network" (the switch to the public test network and back; it has its own
+// way to be started).
+(async () => {
+  const say = (line) => window.__TAURI_INTERNALS__.invoke("plugin:event|emit", { event: "e2e-report", payload: String(line) });
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const PASSWORD = "correct horse battery";
+
+  /* ---------- watching every frame for blinks ---------- */
+
+  const blinks = [];
+  let mark = "start";
+  let frames = 0;
+  {
+    const ids = new WeakMap();
+    const history = new Map();
+    let next = 0;
+    const describe = (element) => {
+      const own = [...element.childNodes].filter((node) => node.nodeType === 3).map((node) => node.data.trim()).join(" ");
+      const name = typeof element.className === "string" && element.className ? "." + element.className.trim().replace(/\s+/g, ".") : "";
+      return `${element.tagName.toLowerCase()}${name}${own ? ` "${own.slice(0, 40)}"` : ""}`;
+    };
+    const frame = () => {
+      frames += 1;
+      const now = performance.now();
+      for (const element of document.querySelectorAll("#root *, dialog, dialog *")) {
+        if (element.closest("svg") && element.tagName !== "svg") continue;
+        // The moving part of a running bar, the strip the window is dragged by, and a field that is being pointed at
+        if (element.matches(".bar > i, .titlebar, .missed, .missed *, .check, .check *")) continue;
+        let id = ids.get(element);
+        if (id === undefined) ids.set(element, (id = next++));
+        const style = getComputedStyle(element);
+        const rect = element.getBoundingClientRect();
+        const hidden = style.visibility !== "visible" || Number(style.opacity) < 0.05 || rect.width === 0;
+        const own = [...element.childNodes].filter((node) => node.nodeType === 3).map((node) => node.data).join("|");
+        // A soft dip that stays above three fifths is not counted
+        const depth = Number(style.opacity) >= 0.6 ? 4 : Math.round(Number(style.opacity) * 4);
+        const look = hidden ? "hidden" : `o${depth} ${own} ${style.color} ${style.backgroundColor}`;
+        const place = hidden ? "" : `${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.width)},${Math.round(rect.height)}`;
+        const past = history.get(id) ?? [];
+        const last = past[past.length - 1];
+        if (last && last.look === look && last.place === place) continue;
+        // Back to a look it had before, after less than 450 ms of looking like anything else
+        const index = past.findLastIndex((entry) => entry !== last && entry.look === look && entry.place === place);
+        const left = index >= 0 ? past[index + 1] : undefined;
+        if (last && left && now - left.t < 450) blinks.push(`${mark}: ${describe(element)} was "${last.look}" at ${last.place} for ${Math.round(now - left.t)} ms`);
+        past.push({ t: now, look, place });
+        if (past.length > 12) past.shift();
+        history.set(id, past);
+      }
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  }
+
+  /* ---------- hands and eyes ---------- */
+
+  const until = async (what, test, ms = 30000) => {
+    const start = Date.now();
+    for (;;) {
+      const value = test();
+      if (value) return value;
+      if (Date.now() - start > ms) throw new Error(`waited ${ms / 1000} s for ${what}`);
+      await sleep(40);
+    }
+  };
+  const all = (selector, root = document) => [...root.querySelectorAll(selector)];
+  const one = (selector, root = document) => root.querySelector(selector);
+  const text = (element) => (element ? element.textContent.replace(/\s+/g, " ").trim() : "");
+  const withText = (selector, wanted, root = document) => all(selector, root).find((element) => (wanted instanceof RegExp ? wanted.test(text(element)) : text(element) === wanted));
+  // A person does not press twice within half a second. The script does not either: its own haste
+  // would read as a blink.
+  const PACE = 650;
+  const press = async (selector, wanted, root = document) => {
+    const element = await until(`${selector} "${wanted}"`, () => withText(selector, wanted, root), 10000);
+    if (element.disabled) throw new Error(`"${wanted}" cannot be pressed`);
+    element.click();
+    await sleep(PACE);
+  };
+  const type = async (input, value) => {
+    const kind = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement;
+    Object.getOwnPropertyDescriptor(kind.prototype, "value").set.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await sleep(PACE);
+  };
+  const sizes = (was, is) => `${was} px became ${is} px`;
+  const number = (shown) => Number(String(shown).replace(/,/g, "").replace(/[^\d.]/g, ""));
+  const same = (a, b) => Math.abs(a - b) < 1e-7;
+  const check = (condition, what) => {
+    if (!condition) throw new Error(what);
+  };
+  const dialog = () => one("dialog[open]");
+  const go = async (place) => {
+    await press(".nav", place);
+    await sleep(600);
+  };
+  const fact = (label) => text(one("b", all(".facts .item").find((row) => text(one("span", row)) === label)));
+  // The whole figure is written on each, whether the screen shows it whole or in short (8.4B)
+  const exact = (element) => Number(element?.dataset.exact ?? "");
+  const balance = (index) => exact(all(".balance .amount")[index]);
+  const note = (root = document) => text(one(".note", root));
+  const mine = async (label, said) => {
+    await go("Network");
+    await press(".btn", label);
+    await until(`"${said}"`, () => text(one(".card.stack .note")) === said, 120000);
+  };
+  /** Waits for the wallet to have read the chain up to its last block: the figures then stand still. */
+  const settled = async () => {
+    await go("Network");
+    await until("the wallet to be up to date", () => fact("Wallet") === "Up to date", 60000);
+    await sleep(700);
+  };
+
+  /**
+   * Mines a block at a time until Home shows what `landed` asks for. A payment is in one block and
+   * counted by the next, and two private payments sent together go into two blocks, so the number
+   * of blocks it takes is not fixed.
+   */
+  const confirmed = async (what, landed) => {
+    for (let blocks = 1; blocks <= 6; blocks++) {
+      await mine("Mine 1 block", "Mined 1 block");
+      await settled();
+      await go("Home");
+      if (landed()) return blocks;
+    }
+    throw new Error(`six blocks later, still no ${what}`);
+  };
+
+  // A payment reads "On its way" until a block has it. On the local test network no one mines
+  // but this app, so the block is mined here, behind the open window, through the backend.
+  const landedAs = async (title) => {
+    await until("the payment to go out", () => one("dialog .done"), 180000);
+    const reads = () => text(one("dialog h1"));
+    for (let blocks = 0; reads() !== title; blocks++) {
+      if (reads() !== "On its way") throw new Error(`the window reads "${reads()}", not "On its way" or "${title}"`);
+      if (blocks === 12) throw new Error(`twelve blocks later the window still reads "On its way", not "${title}"`);
+      await window.__TAURI_INTERNALS__.invoke("mine", { blocks: 1 });
+      for (let waited = 0; waited < 5000 && reads() !== title; waited += 100) await sleep(100);
+    }
+  };
+
+  let failed = false;
+  const step = async (name, run) => {
+    if (failed) return;
+    mark = name;
+    try {
+      const result = await run();
+      await say(`ok   ${name}${result ? `: ${result}` : ""}`);
+    } catch (error) {
+      failed = true;
+      await say(`FAIL ${name}: ${error.message} | on screen: ${text(dialog() ?? one(".content") ?? one(".center")).slice(0, 300)}`);
+    }
+  };
+
+  const facts = {};
+  await say(`phase ${PHASE}`);
+
+  /* ---------- newer screens without a new program ---------- */
+
+  // For a copy that asks a test address for updates, where newer screens for its own version are
+  // on offer (see screens.mjs beside this). Screens from a pack carry a mark on the page:
+  // <html data-pack="1">. EXPECT = { from, to } names the mark at the start and at the end ("" is
+  // the screens the program was built with). When they differ, the sidebar must offer a small
+  // update and one press must show the newer screens, with the app running on. A pack whose page
+  // never comes up is marked "broken": the app has to drop it by itself for the built-in screens.
+  if (PHASE === "screens") {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const marked = document.documentElement.dataset.pack || "";
+    if (marked === "broken") {
+      await say("SHOWN the screens that do not come up");
+      return;
+    }
+    if (!(await invoke("status")).has_wallet) {
+      await invoke("create_wallet", { phrase: await invoke("new_seed_phrase", { words: 12 }), password: "" });
+      await say("ok   a wallet was made");
+      location.reload();
+      return;
+    }
+    const pressed = sessionStorage.getItem("e2e-pressed") === "1";
+    if (marked === EXPECT.to && (pressed || EXPECT.from === EXPECT.to)) {
+      await step(`the screens are "${marked}"${pressed ? " after the press" : " from the start"}`, async () => {
+        await until("the open wallet", () => one(".sidebar"), 30000);
+        await say("     the wallet is open");
+        const now = await invoke("check_for_update");
+        await say(`     asked for updates: ${JSON.stringify(now)}`);
+        check(!now.small && !now.available, `an update is still on offer: ${JSON.stringify(now)}`);
+        await sleep(1500);
+        check(!one(".nav.update"), "the sidebar still offers an update");
+        return `nothing more on offer, node at block ${(await invoke("overview")).blocks ?? "?"}`;
+      });
+      await say(failed ? "DONE with a failure" : "DONE all passed");
+      return;
+    }
+    if (pressed || marked !== EXPECT.from) {
+      await say(`FAIL the screens are "${marked}", ${pressed ? `after the press they were to be "${EXPECT.to}"` : `at the start they were to be "${EXPECT.from}"`}`);
+      await say("DONE with a failure");
+      return;
+    }
+    await step("newer screens are offered", async () => text(await until("Update now in the sidebar", () => withText(".nav.update", "Update now"), 60000)));
+    await step("Settings calls it a small update", async () => {
+      await go("Settings");
+      const row = all(".item").find((item) => text(one(".name", item)) === "Updates");
+      check(note(row) === "A small update is ready", `the Updates row says "${note(row)}"`);
+      return note(row);
+    });
+    if (failed) {
+      await say("DONE with a failure");
+      return;
+    }
+    // The page is loaded anew right after the press, and this script with it
+    sessionStorage.setItem("e2e-pressed", "1");
+    await say("PRESSING");
+    withText(".nav.update", "Update now").click();
+    return;
+  }
+
+  /* ---------- a newer version of the app ---------- */
+
+  // For a copy that carries an older version number and asks a test address for updates (see
+  // update.sh beside this). The offer shows in the open wallet, so a wallet is made through the
+  // backend first. Then the sidebar must offer the newer version, and one press must fetch it,
+  // put it in place and reopen the app. The newer app is a normal build that runs no script, so
+  // this report ends just before the press: update.sh looks at what is installed afterwards.
+  // With EXPECT = { refused: true } the file on offer is one the app must not take, and the
+  // sidebar has to say so.
+  if (PHASE === "update") {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    if (!(await invoke("status")).has_wallet) {
+      await invoke("create_wallet", { phrase: await invoke("new_seed_phrase", { words: 12 }), password: "" });
+      await say("ok   a wallet was made");
+      location.reload();
+      return;
+    }
+    await step("the newer version is offered", async () => text(await until("Update now in the sidebar", () => withText(".nav.update", "Update now"), 60000)));
+    await step("Settings names it", async () => {
+      await go("Settings");
+      const row = all(".item").find((item) => text(one(".name", item)) === "Updates");
+      check(/^Dahba \d+\.\d+\.\d+ is ready$/.test(note(row)), `the Updates row says "${note(row)}"`);
+      return note(row);
+    });
+    if (EXPECT && EXPECT.refused) {
+      await step("a file that must not be taken is refused", async () => {
+        await press(".nav.update", "Update now");
+        const said = await until("the sidebar to say why", () => text(one(".sidebar .note.error")), 120000);
+        check(withText(".nav.update", "Update now"), "the offer is not back");
+        return said;
+      });
+      await say(failed ? "DONE with a failure" : "DONE all passed");
+      return;
+    }
+    // Said before the press: a small file is in place and the app closed before anything after it could be said
+    await say(failed ? "DONE with a failure" : "PRESSING");
+    if (!failed) withText(".nav.update", "Update now").click();
+    return;
+  }
+  /* ---------- the switch to the test network ---------- */
+
+  // run.sh starts this phase with E2E_NETWORK=settings: the app runs the network its settings
+  // name, which in a new data folder is the main one. Nothing of it reaches the real network: the
+  // folder's peer.txt names a node nobody answers at, and its peer-testnet.txt a test network's
+  // node on this machine. The switch starts the app again, and this script with it, so every
+  // start does the step it finds itself at, which is kept in the web view's storage.
+  if (PHASE === "network") {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const AT = "dahba.e2e.network";
+    if (!(await invoke("status")).has_wallet) {
+      localStorage.removeItem(AT);
+      // With a password: a wallet that is open stays open through the switch, and none of the
+      // starts below types the password. One that came back locked never shows its screens.
+      await invoke("create_wallet", { phrase: await invoke("new_seed_phrase", { words: 12 }), password: "correct horse battery" });
+      await say("ok   a wallet was made, with a password");
+      location.reload();
+      return;
+    }
+    await until("the wallet's screens, open without the password being typed", () => one(".total"), 60000);
+    // Which start this is: the backend says the network, and the address of the first start is
+    // kept from then on. (Kept well before a press: the app closes faster than the web view
+    // puts its storage down.)
+    const first = localStorage.getItem(AT);
+    const at = { step: (await invoke("overview")).test_network ? "test" : first ? "back" : "main", address: first };
+    // The frame's words, without how far a syncing wallet is ("Syncing 43%, 2 min left")
+    const frame = () => text(one(".status")).replace(/ \d+%[\s\S]*$/, "");
+    /** What the app says of its network: the backend, the switch in Settings, the wallet's address */
+    const network = async () => {
+      const overview = await invoke("overview");
+      await go("Settings");
+      const row = await until("the Testnet row", () => all(".item").find((item) => text(one(".name", item)).startsWith("Testnet")));
+      return { says: overview.network, test: overview.test_network, address: overview.public_address, toggle: one("input.switch", row) };
+    };
+    /** Presses the switch. The app closes and opens again on the other network, and this page goes with it. */
+    const switched = async (now) => {
+      await sleep(2500);
+      now.toggle.click();
+      await sleep(30000);
+      throw new Error("30 s after the press the app is still open");
+    };
+    let now;
+    if (at.step === "main") {
+      await step("a new wallet is on the main network", async () => {
+        localStorage.setItem(AT, (await invoke("overview")).public_address);
+        now = await network();
+        check(now.says === "Mainnet" && now.test === false, `the app says "${now.says}"`);
+        check(!now.toggle.checked, "the switch is on");
+        check(/^dahba1/.test(now.address), `its address is ${now.address}`);
+        return frame();
+      });
+      await step("the switch starts the app again", () => switched(now));
+    } else if (at.step === "test") {
+      await step("the app came back on the test network", async () => {
+        now = await network();
+        check(now.says === "Testnet" && now.test === true, `the app says "${now.says}"`);
+        check(now.toggle.checked, "the switch is off");
+        check(/^dahbatest1/.test(now.address), `its address is ${now.address}`);
+        await until("the frame to name the test network", () => /estnet$/.test(frame()), 60000);
+        return frame();
+      });
+      await step("the switch leads back", () => switched(now));
+    } else {
+      await step("back on the main network, with the same wallet", async () => {
+        now = await network();
+        check(now.says === "Mainnet" && now.test === false, `the app says "${now.says}"`);
+        check(!now.toggle.checked, "the switch is on");
+        check(now.address === at.address, `its address is ${now.address}, and was ${at.address}`);
+        return frame();
+      });
+      localStorage.removeItem(AT);
+      await say(`frames watched: ${frames}`);
+      for (const blink of [...new Set(blinks)]) await say(`BLINK ${blink}`);
+    }
+    // Said by the last start, and by an earlier one only when the app did not start again
+    await say(failed ? "DONE with a failure" : "DONE all passed");
+    return;
+  }
+  // The web view's storage is shared with the owner's own copy of the app: put the remembered
+  // Receive pick back at the end, whatever the steps set it to.
+  const receivePick = localStorage.getItem("dahba.receive");
+  await until("the first screen", () => one(".hero") || one(".total"), 60000);
+
+  /* ---------- first launch ---------- */
+
+  if (PHASE === "fresh" || PHASE === "restore") {
+    await step("first screen", async () => {
+      check(text(one(".hero h1")) === "DAHBA $DAH", "no name on the first screen");
+      check(all(".box .btn").length === 2, "two buttons expected");
+      return all(".box .btn").map(text).join(" / ");
+    });
+  }
+
+  if (PHASE === "restore") {
+    await step("restore from the words, no password", async () => {
+      await press(".btn", "I already have a wallet");
+      await type(await until("the words box", () => one("textarea")), "not a real phrase at all");
+      await press(".btn", "Restore wallet");
+      const refused = await until("a refusal of wrong words", () => note(), 10000);
+      await type(one("textarea"), EXPECT.phrase);
+      await press(".btn", "Restore wallet");
+      await until("Home", () => one(".total"), 60000);
+      check(!withText(".nav", "Lock"), "a wallet without a password shows no Lock");
+      return `wrong words say "${refused}"`;
+    });
+    await step("the restored wallet has the same first addresses", async () => {
+      await press(".actions .btn", "Receive");
+      await until("the Receive window", dialog);
+      const open = text(one(".address"));
+      await press(".segments button", "Private");
+      const hidden = text(one(".address"));
+      one(".close").click();
+      check(open === EXPECT.publicAddress, `public address ${open} is not ${EXPECT.publicAddress}`);
+      check(hidden === EXPECT.privateAddress, `private address ${hidden} is not ${EXPECT.privateAddress}`);
+    });
+    await step("seed phrase shows without a password", async () => {
+      await go("Settings");
+      check(!one(".item input[type=password]"), "no password field expected");
+      await press(".item .btn", "Show");
+      await until("the words", () => one(".words"));
+      check(all(".words span").map(text).join(" ") === EXPECT.phrase, "the words shown are not the ones restored from");
+    });
+    // Mining with no end, the way "Start mining" runs on the main network. For as long as it
+    // lasts the computer is asked not to go to sleep by itself. What the system has is read from
+    // outside at the two AWAKE lines (run.ps1 asks Windows; on a Mac the backend's own test of
+    // starting and stopping does).
+    await step("mining with no end, then stopped", async () => {
+      const mining = window.__TAURI_INTERNALS__.invoke("mine", { blocks: 0 });
+      await sleep(500);
+      await say("AWAKE mining");
+      await sleep(5000);
+      await window.__TAURI_INTERNALS__.invoke("stop_mining");
+      const found = await mining;
+      await say("AWAKE stopped");
+      await sleep(4000);
+      check(found > 0, "no block was found");
+      return `${found} blocks`;
+    });
+  }
+
+  if (PHASE === "fresh") {
+    await step("create: 12 and 24 words, the box must be ticked", async () => {
+      await press(".btn", "Create a new wallet");
+      await until("the words", () => all(".words span").length === 12);
+      const first = all(".words span").map(text).join(" ");
+      const height = one(".box").getBoundingClientRect().height;
+      await press(".segments button", "24 words");
+      await until("24 words", () => all(".words span").length === 24);
+      check(one(".box").getBoundingClientRect().height === height, "the screen changed size between 12 and 24 words");
+      await press(".segments button", "12 words");
+      await until("12 words", () => all(".words span").length === 12);
+      facts.phrase = all(".words span").map(text).join(" ");
+      check(facts.phrase !== first, "the second 12 words are the first ones again");
+      check(new Set(facts.phrase.split(" ")).size > 8, "words repeat");
+      await press(".btn", "Create wallet");
+      check(one(".check.missed") && !one(".total"), "the unticked box was let through");
+    });
+    await step("create: password rules", async () => {
+      one(".check input").click();
+      const [password, again] = all(".pair input");
+      await type(password, "short");
+      await type(again, "short");
+      await press(".btn", "Create wallet");
+      const short = await until("a refusal of a short password", () => one(".note.error") && note());
+      await type(password, PASSWORD);
+      await type(again, PASSWORD + "x");
+      await press(".btn", "Create wallet");
+      const different = await until("a refusal of two different passwords", () => one(".note.error") && note() !== short && note());
+      await type(again, PASSWORD);
+      await press(".btn", "Create wallet");
+      // Home stands before the wallet's first figures are there, with nothing in their place: a
+      // slow machine takes longer than a moment for them, so the figure itself is waited for
+      await until("Home with its figures", () => one(".total.figure"), 60000);
+      await sleep(600);
+      return `"${short}" / "${different}"`;
+    });
+    await step("empty wallet", async () => {
+      // The figures of Home keep their two decimals, so that they hold still while mining
+      check(/^0(\.00)? ?DAH$/.test(text(one(".total"))), `total reads ${text(one(".total"))}`);
+      check(!one(".tr") && !one(".empty"), "Home lists transactions");
+      await go("Transactions");
+      check(text(one(".empty")) === "No transactions yet", "the empty list of transactions says something else");
+      await go("Home");
+      check(all(".nav").map(text).join(",") === "Home,Transactions,Network,Settings,Lock", `sidebar: ${all(".nav").map(text)}`);
+      return `network line: ${text(one(".status"))}`;
+    });
+    await step("first addresses", async () => {
+      await press(".actions .btn", "Receive");
+      await until("the Receive window", dialog);
+      // The remembered pick lives in the web view's storage, which every copy of the app on this
+      // Mac shares, the owner's own copy included. So it may start on either, and is left as found.
+      const startKind = text(one(".segments button.on"));
+      check(startKind === "Public" || startKind === "Private", `Receive starts on neither address: ${startKind}`);
+      if (startKind !== "Public") await press(".segments button", "Public");
+      facts.publicAddress = text(one(".address"));
+      check(/^dahbasim1q/.test(facts.publicAddress), `public address: ${facts.publicAddress}`);
+      check(one(".qr svg"), "no QR code");
+      const height = dialog().getBoundingClientRect().height;
+      await press(".segments button", "Private");
+      facts.privateAddress = text(one(".address"));
+      check(/^dahbasim1z/.test(facts.privateAddress), `private address: ${facts.privateAddress}`);
+      check(Math.abs(dialog().getBoundingClientRect().height - height) < 0.01, "the window changed size between the two addresses");
+      await press(".segments button", startKind);
+      one(".close").click();
+      await until("the window to close", () => !dialog());
+    });
+    await step("send with nothing in the wallet", async () => {
+      await press(".actions .btn", "Send");
+      await until("the Send window", dialog);
+      await press("dialog .btn", "Send");
+      check(all("dialog input.missed").length === 2, "the two empty fields are not marked");
+      await type(one("dialog input.mono"), facts.privateAddress);
+      await type(one("dialog .amount-input input"), "5");
+      const refused = await until("a refusal", () => one("dialog .note.error") && note(dialog()), 10000);
+      dialog().dispatchEvent(new Event("cancel", { cancelable: true }));
+      await until("Escape to close the window", () => !dialog());
+      return `"${refused}"`;
+    });
+    await step("mine 200 blocks", async () => {
+      await go("Network");
+      const before = number(fact("Blocks"));
+      const flips = [];
+      const watcher = new MutationObserver(() => flips.push(text(one(".status"))));
+      watcher.observe(one(".status"), { childList: true, subtree: true, characterData: true });
+      const start = Date.now();
+      withText(".btn", "Mine 200 blocks").click();
+      await sleep(0);
+      check(withText(".btn", "Mine 1 block").disabled, "a second mining can be started while one runs");
+      await until("Mined 200 blocks", () => text(one(".card.stack .note")) === "Mined 200 blocks", 180000);
+      const took = Date.now() - start;
+      await settled();
+      watcher.disconnect();
+      check(number(fact("Blocks")) >= before + 200, `blocks: ${fact("Blocks")}`);
+      const changes = flips.filter((value, index) => value !== flips[index - 1]);
+      check(changes.length <= 2, `the network line changed ${changes.length} times: ${changes.join(" > ")}`);
+      return `${took} ms, blocks ${fact("Blocks")}, network line changes: ${changes.length}`;
+    });
+    await step("mine 1 block", async () => {
+      const before = number(fact("Blocks"));
+      await press(".btn", "Mine 1 block");
+      await until("Mined 1 block", () => text(one(".card.stack .note")) === "Mined 1 block", 60000);
+      await until("one more block", () => number(fact("Blocks")) === before + 1, 10000);
+    });
+    await step("home after mining", async () => {
+      await settled();
+      await go("Transactions");
+      facts.reward = exact(one(".tr .amt"));
+      check(text(one(".tr .what")) === "Mined", "rows of Mined expected");
+      check(all(".tr").length >= 198, `${all(".tr").length} rows in Transactions`);
+      const rows = all(".tr").length;
+      await go("Home");
+      check(!one(".tr"), "Home lists transactions");
+      check(balance(0) === 0, `public balance: ${balance(0)}`);
+      check(balance(1) >= 198 * facts.reward, `private balance ${balance(1)} is under 198 rewards of ${facts.reward}`);
+      check(same(exact(one(".total")), balance(1)), "the total is not the private balance");
+      return `reward ${facts.reward}, ${rows} rows`;
+    });
+    await step("move 250 from private to public", async () => {
+      await go("Home");
+      const before = balance(1);
+      await press(".actions .btn", "Move");
+      await until("the Move window", dialog);
+      check(/^Private.*Public/.test(text(one("dialog .segments button.on"))), `starts on: ${text(one("dialog .segments button.on"))}`);
+      const height = dialog().getBoundingClientRect().height;
+      await press("dialog .btn", "Move");
+      check(one("dialog input.missed"), "the empty amount is not marked");
+      await type(one("dialog .amount-input input"), "250");
+      const rows = () => all("dialog .lines .row").map((row) => text(row.lastElementChild));
+      await until("the fee", () => rows()[0], 10000);
+      const [fee, total] = rows().map(number);
+      check(same(total, 250 + fee), `total ${total} is not 250 + ${fee}`);
+      await press("dialog .btn", "Move");
+      await landedAs("Moved");
+      check(text(one("dialog h1")) === "Moved" && text(one("dialog .sum")) === "250 DAH", `says: ${text(one("dialog h1"))} ${text(one("dialog .sum"))}`);
+      check(Math.abs(dialog().getBoundingClientRect().height - height) < 0.01, `the window changed size when the payment went out: ${sizes(height, dialog().getBoundingClientRect().height)}`);
+      check(text(one("dialog .copy")).length > 10, "no transaction id");
+      await press("dialog .btn", "Done");
+      await until("the window to close", () => !dialog());
+      const blocks = await confirmed("250 in the public balance", () => balance(0) === 250);
+      await go("Transactions");
+      const row = all(".tr").find((each) => text(one(".what", each)) === "Moved to public");
+      check(row && exact(one(".amt", row)) === 250, "no Moved to public row of 250");
+      // Picked by its kind, it is the list: the mined blocks are out of the way
+      await press(".picks .segments button", "Moved");
+      await until("only what was moved", () => all(".tr").length === 1 && text(one(".tr .what")) === "Moved to public");
+      check(text(one(".picks .segments button.on")) === "Moved", "the pick is not lit");
+      await press(".picks .segments button", "Sent");
+      await until("nothing sent yet", () => text(one(".table .empty")) === "No transactions of this kind");
+      await press(".picks .segments button", "All");
+      await until("every kind again", () => all(".tr").some((each) => text(one(".what", each)) === "Mined"));
+      await go("Home");
+      return `fee ${fee}, counted after ${blocks} blocks`;
+    });
+    await step("send 40 from public to a private address, with its refusals", async () => {
+      const before = balance(0);
+      await press(".actions .btn", "Send");
+      await until("the Send window", dialog);
+      check(/^Public/.test(text(one("dialog .segments button.on"))), `From starts on: ${text(one("dialog .segments button.on"))}`);
+      const height = dialog().getBoundingClientRect().height;
+      const [address, amount] = [one("dialog input.mono"), one("dialog .amount-input input")];
+      await type(address, "nonsense");
+      await type(amount, "40");
+      const invalid = await until("a refusal of a wrong address", () => one("dialog .note.error") && note(dialog()), 10000);
+      await sleep(PACE);
+      await type(address, facts.privateAddress);
+      await until("the fee", () => !one("dialog .note.error") && text(all("dialog .lines .row")[0].lastElementChild), 10000);
+      check(text(one("dialog .field .kind-name")) === "Private", "a private address is not marked as one");
+      await type(amount, "99999999");
+      const short = await until("a refusal of too much", () => one("dialog .note.error") && note(dialog()), 10000);
+      await sleep(PACE);
+      await type(amount, "40");
+      await until("the fee", () => !one("dialog .note.error") && text(all("dialog .lines .row")[0].lastElementChild), 10000);
+      const fee = number(text(all("dialog .lines .row")[0].lastElementChild));
+      check(Math.abs(dialog().getBoundingClientRect().height - height) < 0.01, `the window changed size while it was filled in: ${sizes(height, dialog().getBoundingClientRect().height)}`);
+      await press("dialog .btn", "Send");
+      await landedAs("Sent");
+      check(text(one("dialog h1")) === "Sent" && text(one("dialog .sum")) === "40 DAH", `says: ${text(one("dialog h1"))} ${text(one("dialog .sum"))}`);
+      check(Math.abs(dialog().getBoundingClientRect().height - height) < 0.01, `the window changed size when the payment went out: ${sizes(height, dialog().getBoundingClientRect().height)}`);
+      await press("dialog .btn", "Done");
+      const blocks = await confirmed(`public balance of ${before} - 40 - ${fee}`, () => same(balance(0), before - 40 - fee));
+      return `fee ${fee}, counted after ${blocks} blocks; "${invalid}" / "${short}"`;
+    });
+    await step("send 10 from private to a public address, Enter straight after typing", async () => {
+      const before = balance(0);
+      await press(".actions .btn", "Send");
+      await until("the Send window", dialog);
+      await press("dialog .segments button", /^Private/);
+      await type(one("dialog input.mono"), facts.publicAddress);
+      await type(one("dialog .amount-input input"), "10");
+      one("dialog form").requestSubmit();
+      await landedAs("Sent");
+      // A press beside the window closes it too
+      dialog().dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await until("the window to close", () => !dialog());
+      const blocks = await confirmed(`public balance of ${before} + 10`, () => same(balance(0), before + 10));
+      return `counted after ${blocks} blocks`;
+    });
+    await step("new addresses", async () => {
+      await press(".actions .btn", "Receive");
+      await until("the Receive window", dialog);
+      const publicBefore = text(one(".address"));
+      await press("dialog .btn", "New address");
+      await until("another public address", () => text(one(".address")) !== publicBefore, 10000);
+      await press(".segments button", "Private");
+      const privateBefore = text(one(".address"));
+      await press("dialog .btn", "New address");
+      await until("another private address", () => text(one(".address")) !== privateBefore, 10000);
+      one(".close").click();
+      await sleep(300);
+      // The window opens again on the address it showed last
+      await press(".actions .btn", "Receive");
+      await until("the Receive window", dialog);
+      check(text(one(".segments button.on")) === "Private", "Receive did not remember Private");
+      await press(".segments button", "Public");
+      one(".close").click();
+      await until("the window to close", () => !dialog());
+    });
+    await step("settings: seed phrase and mining key", async () => {
+      await go("Settings");
+      const height = one(".list").getBoundingClientRect().height;
+      await press(".item .btn", "Show");
+      check(one(".item .secret.missed"), "the empty password is not marked");
+      await type(one(".item input"), "a wrong password");
+      await press(".item .btn", "Show");
+      const wrong = await until("a refusal", () => text(one(".item .note.error")), 10000);
+      check(one(".list").getBoundingClientRect().height === height, "the list changed size when the password was refused");
+      await type(one(".item input"), PASSWORD);
+      await press(".item .btn", "Show");
+      await until("the words", () => one(".words"), 10000);
+      check(all(".words span").map(text).join(" ") === facts.phrase, "the words shown are not the ones the wallet was made with");
+      await press(".item .btn", "Hide");
+      check(!one(".words"), "the words are still there");
+      await press(".item .btn", "Show", all(".item")[1]);
+      const key = await until("the mining key", () => text(one(".item .copy")), 10000);
+      check(/^dahbaminesim1/.test(key), `mining key: ${key}`);
+      await press(".item .btn", "Hide");
+      return `"${wrong}"`;
+    });
+    await step("settings: combining by hand, and the switch is remembered", async () => {
+      check(one(".switch").checked, "combining does not start switched on");
+      one(".switch").click();
+      const pieces = () => number(text(one(".note", withText(".item", /^Mined coins/))));
+      await until("the row for combining by hand", () => withText(".item", /^Mined coins/), 5000);
+      const before = pieces();
+      check(before > 11, `${before} pieces`);
+      await press(".item .btn", /^Combine \d+$/);
+      await until("the combining to be sent", () => !withText(".item .btn", /^Combine \d+$/).disabled, 180000);
+      check(!text(one(".item .note.error")), `combining said: ${text(one(".item .note.error"))}`);
+      // Eleven pieces become one, and every block mined meanwhile is a new piece
+      for (let blocks = 1; ; blocks++) {
+        await mine("Mine 1 block", "Mined 1 block");
+        await settled();
+        await go("Settings");
+        if (pieces() <= before - 10 + blocks) break;
+        check(blocks < 6, `six blocks later there are ${pieces()} pieces, there were ${before}`);
+      }
+      check(!one(".switch").checked, "the switch went back on by itself");
+      return `${before} pieces became ${pieces()}`;
+    });
+    await step("lock and unlock", async () => {
+      await go("Home");
+      const [open, hidden, rows] = [balance(0), balance(1), all(".tr").length];
+      await press(".nav", "Lock");
+      await until("the lock screen", () => one(".hero") && !one(".total"), 10000);
+      await press(".btn", "Unlock");
+      check(one(".secret.missed"), "the empty password is not marked");
+      await type(one("input"), "a wrong password");
+      await press(".btn", "Unlock");
+      const wrong = await until("a refusal", () => one(".note.error") && note(), 20000);
+      await type(one("input"), PASSWORD);
+      await press(".btn", "Unlock");
+      await until("Home with its figures", () => one(".total.figure"), 60000);
+      await sleep(800);
+      check(balance(0) === open && balance(1) === hidden && all(".tr").length === rows, "the figures changed across the lock");
+      facts.public = open;
+      facts.private = hidden;
+      return `"${wrong}", public ${open}, private ${hidden}`;
+    });
+    await step("what the next launch must show", async () => {
+      await settled();
+      await go("Home");
+      facts.public = balance(0);
+      facts.private = balance(1);
+      await go("Network");
+      facts.blocks = number(fact("Blocks"));
+      await say(`FACTS ${JSON.stringify(facts)}`);
+    });
+  }
+
+  if (PHASE === "reopen") {
+    await step("unlock after the app was quit", async () => {
+      check(one(".hero") && text(one(".hero h1")) === "Welcome back", "the app did not open on its lock screen");
+      await type(one("input"), PASSWORD);
+      await press(".btn", "Unlock");
+      await until("Home", () => one(".total"), 60000);
+      await settled();
+      check(number(fact("Blocks")) === EXPECT.blocks, `blocks ${fact("Blocks")}, not ${EXPECT.blocks}`);
+      await go("Home");
+      check(same(balance(0), EXPECT.public) && same(balance(1), EXPECT.private), `balances ${balance(0)} / ${balance(1)}, not ${EXPECT.public} / ${EXPECT.private}`);
+      await go("Settings");
+      check(!one(".switch").checked, "the combining switch was not remembered");
+      return `public ${EXPECT.public}, private ${EXPECT.private}, blocks ${EXPECT.blocks}`;
+    });
+    await step("a payment after the restart", async () => {
+      await go("Home");
+      const before = balance(0);
+      await press(".actions .btn", "Move");
+      await until("the Move window", dialog);
+      await press("dialog .segments button", /^Public.*Private/);
+      await type(one("dialog .amount-input input"), "25");
+      await press("dialog .btn", "Move");
+      await landedAs("Moved");
+      await press("dialog .btn", "Done");
+      const blocks = await confirmed(`25 gone from the public balance of ${before}`, () => balance(0) < before - 25 && balance(0) > before - 26);
+      return `counted after ${blocks} blocks`;
+    });
+  }
+
+  mark = "end";
+  await sleep(1200);
+  if (receivePick === null) localStorage.removeItem("dahba.receive");
+  else localStorage.setItem("dahba.receive", receivePick);
+  await say(`frames watched: ${frames}`);
+  for (const blink of [...new Set(blinks)]) await say(`BLINK ${blink}`);
+  await say(failed ? "DONE with a failure" : "DONE all passed");
+})();

@@ -1,6 +1,6 @@
 [package]
 name = "kaspad"
-description = "Kaspa full node daemon"
+description = "Dahba full node"
 keywords = ["kaspa", "blockdag"]
 rust-version.workspace = true
 version.workspace = true
@@ -10,6 +10,11 @@ include.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# The program is named after the coin; the crate keeps upstream's name so that upstream changes merge cleanly
+[[bin]]
+name = "dahbad"
+path = "src/main.rs"
+
 [lib]
 name = "kaspad_lib"
 crate-type = ["cdylib", "lib"]
@@ -17,6 +22,7 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 kaspa-alloc.workspace = true # This changes the global allocator for all of the next dependencies so should be kept first
 
+dahba-shielded.workspace = true
 kaspa-addresses.workspace = true
 kaspa-addressmanager.workspace = true
 kaspa-build-info.workspace = true
@@ -67,6 +73,9 @@ serde_with.workspace = true
 toml = "0.8.10"
 
 [features]
+default = ["tor"]
+# Tor inside the node, for `--tor`
+tor = ["kaspa-p2p-lib/tor"]
 heap = ["dhat", "kaspa-alloc/heap"]
 devnet-prealloc = ["kaspa-consensus/devnet-prealloc"]
 semaphore-trace = ["kaspa-utils/semaphore-trace"]

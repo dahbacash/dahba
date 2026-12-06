@@ -1,6 +1,7 @@
 use super::HasherExtensions;
 use crate::{
     mass::transaction_estimated_serialized_size,
+    shielded::PoolBundle,
     tx::{ComputeCommit, Transaction, TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput},
 };
 use kaspa_hashes::{Hash, Hasher, HasherBase, PayloadDigest};
@@ -27,6 +28,34 @@ pub fn hash(tx: &Transaction) -> Hash {
 pub fn hash_pre_crescendo(tx: &Transaction) -> Hash {
     let mut hasher = kaspa_hashes::TransactionHash::new();
     write_transaction(&mut hasher, tx, TxEncodingFlags::EXCLUDE_MASS_COMMIT);
+    hasher.finalize()
+}
+
+/// The hash signed by the shielded part of a transaction. It covers the whole transaction except what
+/// authorizes it: transparent signature scripts, and the proof and signatures of the shielded bundles.
+///
+/// `bundles` are the bundles of `tx` (see [`pool_bundles`](crate::shielded::pool_bundles)). Where the
+/// payload is a list, every bundle signs this one hash, which covers them all and the pool each is
+/// for: none can be changed, left out or moved to another pool under the signatures of the others.
+pub fn shielded_sighash(tx: &Transaction, bundles: &[PoolBundle]) -> Hash {
+    let mut hasher = kaspa_hashes::ShieldedSigningHash::new();
+    write_transaction(
+        &mut hasher,
+        tx,
+        TxEncodingFlags::EXCLUDE_SIGNATURE_SCRIPT | TxEncodingFlags::EXCLUDE_MASS_COMMIT | TxEncodingFlags::EXCLUDE_PAYLOAD,
+    );
+    if tx.has_pool_sections() {
+        // The subnetwork id, hashed above, tells this layout from that of a single bundle
+        hasher.update([bundles.len() as u8]);
+        for bundle in bundles {
+            hasher.update(bundle.pool);
+            bundle.payload.write_effects(&mut hasher);
+        }
+    } else {
+        for bundle in bundles {
+            bundle.payload.write_effects(&mut hasher);
+        }
+    }
     hasher.finalize()
 }
 

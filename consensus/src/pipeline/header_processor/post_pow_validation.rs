@@ -9,6 +9,7 @@ use std::collections::HashSet;
 impl HeaderProcessor {
     pub fn post_pow_validation(&self, ctx: &mut HeaderProcessingContext, header: &Header) -> BlockProcessResult<()> {
         self.check_blue_score(ctx, header)?;
+        self.check_launch_chain(header)?;
         self.check_blue_work(ctx, header)?;
         self.check_median_timestamp(ctx, header)?;
         self.check_mergeset_size_limit(ctx)?;
@@ -42,6 +43,15 @@ impl HeaderProcessor {
             return Err(RuleError::UnexpectedHeaderBlueScore(gd_blue_score, header.blue_score));
         }
         Ok(())
+    }
+
+    /// A block with the blue score of one of the network's first blocks has to be that block
+    /// (see `Params::launch_chain`). The blue score was just checked against the DAG.
+    fn check_launch_chain(&self, header: &Header) -> BlockProcessResult<()> {
+        match header.blue_score.checked_sub(1).and_then(|index| self.launch_chain.get(index as usize)) {
+            Some(expected) if *expected != header.hash => Err(RuleError::NotOnLaunchChain(header.hash, header.blue_score)),
+            _ => Ok(()),
+        }
     }
 
     fn check_blue_work(&self, ctx: &mut HeaderProcessingContext, header: &Header) -> BlockProcessResult<()> {

@@ -40,6 +40,15 @@ use kaspa_database::prelude::ConnBuilder;
 use std::future::Future;
 use std::{sync::Arc, thread::JoinHandle};
 
+/// The harness mines to public scripts, as the tests inherited from Kaspa expect, so it allows them
+/// whatever the network of `config`. A reward to a shielded address goes into the pool here as
+/// anywhere; that a network refuses public rewards is tested on `CoinbaseManager` and on a real node.
+fn harness_config(config: &Config) -> Config {
+    let mut config = config.clone();
+    config.params.public_rewards = true;
+    config
+}
+
 pub struct TestConsensus {
     params: Params,
     consensus: Arc<Consensus>,
@@ -67,7 +76,7 @@ impl TestConsensus {
         let tx_script_cache_counters = Default::default();
         let consensus = Arc::new(Consensus::new(
             db,
-            Arc::new(config.clone()),
+            Arc::new(harness_config(config)),
             Default::default(),
             notification_root,
             counters,
@@ -88,7 +97,7 @@ impl TestConsensus {
         let tx_script_cache_counters = Default::default();
         let consensus = Arc::new(Consensus::new(
             db,
-            Arc::new(config.clone()),
+            Arc::new(harness_config(config)),
             Default::default(),
             notification_root,
             counters,
@@ -110,7 +119,7 @@ impl TestConsensus {
         let tx_script_cache_counters = Default::default();
         let consensus = Arc::new(Consensus::new(
             db,
-            Arc::new(config.clone()),
+            Arc::new(harness_config(config)),
             Default::default(),
             notification_root,
             counters,
@@ -313,6 +322,11 @@ impl TestConsensus {
 
     pub fn processing_counters(&self) -> &Arc<ProcessingCounters> {
         self.consensus.processing_counters()
+    }
+
+    /// How many shielded bundles this consensus has verified so far
+    pub fn shielded_verifications(&self) -> u64 {
+        self.consensus.services.transaction_validator.shielded_verifications()
     }
 
     pub fn block_body_processor(&self) -> &Arc<BlockBodyProcessor> {

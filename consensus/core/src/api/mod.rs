@@ -202,6 +202,14 @@ pub trait ConsensusApi: Send + Sync {
         unimplemented!()
     }
 
+    /// The shielded pool as of a block of the chain between the pruning point and the newest block
+    /// (the newest one if none is named): the block, and the pool's tip record there, which holds
+    /// the pool balance and the right edge of the note commitment tree. A wallet that starts
+    /// reading the chain at that block goes on from this edge.
+    fn get_shielded_tip(&self, block: Option<Hash>) -> ConsensusResult<(Hash, crate::shielded::ShieldedTip)> {
+        unimplemented!()
+    }
+
     fn get_sink_daa_score_timestamp(&self) -> DaaScoreTimestamp {
         unimplemented!()
     }

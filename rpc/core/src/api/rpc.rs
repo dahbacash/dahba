@@ -245,6 +245,17 @@ pub trait RpcApi: Sync + Send + AnySync {
         request: GetSeqCommitLaneProofRequest,
     ) -> RpcResult<GetSeqCommitLaneProofResponse>;
 
+    /// The shielded pool as of a block of the chain between the pruning point and the newest
+    /// block (the newest one if none is named): where a wallet can start reading the chain.
+    async fn get_shielded_frontier(&self, block_hash: Option<RpcHash>) -> RpcResult<GetShieldedFrontierResponse> {
+        self.get_shielded_frontier_call(None, GetShieldedFrontierRequest::new(block_hash)).await
+    }
+    async fn get_shielded_frontier_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetShieldedFrontierRequest,
+    ) -> RpcResult<GetShieldedFrontierResponse>;
+
     /// Requests information about a specific subnetwork.
     async fn get_subnetwork(&self, subnetwork_id: RpcSubnetworkId) -> RpcResult<GetSubnetworkResponse> {
         self.get_subnetwork_call(None, GetSubnetworkRequest::new(subnetwork_id)).await

@@ -1,5 +1,5 @@
 use crate::xoshiro::XoShiRo256PlusPlus;
-use kaspa_hashes::{Hash, KHeavyHash};
+use kaspa_hashes::{DahbaHeavyHash, Hash};
 use std::mem::MaybeUninit;
 
 #[derive(Debug, Ord, PartialOrd, Eq, PartialEq)]
@@ -98,7 +98,15 @@ impl Matrix {
         rank
     }
 
+    /// The last two steps of the proof of work: the matrix step, then the closing hash. The closing
+    /// hash is where Dahba differs from Kaspa (see [`DahbaHeavyHash`]).
     pub fn heavy_hash(&self, hash: Hash) -> Hash {
+        DahbaHeavyHash::hash(Hash::from_bytes(self.product(hash)))
+    }
+
+    /// The matrix step: the hash, read as 64 four-bit digits, is multiplied by the matrix, each sum is
+    /// cut down to four bits, and the result is combined with the hash it came from
+    pub(crate) fn product(&self, hash: Hash) -> [u8; 32] {
         // SAFETY: An uninitialized MaybrUninit is always safe.
         let mut vec: [MaybeUninit<u8>; 64] = unsafe { MaybeUninit::uninit().assume_init() };
         for (i, element) in hash.as_bytes().into_iter().enumerate() {
@@ -121,7 +129,7 @@ impl Matrix {
 
         // Concatenate 4 LSBs back to 8 bit xor with sum1
         product.iter_mut().zip(hash.as_bytes()).for_each(|(p, h)| *p ^= h);
-        KHeavyHash::hash(Hash::from_bytes(product))
+        product
     }
 }
 
@@ -141,7 +149,7 @@ where
 mod tests {
     use super::Matrix;
     use crate::xoshiro::XoShiRo256PlusPlus;
-    use kaspa_hashes::Hash;
+    use kaspa_hashes::{Hash, KHeavyHash};
 
     #[test]
     fn test_compute_rank() {
@@ -237,7 +245,34 @@ mod tests {
             82, 46, 212, 218, 28, 192, 143, 92, 213, 66, 86, 63, 245, 241, 155, 189, 73, 159, 229, 180, 202, 105, 159, 166, 109, 172,
             128, 136, 169, 195, 97, 41,
         ]);
-        assert_eq!(test_matrix.heavy_hash(hash), expected_hash);
+        // What Kaspa's kHeavyHash gives for this matrix and input. Dahba takes the same matrix step and
+        // then closes with its own hash, so its answer is another one.
+        let kaspa_hash = expected_hash;
+        assert_eq!(KHeavyHash::hash(Hash::from_bytes(test_matrix.product(hash))), kaspa_hash, "the matrix step is Kaspa's");
+        assert_eq!(test_matrix.product(hash), reference_product(&test_matrix, hash));
+        assert_ne!(test_matrix.heavy_hash(hash), kaspa_hash);
+        assert_eq!(test_matrix.heavy_hash(hash), reference_heavy_hash(&test_matrix, hash));
+        // Dahba's answer, written down for anyone building a miner
+        let dahba_hash = Hash::from_bytes([
+            3, 0, 254, 7, 54, 137, 90, 121, 243, 162, 171, 53, 55, 38, 178, 30, 252, 138, 152, 136, 156, 254, 160, 69, 113, 146, 114,
+            44, 228, 28, 73, 125,
+        ]);
+        assert_eq!(test_matrix.heavy_hash(hash), dahba_hash);
+    }
+
+    /// The matrix step written the plain, slow way
+    fn reference_product(matrix: &Matrix, hash: Hash) -> [u8; 32] {
+        let bytes = hash.as_bytes();
+        let digits: Vec<u32> = bytes.iter().flat_map(|byte| [(byte >> 4) as u32, (byte & 0x0f) as u32]).collect();
+        let row = |r: usize| (0..64).map(|c| matrix.0[r][c] as u32 * digits[c]).sum::<u32>() >> 10;
+        std::array::from_fn(|i| ((row(2 * i) << 4 | row(2 * i + 1)) as u8) ^ bytes[i])
+    }
+
+    /// Dahba's closing hash on top of it, with the key spelled out
+    fn reference_heavy_hash(matrix: &Matrix, hash: Hash) -> Hash {
+        let mut key = [0u8; 32];
+        key[..14].copy_from_slice(b"DahbaHeavyHash");
+        Hash::from_bytes(*kaspa_hashes::blake3::keyed_hash(&key, &reference_product(matrix, hash)).as_bytes())
     }
     #[test]
     fn test_generate_matrix() {

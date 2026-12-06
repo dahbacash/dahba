@@ -193,6 +193,32 @@ fn diff_to_target_standard(diff: f64) -> BigUint {
     }
 }
 
+/// The hardest share difficulty at which a miner still reports every block: the block's own
+/// difficulty, rounded down to a power of two.
+///
+/// A miner only reports hashes that meet its share target. On a young network a block is easier
+/// than the smallest share difficulty an instance is set to, and a miner held to that difficulty
+/// would find blocks and throw them away. Kaspa's bridge never meets this, its network being far
+/// harder than any share. The power of two keeps the answer steady while the network's difficulty
+/// moves a little with every block.
+///
+/// The difficulty is counted as miners count it, `0xffff * 2^208 / target`, so that the target a
+/// miner derives from the answer is never below the block's.
+pub fn share_diff_cap(block_target: &BigUint) -> f64 {
+    use num_traits::ToPrimitive;
+
+    #[allow(clippy::arithmetic_side_effects, reason = "BigUint can't overflow")]
+    let difficulty_one = BigUint::from(0xffffu64) << 208u32;
+    let (Some(one), Some(target)) = (difficulty_one.to_f64(), block_target.to_f64()) else {
+        return f64::MAX;
+    };
+    let difficulty = one / target;
+    if !difficulty.is_finite() || difficulty <= 0.0 {
+        return f64::MAX;
+    }
+    2_f64.powi(difficulty.log2().floor() as i32)
+}
+
 /// Convert difficulty to hash value
 pub fn diff_to_hash(diff: f64) -> f64 {
     let hash_val = min_hash() * diff;
@@ -457,6 +483,32 @@ pub fn big_diff_to_little(diff: &BigUint) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_share_is_never_harder_than_a_block() {
+        // What a miner makes of a difficulty (tmrlvi/kaspa-miner, and `miner/` here)
+        let miner_target = |diff: f64| {
+            (BigUint::from(0xffffu64) << 208u32) * BigUint::from(1u64 << 40) / BigUint::from((diff * (1u64 << 40) as f64) as u128)
+        };
+
+        // A block as hard as difficulty 1: shares may be that hard, and no harder
+        let block = BigUint::from(0xffffu64) << 208u32;
+        assert_eq!(share_diff_cap(&block), 1.0);
+
+        // Harder networks leave the instance's own share difficulty alone
+        assert_eq!(share_diff_cap(&(&block >> 20u32)), 1048576.0);
+
+        // A young network: blocks three times, and then a million times, easier than difficulty 1
+        for easier in [3u32, 1_000_000, 0x7fff_ffff] {
+            let block = &block * easier;
+            let cap = share_diff_cap(&block);
+            assert!(cap < 1.0);
+            assert!(miner_target(cap) >= block, "every block is a share");
+            assert!(miner_target(cap * 2.0) < block, "and the share is the hardest power of two that does it");
+            // The bridge's own share check is no stricter than the miner's
+            assert!(diff_to_target(cap) >= miner_target(cap));
+        }
+    }
 
     #[test]
     #[ignore] // Diagnostic test - values may vary based on implementation

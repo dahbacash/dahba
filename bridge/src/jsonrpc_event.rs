@@ -107,7 +107,9 @@ impl JsonRpcResponse {
         } else {
             error_vec.push(Value::Null);
         }
-        Self { id, result: None, error: Some(error_vec) }
+        // `"result": null` beside the error, as stratum replies carry it: miners that read the
+        // result of every reply (dahba-miner does) cannot read an error without it
+        Self { id, result: Some(Value::Null), error: Some(error_vec) }
     }
 }
 

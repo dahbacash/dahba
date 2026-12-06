@@ -471,16 +471,16 @@ where
 
 pub(crate) fn change_address(network_type: NetworkType) -> Address {
     match network_type {
-        NetworkType::Mainnet => Address::try_from("kaspa:qpauqsvk7yf9unexwmxsnmg547mhyga37csh0kj53q6xxgl24ydxjsgzthw5j").unwrap(),
-        NetworkType::Testnet => Address::try_from("kaspatest:qqz22l98sf8jun72rwh5rqe2tm8lhwtdxdmynrz4ypwak427qed5juktjt7ju").unwrap(),
+        NetworkType::Mainnet => Address::try_from("dahba1qpauqsvk7yf9unexwmxsnmg547mhyga37csh0kj53q6xxgl24ydxj65rlyhgx").unwrap(),
+        NetworkType::Testnet => Address::try_from("dahbatest1qqz22l98sf8jun72rwh5rqe2tm8lhwtdxdmynrz4ypwak427qed5jhshzp0w2").unwrap(),
         _ => unreachable!("network type not supported"),
     }
 }
 
 pub(crate) fn output_address(network_type: NetworkType) -> Address {
     match network_type {
-        NetworkType::Mainnet => Address::try_from("kaspa:qrd9efkvg3pg34sgp6ztwyv3r569qlc43wa5w8nfs302532dzj47knu04aftm").unwrap(),
-        NetworkType::Testnet => Address::try_from("kaspatest:qqrewmx4gpuekvk8grenkvj2hp7xt0c35rxgq383f6gy223c4ud5s58ptm6er").unwrap(),
+        NetworkType::Mainnet => Address::try_from("dahba1qrd9efkvg3pg34sgp6ztwyv3r569qlc43wa5w8nfs302532dzj47keqwpwsh0").unwrap(),
+        NetworkType::Testnet => Address::try_from("dahbatest1qqrewmx4gpuekvk8grenkvj2hp7xt0c35rxgq383f6gy223c4ud5slpam3t94").unwrap(),
         _ => unreachable!("network type not supported"),
     }
 }

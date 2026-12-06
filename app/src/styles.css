@@ -1,0 +1,1645 @@
+:root {
+  --bg: #0c0c0d;
+  --panel: #151517;
+  --panel-2: #1c1c1f;
+  --line: #29292d;
+  --text: #f3f0e7;
+  --muted: #9b978b;
+  --gold: #dcb94a;
+  --gold-hi: #f7e57a;
+  --gold-lo: #b88a2e;
+  --green: #74d39b;
+  --red: #ef7362;
+  --radius: 14px;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+  overflow: hidden;
+}
+
+/* Anything that can be clicked shows the hand */
+button:not(:disabled),
+a,
+.check,
+.check input,
+.switch {
+  cursor: pointer;
+}
+
+/* What the keyboard is on is outlined; a click leaves no ring behind */
+:focus {
+  outline: none;
+}
+
+button:focus-visible,
+.switch:focus-visible {
+  outline: 2px solid var(--gold-lo);
+  outline-offset: 2px;
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+h1 {
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+h2 {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--muted);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.mono {
+  font-family: "SF Mono", ui-monospace, Menlo, "Cascadia Mono", Consolas, monospace;
+  font-size: 12.5px;
+}
+
+/* The strip the window is dragged by; the traffic lights sit on it */
+.titlebar {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 30px;
+  z-index: 10;
+}
+
+/* ---------- layout ---------- */
+
+.shell {
+  display: grid;
+  grid-template-columns: 208px 1fr;
+  height: 100%;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 44px 12px 14px;
+  background: #101011;
+  border-right: 1px solid var(--line);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 8px 18px;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.brand img {
+  width: 30px;
+  height: 30px;
+}
+
+/* The name as the gold wordmark picture, as on dahba.cash */
+.brand .wordmark {
+  width: auto;
+  height: 18px;
+}
+
+.nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 550;
+  text-align: left;
+}
+
+.nav:hover {
+  color: var(--text);
+  background: var(--panel);
+}
+
+/* Where you are is marked quietly: a filled gold shape always means the main button of a screen */
+.nav.active {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+.nav.active svg {
+  color: var(--gold);
+}
+
+.nav svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+/* A newer version of the app is there: the one line of the sidebar in gold, and only while it is */
+.nav.update {
+  color: var(--gold);
+}
+
+.nav.update:disabled {
+  color: var(--muted);
+}
+
+.sidebar .bar {
+  margin: 0 10px;
+}
+
+.sidebar .note {
+  padding: 4px 10px 0;
+}
+
+.sidebar .spacer {
+  flex: 1;
+}
+
+/* Plain words, with no box around them: it is not a button */
+.status {
+  display: flex;
+  align-items: center;
+  /* Its room is kept before there is anything to say, so the sidebar does not shift when it comes */
+  min-height: 35px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Where the wallet can go to the other network the words are a press: an arrow says so, and they light under the mouse */
+button.status {
+  gap: 0;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+}
+
+button.status svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  margin-left: 5px;
+}
+
+button.status:hover,
+button.status[aria-expanded="true"] {
+  color: var(--text);
+}
+
+/* The one button it shows, over the page */
+.network-pick {
+  position: fixed;
+  z-index: 30;
+  display: grid;
+  max-width: min(260px, calc(100vw - 24px));
+  padding: 6px;
+  border: 1px solid #3a3a40;
+  border-radius: 12px;
+  background: var(--panel-2);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  animation: info-in 0.12s ease-out;
+}
+
+.network-pick button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 12px 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.network-pick button svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
+
+.network-pick button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.network-pick button:disabled {
+  color: var(--muted);
+}
+
+.network-pick .note {
+  padding: 4px 10px 6px;
+  white-space: normal;
+}
+
+/* How far a wallet that reads the chain is: its figures keep their width as they count */
+.status span {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--green);
+}
+
+.dot.busy {
+  background: var(--gold);
+}
+
+.content {
+  overflow-y: auto;
+  padding: 44px 36px 36px;
+}
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 18px;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.row .grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.between {
+  justify-content: space-between;
+}
+
+.right {
+  text-align: right;
+}
+
+/* The heading inside a card */
+.title {
+  font-size: 16px;
+  font-weight: 650;
+}
+
+/* ---------- home ---------- */
+
+.total {
+  /* Billions with eight decimals still fit the narrowest window on one line */
+  font-size: clamp(30px, 4.6vw, 44px);
+  white-space: nowrap;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.total small {
+  margin-left: 8px;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--gold);
+  letter-spacing: 0;
+}
+
+/* A figure the wallet cannot tell yet, while it reads the chain: a quiet bar where the figure
+   will be, as tall as its letters, that breathes slowly. Never a zero. */
+.unread {
+  display: inline-block;
+  width: 4.2em;
+  height: 0.62em;
+  border-radius: 0.2em;
+  background: var(--line);
+  vertical-align: 0.02em;
+  animation: unread 1.6s ease-in-out infinite;
+}
+
+@keyframes unread {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* A figure that is only read: a press shows it whole, and in short again */
+.figure[role="button"] {
+  cursor: pointer;
+}
+
+.figure:focus-visible {
+  outline: 2px solid var(--gold-lo);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* The things to do, side by side and equally wide */
+.actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  max-width: 420px;
+}
+
+.actions.two {
+  grid-template-columns: repeat(2, 1fr);
+  max-width: 340px;
+}
+
+.balances {
+  padding: 0;
+}
+
+.balance {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  /* As tall with one line of figures as with two */
+  min-height: 72px;
+  padding: 12px 18px;
+}
+
+.balance + .balance {
+  border-top: 1px solid var(--line);
+}
+
+.balance .kind-name {
+  font-size: 15px;
+}
+
+.balance .amount {
+  font-size: 18px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.balance .right .muted {
+  font-variant-numeric: tabular-nums;
+}
+
+/* A balance by name: its mark is drawn in line with the word, in the word's own colour, and has no box */
+.kind-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.kind-name svg {
+  width: 1.15em;
+  height: 1.15em;
+  flex: none;
+  color: var(--muted);
+}
+
+/* ---------- controls ---------- */
+
+button {
+  font: inherit;
+}
+
+.btn {
+  transition: opacity 0.2s ease-out;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.btn:hover:not(:disabled) {
+  border-color: #3a3a40;
+  background: #232327;
+}
+
+/* A button that is off for only a moment does not dim and light up again: it dims slowly, and only
+   if it stays off, and it comes back softly */
+.btn:disabled {
+  opacity: 0.45;
+  transition: opacity 0.4s ease-in 0.4s;
+}
+
+.btn.primary {
+  border: 0;
+  color: #17130a;
+  background: linear-gradient(135deg, var(--gold-hi), var(--gold) 55%, var(--gold-lo));
+}
+
+.btn.primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+  background: linear-gradient(135deg, var(--gold-hi), var(--gold) 55%, var(--gold-lo));
+}
+
+/* A button that turns from the main one into a plain one and back keeps its size: the plain one
+   has a line around it, the main one has none */
+.btn.steady.primary {
+  padding: 11px 15px;
+}
+
+.btn svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.btn.wide {
+  width: 100%;
+  padding: 12px 14px;
+}
+
+.link {
+  line-height: 20px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--gold);
+  font-weight: 600;
+}
+
+.link:hover {
+  color: var(--gold-hi);
+}
+
+.field > .row .kind-name {
+  color: var(--muted);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+input,
+textarea {
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #0f0f10;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+  user-select: text;
+}
+
+input:focus,
+textarea:focus {
+  border-color: var(--gold-lo);
+}
+
+/* A field or a cross that is held while a payment goes out looks as it did: only the main button
+   and the bar tell of work that lasts */
+
+/* A field left empty when the main button was pressed: it turns red and moves once, nothing else does.
+   Two names for one movement, so that a second press moves it again. */
+input.missed,
+.missed input {
+  border-color: var(--red);
+}
+
+.missed.odd {
+  animation: nudge 0.32s ease-in-out;
+}
+
+.missed.even {
+  animation: nudge-again 0.32s ease-in-out;
+}
+
+textarea {
+  resize: none;
+  line-height: 1.6;
+}
+
+.amount-input {
+  position: relative;
+}
+
+.amount-input input {
+  padding-right: 54px;
+  font-size: 20px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.amount-input span {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.segments {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #0f0f10;
+}
+
+.segments button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.segments button {
+  min-width: 0;
+}
+
+/* A long amount breaks onto a second line instead of pushing the choice wider */
+.segments button small {
+  max-width: 100%;
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+/* The choice not taken is dimmer all over, its mark and its word alike */
+.segments button .kind-name {
+  color: inherit;
+}
+
+.segments button .kind-name svg {
+  color: inherit;
+}
+
+.segments button.on {
+  background: var(--panel-2);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px #3a3a40;
+}
+
+/* From one balance to the other */
+.route {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.route > svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+/* A small choice beside other controls, not one that fills the row */
+.segments.compact {
+  display: inline-grid;
+}
+
+.segments.compact button {
+  padding: 6px 12px;
+  text-align: center;
+}
+
+/* Wide enough for both of its labels, so that it does not change size when clicked */
+.copy-words {
+  min-width: 84px;
+}
+
+.lines {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lines .row {
+  justify-content: space-between;
+}
+
+/* A line keeps its height while its figure is still being worked out */
+.lines .row > span {
+  min-height: 20px;
+}
+
+.note {
+  /* Always takes its line, so that messages never move the layout */
+  min-height: 20px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.note.error {
+  color: var(--red);
+}
+
+/* Something that was done */
+.note.ok {
+  color: var(--green);
+}
+
+/* A horizontal bar for anything that takes time */
+.bar {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+
+.bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--gold-lo), var(--gold-hi));
+  transition: width 0.2s linear;
+}
+
+/* Work that is over within a moment shows no bar at all: one that came and went would only blink.
+   The bar comes in slowly once the work has lasted a little, and goes out softly. */
+.bar {
+  opacity: 1;
+  transition: opacity 0.4s ease-in 0.4s;
+}
+
+.bar.idle {
+  opacity: 0;
+  transition: opacity 0.2s ease-out;
+}
+
+.bar.running > i {
+  width: 35%;
+  animation: slide 1.1s ease-in-out infinite;
+}
+
+@keyframes slide {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+/* ---------- transactions ---------- */
+
+/* The name of the place, and beside it which kinds its list shows. Where they do not fit one line, the picks go under the name. */
+.title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+}
+
+.picks {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Each press is as wide as its word. On a screen too narrow for all of them the row is pushed sideways. */
+.picks .segments {
+  grid-auto-columns: max-content;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.picks .segments::-webkit-scrollbar {
+  display: none;
+}
+
+/* On a narrow screen the five presses share the row, and More is its funnel alone */
+@media (max-width: 700px) {
+  .picks {
+    width: 100%;
+  }
+
+  .picks .segments {
+    flex: 1;
+    grid-auto-columns: auto;
+    justify-content: space-between;
+    gap: 0;
+  }
+
+  .picks .segments.compact button {
+    padding: 7px clamp(3px, calc((100vw - 300px) / 10), 10px);
+    font-size: clamp(12px, 3.4vw, 13px);
+  }
+
+  .picks .more-kinds {
+    padding: 0 11px;
+  }
+
+  .picks .more-kinds span {
+    display: none;
+  }
+}
+
+.more-kinds {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #0f0f10;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.more-kinds svg {
+  width: 15px;
+  height: 15px;
+}
+
+.more-kinds:hover,
+.more-kinds[aria-expanded="true"] {
+  color: var(--text);
+}
+
+/* A pick of its own is on: the funnel is filled */
+.more-kinds.on {
+  border-color: var(--gold-lo);
+  color: var(--gold);
+}
+
+.more-kinds.on svg {
+  fill: currentColor;
+}
+
+/* The finer pick, over the page */
+.ticks {
+  position: fixed;
+  z-index: 30;
+  display: grid;
+  min-width: 210px;
+  padding: 6px;
+  border: 1px solid #3a3a40;
+  border-radius: 12px;
+  background: var(--panel-2);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  animation: info-in 0.12s ease-out;
+}
+
+.ticks label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ticks label:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.ticks input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--gold);
+}
+
+.table .show-more {
+  width: 100%;
+  padding: 13px 18px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: none;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.table .show-more:hover {
+  color: var(--text);
+}
+
+.table {
+  padding: 4px 0;
+}
+
+.table .tr {
+  display: grid;
+  grid-template-columns: 34px 1fr auto 44px;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 18px;
+}
+
+.table .tr + .tr {
+  border-top: 1px solid var(--line);
+}
+
+.table .what {
+  font-weight: 600;
+}
+
+.table .amt {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.amt.in {
+  color: var(--green);
+}
+
+.table .age {
+  text-align: right;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.glyph {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.glyph svg {
+  width: 14px;
+  height: 14px;
+}
+
+.glyph.in {
+  color: var(--green);
+}
+
+.glyph.move {
+  color: var(--gold);
+}
+
+.empty {
+  padding: 28px 18px;
+  text-align: center;
+  color: var(--muted);
+}
+
+/* Both of its texts lie in one place, so that "Copied" takes the room of what was copied */
+.copy {
+  display: inline-grid;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.copy > span {
+  grid-area: 1 / 1;
+}
+
+.copy .gone {
+  visibility: hidden;
+}
+
+.copy:hover {
+  color: var(--gold-hi);
+}
+
+/* A transaction's id and, after it, the mark that opens its page on the explorer */
+.ref {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The mark's room to press is larger than the mark, and the row keeps its height all the same */
+.explore {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin: -8px -6px;
+  border-radius: 50%;
+  color: var(--muted);
+}
+
+.explore svg {
+  width: 17px;
+  height: 17px;
+}
+
+.explore:hover {
+  color: var(--gold-hi);
+}
+
+/* A word or two at a mark the mouse rests on: one line, and never in the mouse's way */
+.info-text.hint {
+  padding: 5px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.explore:focus-visible {
+  outline: 2px solid var(--gold-lo);
+  outline-offset: -4px;
+}
+
+/* ---------- windows over the screen ---------- */
+
+.dialog {
+  width: 440px;
+  max-width: calc(100% - 32px);
+  max-height: calc(100% - 48px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.6);
+  overflow-y: auto;
+}
+
+.dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.sheet,
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sheet {
+  padding: 18px 22px 22px;
+}
+
+.sheet > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 2px;
+}
+
+.close {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  margin-right: -6px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+}
+
+.close:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.close svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* The end of a window: one line for what went wrong or how far it is, the bar, the main button */
+.foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* What a payment came to, once it is sent. It takes the room the form had. */
+.done {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 18px 0;
+}
+
+.tick {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  margin-bottom: 6px;
+  border-radius: 50%;
+  background: rgba(116, 211, 155, 0.14);
+  color: var(--green);
+}
+
+/* Sent, and in no block yet */
+.tick.coming {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+}
+
+.table .tr.coming .amt {
+  color: var(--muted);
+}
+
+.tick svg {
+  width: 26px;
+  height: 26px;
+}
+
+.done .sum {
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.done .kind-name {
+  color: var(--muted);
+}
+
+/* ---------- receive ---------- */
+
+.qr {
+  align-self: center;
+  padding: 10px;
+  border-radius: 12px;
+  background: #fff;
+  line-height: 0;
+}
+
+/* Room for the longer of the two addresses, so that nothing moves when the other is picked */
+.address {
+  min-height: 40px;
+  text-align: center;
+  word-break: break-all;
+  line-height: 20px;
+  user-select: text;
+}
+
+/* ---------- lists of settings and facts ---------- */
+
+.list {
+  padding: 0;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 64px;
+  padding: 10px 18px;
+}
+
+.item + .item {
+  border-top: 1px solid var(--line);
+}
+
+.item .name {
+  font-weight: 600;
+}
+
+.item b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Plain facts, one to a line */
+.facts .item {
+  min-height: 50px;
+}
+
+/* The line under a name is there only when it has something to say, and the row is tall enough for it */
+.item .note {
+  min-height: 0;
+}
+
+/* What went wrong hangs under the name without moving it */
+.item > div:first-child {
+  position: relative;
+}
+
+.item .note.error {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  white-space: nowrap;
+}
+
+/* A switch stays on the line of its name; a name too long for that takes two lines */
+.item.switched {
+  flex-wrap: nowrap;
+}
+
+.item.switched > div:first-child {
+  min-width: 0;
+}
+
+/* What a row above it opened */
+.item.open {
+  display: block;
+  padding: 16px 18px;
+}
+
+.item .secret {
+  width: 220px;
+}
+
+/* The small "i" after a name. It takes a finger without making its line taller. */
+.nowrap {
+  white-space: nowrap;
+}
+
+.info {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: -6px -6px -6px -3px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  vertical-align: middle;
+}
+
+.info svg {
+  width: 15px;
+  height: 15px;
+}
+
+.info:hover,
+.info[aria-expanded="true"] {
+  color: var(--text);
+}
+
+/* What the "i" says, over the page */
+.info-text {
+  position: fixed;
+  z-index: 30;
+  width: max-content;
+  max-width: min(300px, calc(100vw - 24px));
+  padding: 10px 12px;
+  border: 1px solid #3a3a40;
+  border-radius: 10px;
+  background: var(--panel-2);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  animation: info-in 0.12s ease-out;
+}
+
+@keyframes info-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* An on/off switch */
+.switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 42px;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: #3a3a40;
+  transition: background 0.12s;
+}
+
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.12s;
+}
+
+.switch:checked {
+  background: var(--gold);
+}
+
+.switch:checked::after {
+  transform: translateX(18px);
+}
+
+/* ---------- mining ---------- */
+
+/* What the miner is doing, how fast, and its last minute as a line */
+.mining-now {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 28px;
+  padding-bottom: 6px;
+}
+
+.mining-word {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* A dot that is grey at rest and beats softly in gold while the processor works */
+.mining-word i {
+  position: relative;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4a4a51;
+  transition: background 0.3s;
+}
+
+.mining-word.on i {
+  background: var(--gold);
+}
+
+.mining-word.on i::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--gold);
+  animation: beat 2.4s ease-out infinite;
+}
+
+@keyframes beat {
+  from {
+    transform: scale(1);
+    opacity: 0.5;
+  }
+  70%,
+  to {
+    transform: scale(3.6);
+    opacity: 0;
+  }
+}
+
+.mining-rate {
+  margin-top: 4px;
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mining-rate .unit {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+
+.spark {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 280px;
+  height: 52px;
+}
+
+.spark path {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+}
+
+.spark .floor {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.spark .line {
+  stroke: var(--gold);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.spark .area {
+  fill: url(#spark-fill);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mining-word.on i::after {
+    animation: none;
+    opacity: 0;
+  }
+}
+
+/* ---------- welcome ---------- */
+
+.center {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 40px 24px;
+  overflow-y: auto;
+  background: radial-gradient(900px 500px at 50% -10%, rgba(220, 185, 74, 0.13), transparent 70%);
+}
+
+/* The wallet's mark while a page finds out whether there is a wallet in this browser */
+.center .starting {
+  width: 72px;
+  height: 72px;
+  animation: unread 1.6s ease-in-out infinite;
+}
+
+.center .box {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 440px;
+  max-width: 100%;
+}
+
+.hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 6px;
+  text-align: center;
+}
+
+.hero img {
+  width: 84px;
+  height: 84px;
+  filter: drop-shadow(0 10px 30px rgba(220, 185, 74, 0.28));
+}
+
+.hero h1 {
+  font-size: 28px;
+}
+
+.words {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.words.two {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.words {
+  counter-reset: word;
+}
+
+/* One click picks a whole word */
+.words span {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0f0f10;
+  font-size: 12.5px;
+  -webkit-user-select: all;
+  user-select: all;
+  cursor: text;
+}
+
+/* The number is drawn here and is not part of the text, so it is never picked or copied with the word */
+.words span::before {
+  counter-increment: word;
+  content: counter(word);
+  margin-right: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.check input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--gold);
+}
+
+/* Marks the box as required */
+.check .star {
+  margin-left: -6px;
+  color: var(--red);
+  font-weight: 700;
+}
+
+/* The wallet was asked for before the box was ticked: the box turns red and moves once, nothing else does */
+.check.missed {
+  color: var(--red);
+  animation: nudge 0.32s ease-in-out;
+}
+
+.check.missed input {
+  border-radius: 4px;
+  outline: 2px solid var(--red);
+  outline-offset: 2px;
+}
+
+@keyframes nudge {
+  20%,
+  60% {
+    transform: translateX(-5px);
+  }
+  40%,
+  80% {
+    transform: translateX(5px);
+  }
+}
+
+@keyframes nudge-again {
+  20%,
+  60% {
+    transform: translateX(-5px);
+  }
+  40%,
+  80% {
+    transform: translateX(5px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .missed {
+    animation: none !important;
+  }
+}
+
+/* The screens that make or restore a wallet: tighter, so that all of it shows without scrolling */
+.center.tight {
+  /* The top still clears the window's own buttons */
+  padding-top: 34px;
+  padding-bottom: 22px;
+}
+
+.center .box.setup {
+  gap: 12px;
+}
+
+.back {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  align-self: flex-start;
+  margin-left: -5px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.back svg {
+  width: 16px;
+  height: 16px;
+}
+
+.back:hover:not(:disabled) {
+  color: var(--text);
+}
+
+/* A password field with its eye. The eye sits inside the field, so the field keeps its size. */
+.secret {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.secret input {
+  padding-right: 42px;
+}
+
+.secret button {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+}
+
+.secret button:hover {
+  color: var(--text);
+}
+
+.secret svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* Two fields side by side */
+.pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.btn.big {
+  padding: 14px;
+  font-size: 15px;
+}

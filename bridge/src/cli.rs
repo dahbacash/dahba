@@ -156,9 +156,6 @@ pub struct Cli {
     pub pow2_clamp: Option<bool>,
 
     #[arg(long)]
-    pub coinbase_tag_suffix: Option<String>,
-
-    #[arg(long)]
     pub stratum_port: Option<String>,
 
     #[arg(long)]
@@ -185,6 +182,17 @@ pub struct Cli {
     #[arg(long, value_parser = BoolishValueParser::new())]
     pub instance_pow2_clamp: Option<bool>,
 
+    /// Hand out work although the node says it is not in sync. For the first node of a new network,
+    /// which has nobody to sync with. The node needs `--enable-unsynced-mining` too.
+    #[arg(long, default_value_t = false)]
+    pub mine_when_not_synced: bool,
+
+    /// Let the built-in node connect to its peers directly. By default, on the main network, it
+    /// reaches them through Tor, so that other nodes do not see which address announces the blocks
+    /// mined here.
+    #[arg(long, default_value_t = false)]
+    pub no_tor: bool,
+
     // ---------------------------
     // Internal CPU miner (feature-gated)
     // ---------------------------
@@ -193,7 +201,8 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub internal_cpu_miner: bool,
 
-    /// Mining address (reward address) used by the internal CPU miner.
+    /// Where the internal CPU miner's rewards go: the wallet's mining key (`dahbamine1...`), with
+    /// which every block names a new address. A test network also takes a private address.
     #[cfg(feature = "rkstratum_cpu_miner")]
     #[arg(long)]
     pub internal_cpu_miner_address: Option<String>,
@@ -212,6 +221,13 @@ pub struct Cli {
     #[cfg(feature = "rkstratum_cpu_miner")]
     #[arg(long)]
     pub internal_cpu_miner_template_poll_ms: Option<u64>,
+
+    /// For the miner that keeps a test network going: make a block only when a payment waits for
+    /// one, and one whenever the chain has stood still for this many seconds. Without it the
+    /// miner mines all the time.
+    #[cfg(feature = "rkstratum_cpu_miner")]
+    #[arg(long)]
+    pub internal_cpu_miner_block_when_needed_secs: Option<u64>,
 }
 
 impl Cli {
@@ -253,10 +269,6 @@ pub fn apply_cli_overrides(config: &mut BridgeConfig, cli: &Cli) -> Result<(), a
     }
     if let Some(v) = cli.pow2_clamp {
         config.global.pow2_clamp = v;
-    }
-    if let Some(s) = cli.coinbase_tag_suffix.as_deref() {
-        let s = s.trim();
-        config.global.coinbase_tag_suffix = if s.is_empty() { None } else { Some(s.to_string()) };
     }
 
     if !cli.instances.is_empty() {
@@ -337,4 +349,40 @@ pub fn apply_cli_overrides(config: &mut BridgeConfig, cli: &Cli) -> Result<(), a
     }
 
     Ok(())
+}
+
+/// The options of the built-in node, with `--tor` added where a miner wants it: on the main network,
+/// unless the node was already told how to reach its peers or `no_tor` says not to. Test networks
+/// are left alone: their peers are often on the same machine, where Tor does not go.
+pub fn with_hidden_address(mut node_args: Vec<String>, no_tor: bool) -> Vec<String> {
+    let has = |name: &str| node_args.iter().any(|arg| arg == name || arg.starts_with(&format!("{name}=")));
+    let test_network = ["--testnet", "--devnet", "--simnet"].into_iter().any(has);
+    let chosen = has("--tor") || has("--proxy");
+    if !no_tor && !test_network && !chosen {
+        node_args.push("--tor".to_string());
+    }
+    node_args
+}
+
+#[cfg(test)]
+mod hidden_address_tests {
+    use super::with_hidden_address;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn the_built_in_node_of_a_miner_hides_its_address_on_the_main_network() {
+        assert_eq!(with_hidden_address(args(&[]), false), args(&["--tor"]));
+        assert_eq!(with_hidden_address(args(&["--utxoindex"]), false), args(&["--utxoindex", "--tor"]));
+        // Not when told otherwise, or told how already
+        assert_eq!(with_hidden_address(args(&[]), true), args(&[]));
+        assert_eq!(with_hidden_address(args(&["--tor"]), false), args(&["--tor"]));
+        assert_eq!(with_hidden_address(args(&["--proxy=127.0.0.1:9050"]), false), args(&["--proxy=127.0.0.1:9050"]));
+        // Nor on a test network
+        for network in ["--testnet", "--devnet", "--simnet"] {
+            assert_eq!(with_hidden_address(args(&[network]), false), args(&[network]));
+        }
+    }
 }

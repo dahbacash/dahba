@@ -5,6 +5,7 @@ use super::ghostdag::GhostdagData;
 use super::utxo_set::DbUtxoSetStore;
 use arc_swap::ArcSwap;
 use kaspa_consensus_core::api::stats::VirtualStateStats;
+use kaspa_consensus_core::shielded::ShieldedTip;
 use kaspa_consensus_core::utxo::pre_toccata::PreToccataUtxoDiff;
 use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet, HashMapCustomHasher, block::VirtualStateApproxId, coinbase::BlockRewardData,
@@ -42,6 +43,8 @@ pub struct VirtualState {
     pub accepted_id_digests: Vec<Hash>,
     pub mergeset_rewards: BlockHashMap<BlockRewardData>,
     pub mergeset_non_daa: BlockHashSet,
+    /// The head of the shielded pool as of virtual
+    pub shielded_tip: ShieldedTip,
 }
 
 impl VirtualState {
@@ -69,6 +72,7 @@ impl VirtualState {
             accepted_id_digests,
             mergeset_rewards,
             mergeset_non_daa,
+            shielded_tip: Default::default(),
         }
     }
 
@@ -88,6 +92,7 @@ impl VirtualState {
             accepted_id_digests,
             mergeset_rewards: BlockHashMap::new(),
             mergeset_non_daa: BlockHashSet::from_iter(std::iter::once(genesis.hash)),
+            shielded_tip: Default::default(),
         }
     }
 
@@ -147,6 +152,7 @@ impl From<PreToccataVirtualState> for VirtualState {
             accepted_id_digests: v.accepted_id_digests,
             mergeset_rewards: v.mergeset_rewards,
             mergeset_non_daa: v.mergeset_non_daa,
+            shielded_tip: Default::default(),
         }
     }
 }
@@ -408,6 +414,7 @@ mod tests {
             accepted_id_digests: vec![Hash::from_bytes([0x10; 32])],
             mergeset_rewards: BlockHashMap::new(),
             mergeset_non_daa: BlockHashSet::default(),
+            shielded_tip: Default::default(),
         });
 
         store.set(state.clone()).unwrap();

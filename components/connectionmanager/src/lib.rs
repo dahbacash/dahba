@@ -1,13 +1,13 @@
 use std::{
     cmp::min,
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use duration_string::DurationString;
-use futures_util::future::{join_all, try_join_all};
+use futures_util::future::join_all;
 use itertools::Itertools;
 use kaspa_addressmanager::{AddressManager, NetAddress};
 use kaspa_core::{debug, info, warn};
@@ -24,11 +24,16 @@ use tokio::{
     time::{MissedTickBehavior, interval},
 };
 
+/// How long a node that has a peer waits before it asks for the seed names again
+const DNS_SEED_AGAIN_WHEN_CONNECTED: Duration = Duration::from_secs(10 * 60);
+
 pub struct ConnectionManager {
     p2p_adaptor: Arc<kaspa_p2p_lib::Adaptor>,
     outbound_target: usize,
     inbound_limit: usize,
     dns_seeders: &'static [&'static str],
+    /// When the seed names were last asked
+    last_dns_seed: ParkingLotMutex<Option<Instant>>,
     default_port: u16,
     address_manager: Arc<ParkingLotMutex<AddressManager>>,
     connection_requests: TokioMutex<HashMap<SocketAddr, ConnectionRequest>>,
@@ -68,6 +73,7 @@ impl ConnectionManager {
             force_next_iteration: tx,
             shutdown_signal: SingleTrigger::new(),
             dns_seeders,
+            last_dns_seed: Default::default(),
             default_port,
         });
         manager.clone().start_event_loop(rx);
@@ -237,7 +243,14 @@ impl ConnectionManager {
             }
         }
 
-        if missing_connections > 0 && !self.dns_seeders.is_empty() {
+        // A young network has fewer nodes that take connections than a node wants peers, so a node
+        // stays short of peers for good. While it has one, the names are asked again only now and
+        // then: the addresses behind them change rarely, and each asking is a question to the
+        // outside (through Tor, for a node that hides).
+        let connected = self.outbound_target.saturating_sub(missing_connections) > 0;
+        let asked_lately = connected && self.last_dns_seed.lock().is_some_and(|asked| asked.elapsed() < DNS_SEED_AGAIN_WHEN_CONNECTED);
+        if missing_connections > 0 && !self.dns_seeders.is_empty() && !asked_lately {
+            *self.last_dns_seed.lock() = Some(Instant::now());
             if missing_connections > self.outbound_target / 2 {
                 // If we are missing more than half of our target, query all in parallel.
                 // This will always be the case on new node start-up and is the most resilient strategy in such a case.
@@ -269,16 +282,11 @@ impl ConnectionManager {
     }
 
     /// Queries DNS seeders in random order, one after the other, until obtaining `min_addresses_to_fetch` addresses
-    async fn dns_seed_with_address_target(self: &Arc<Self>, min_addresses_to_fetch: usize) {
-        let cmgr = self.clone();
-        tokio::task::spawn_blocking(move || cmgr.dns_seed_with_address_target_blocking(min_addresses_to_fetch)).await.unwrap();
-    }
-
-    fn dns_seed_with_address_target_blocking(self: &Arc<Self>, mut min_addresses_to_fetch: usize) {
-        let shuffled_dns_seeders = self.dns_seeders.choose_multiple(&mut thread_rng(), self.dns_seeders.len());
-        for &seeder in shuffled_dns_seeders {
+    async fn dns_seed_with_address_target(self: &Arc<Self>, mut min_addresses_to_fetch: usize) {
+        let shuffled_dns_seeders = self.dns_seeders.choose_multiple(&mut thread_rng(), self.dns_seeders.len()).copied().collect_vec();
+        for seeder in shuffled_dns_seeders {
             // Query seeders sequentially until reaching the desired number of addresses
-            let addrs_len = self.dns_seed_single(seeder);
+            let addrs_len = self.dns_seed_single(seeder).await;
             let Some(new_min) = min_addresses_to_fetch.checked_sub(addrs_len) else {
                 break;
             };
@@ -292,22 +300,18 @@ impl ConnectionManager {
     /// Queries `num_seeders_to_query` random DNS seeders in parallel
     async fn dns_seed_many(self: &Arc<Self>, num_seeders_to_query: usize) -> usize {
         info!("Querying {} DNS seeders", num_seeders_to_query);
-        let shuffled_dns_seeders = self.dns_seeders.choose_multiple(&mut thread_rng(), num_seeders_to_query);
-        let jobs = shuffled_dns_seeders.map(|seeder| {
-            let cmgr = self.clone();
-            tokio::task::spawn_blocking(move || cmgr.dns_seed_single(seeder))
-        });
-        try_join_all(jobs).await.unwrap().into_iter().sum()
+        let shuffled_dns_seeders = self.dns_seeders.choose_multiple(&mut thread_rng(), num_seeders_to_query).copied().collect_vec();
+        join_all(shuffled_dns_seeders.into_iter().map(|seeder| self.dns_seed_single(seeder))).await.into_iter().sum()
     }
 
     /// Query a single DNS seeder and add the obtained addresses to the address manager.
     ///
-    /// DNS lookup is a blocking i/o operation so this function is assumed to be called
-    /// from a blocking execution context.
-    fn dns_seed_single(self: &Arc<Self>, seeder: &str) -> usize {
+    /// The name is asked the way the node reaches its peers: a node that hides its address asks
+    /// through Tor, and its own machine looks nothing up.
+    async fn dns_seed_single(self: &Arc<Self>, seeder: &str) -> usize {
         info!("Querying DNS seeder {}", seeder);
         // Since the DNS lookup protocol doesn't come with a port, we must assume that the default port is used.
-        let addrs = match (seeder, self.default_port).to_socket_addrs() {
+        let addrs = match self.p2p_adaptor.lookup(seeder, self.default_port).await {
             Ok(addrs) => addrs,
             Err(e) => {
                 warn!("Error connecting to DNS seeder {}: {}", seeder, e);

@@ -72,6 +72,7 @@ impl Router {
                 GetVirtualChainFromBlock,
                 GetVirtualChainFromBlockV2,
                 GetSeqCommitLaneProof,
+                GetShieldedFrontier,
                 ResolveFinalityConflict,
                 Shutdown,
                 SubmitBlock,

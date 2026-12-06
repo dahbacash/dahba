@@ -107,6 +107,7 @@ pub struct HeaderProcessor {
     pub(super) max_block_parents: u8,
     pub(super) mergeset_size_limit: u64,
     pub(super) skip_proof_of_work: bool,
+    pub(super) launch_chain: &'static [Hash],
     pub(super) max_block_level: BlockLevel,
     pub(super) block_version: u16,
 
@@ -194,6 +195,7 @@ impl HeaderProcessor {
             max_block_parents: params.max_block_parents(),
             mergeset_size_limit: params.mergeset_size_limit(),
             skip_proof_of_work: params.skip_proof_of_work,
+            launch_chain: params.launch_chain,
             max_block_level: params.max_block_level,
             block_version: params.block_version(),
         }

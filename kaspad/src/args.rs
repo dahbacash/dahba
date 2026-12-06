@@ -39,6 +39,10 @@ pub struct Args {
     pub rpclisten_json: Option<WrpcNetAddress>,
     #[serde(rename = "unsaferpc")]
     pub unsafe_rpc: bool,
+    #[serde(rename = "nominingrpc")]
+    pub no_mining_rpc: bool,
+    #[serde(rename = "hidepeers")]
+    pub hide_peers: bool,
     pub wrpc_verbose: bool,
     #[serde(rename = "loglevel")]
     pub log_level: String,
@@ -87,6 +91,11 @@ pub struct Args {
     pub prealloc_amount: u64,
 
     pub disable_upnp: bool,
+    /// Reach peers through Tor, which runs inside the node
+    pub tor: bool,
+    /// Reach peers through a SOCKS5 proxy, such as a Tor that runs beside the node
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    pub proxy: Option<ContextualNetAddress>,
     #[serde(rename = "nodnsseed")]
     pub disable_dns_seeding: bool,
     #[serde(rename = "nogrpc")]
@@ -109,6 +118,8 @@ impl Default for Args {
             rpclisten_borsh: None,
             rpclisten_json: None,
             unsafe_rpc: false,
+            no_mining_rpc: false,
+            hide_peers: false,
             async_threads: num_cpus::get(),
             utxoindex: false,
             reset_db: false,
@@ -147,6 +158,8 @@ impl Default for Args {
             prealloc_amount: 10_000_000_000,
 
             disable_upnp: false,
+            tor: false,
+            proxy: None,
             disable_dns_seeding: false,
             disable_grpc: false,
             ram_scale: 1.0,
@@ -160,10 +173,17 @@ impl Default for Args {
 }
 
 impl Args {
+    /// Whether the node reaches its peers through Tor or a proxy, so that they do not see its address
+    pub fn hides_address(&self) -> bool {
+        self.tor || self.proxy.is_some()
+    }
+
     pub fn apply_to_config(&self, config: &mut Config) {
         config.utxoindex = self.utxoindex;
         config.disable_upnp = self.disable_upnp;
         config.unsafe_rpc = self.unsafe_rpc;
+        config.no_mining_rpc = self.no_mining_rpc;
+        config.hide_peers = self.hide_peers;
         config.enable_unsynced_mining = self.enable_unsynced_mining;
         config.enable_mainnet_mining = self.enable_mainnet_mining;
         config.is_archival = self.archival;
@@ -174,6 +194,12 @@ impl Args {
         config.block_template_cache_lifetime = self.block_template_cache_lifetime;
         config.p2p_listen_address = self.listen.unwrap_or(ContextualNetAddress::unspecified());
         config.externalip = self.externalip.map(|v| v.normalize(config.default_p2p_port()));
+        if self.hides_address() {
+            // A node that hides its address has none to tell its peers about, and opens no port for them
+            config.p2p_listen_address = ContextualNetAddress::loopback();
+            config.externalip = None;
+            config.disable_upnp = true;
+        }
         config.ram_scale = self.ram_scale;
         config.retention_period_days = self.retention_period_days;
 
@@ -218,18 +244,18 @@ pub fn cli() -> Command {
     let defaults: Args = Default::default();
 
     #[allow(clippy::let_and_return)]
-    let cmd = Command::new("kaspad")
-        .about(format!("{} (rusty-kaspa) v{}", env!("CARGO_PKG_DESCRIPTION"), version()))
+    let cmd = Command::new("dahbad")
+        .about(format!("{} v{} (built on rusty-kaspa)", env!("CARGO_PKG_DESCRIPTION"), version()))
         .version(env!("CARGO_PKG_VERSION"))
-        .arg(arg!(-C --configfile <CONFIG_FILE> "Path of config file.").env("KASPAD_CONFIGFILE"))
-        .arg(arg!(-b --appdir <DATA_DIR> "Directory to store data.").env("KASPAD_APPDIR"))
-        .arg(arg!(--logdir <LOG_DIR> "Directory to log output.").env("KASPAD_LOGDIR"))
-        .arg(arg!(--nologfiles "Disable logging to files.").env("KASPAD_NOLOGFILES"))
+        .arg(arg!(-C --configfile <CONFIG_FILE> "Path of config file.").env("DAHBAD_CONFIGFILE"))
+        .arg(arg!(-b --appdir <DATA_DIR> "Directory to store data.").env("DAHBAD_APPDIR"))
+        .arg(arg!(--logdir <LOG_DIR> "Directory to log output.").env("DAHBAD_LOGDIR"))
+        .arg(arg!(--nologfiles "Disable logging to files.").env("DAHBAD_NOLOGFILES"))
         .arg(
             Arg::new("async_threads")
                 .short('t')
                 .long("async-threads")
-                .env("KASPAD_ASYNC_THREADS")
+                .env("DAHBAD_ASYNC_THREADS")
                 .value_name("async_threads")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(usize))
@@ -239,7 +265,7 @@ pub fn cli() -> Command {
             Arg::new("log_level")
                 .short('d')
                 .long("loglevel")
-                .env("KASPAD_LOG_LEVEL")
+                .env("DAHBAD_LOG_LEVEL")
                 .value_name("LEVEL")
                 .default_value("info")
                 .require_equals(true)
@@ -248,41 +274,49 @@ pub fn cli() -> Command {
         .arg(
             Arg::new("rpclisten")
                 .long("rpclisten")
-                .env("KASPAD_RPCLISTEN")
+                .env("DAHBAD_RPCLISTEN")
                 .value_name("IP[:PORT]")
                 .num_args(0..=1)
                 .require_equals(true)
                 .value_parser(clap::value_parser!(ContextualNetAddress))
-                .help("Interface:port to listen for gRPC connections (default port: 16110, testnet: 16210)."),
+                .help("Interface:port to listen for gRPC connections (default port: 26110, testnet: 26210)."),
         )
         .arg(
             Arg::new("rpclisten-borsh")
                 .long("rpclisten-borsh")
-                .env("KASPAD_RPCLISTEN_BORSH")
+                .env("DAHBAD_RPCLISTEN_BORSH")
                 .value_name("IP[:PORT]")
                 .num_args(0..=1)
                 .require_equals(true)
                 .default_missing_value("default") // TODO: Find a way to use defaults.rpclisten_borsh
                 .value_parser(clap::value_parser!(WrpcNetAddress))
-                .help("Interface:port to listen for wRPC Borsh connections (default port: 17110, testnet: 17210)."),
+                .help("Interface:port to listen for wRPC Borsh connections (default port: 27110, testnet: 27210)."),
 
         )
         .arg(
             Arg::new("rpclisten-json")
                 .long("rpclisten-json")
-                .env("KASPAD_RPCLISTEN_JSON")
+                .env("DAHBAD_RPCLISTEN_JSON")
                 .value_name("IP[:PORT]")
                 .num_args(0..=1)
                 .require_equals(true)
                 .default_missing_value("default") // TODO: Find a way to use defaults.rpclisten_json
                 .value_parser(clap::value_parser!(WrpcNetAddress))
-                .help("Interface:port to listen for wRPC JSON connections (default port: 18110, testnet: 18210)."),
+                .help("Interface:port to listen for wRPC JSON connections (default port: 28110, testnet: 28210)."),
         )
-        .arg(arg!(--unsaferpc "Enable RPC commands which affect the state of the node").env("KASPAD_UNSAFERPC"))
+        .arg(arg!(--unsaferpc "Enable RPC commands which affect the state of the node").env("DAHBAD_UNSAFERPC"))
+        .arg(
+            arg!(--nominingrpc "Refuse the calls a miner makes (getBlockTemplate, submitBlock). For a node whose RPC port anybody can reach.")
+                .env("DAHBAD_NOMININGRPC"),
+        )
+        .arg(
+            arg!(--hidepeers "Hand out no peer's address or id over RPC (getPeerAddresses is refused, getConnectedPeerInfo lists peers without them). For a node whose RPC port anybody can reach.")
+                .env("DAHBAD_HIDEPEERS"),
+        )
         .arg(
             Arg::new("connect-peers")
                 .long("connect")
-                .env("KASPAD_CONNECTPEERS")
+                .env("DAHBAD_CONNECTPEERS")
                 .value_name("IP[:PORT]")
                 .action(ArgAction::Append)
                 .require_equals(true)
@@ -292,7 +326,7 @@ pub fn cli() -> Command {
         .arg(
             Arg::new("add-peers")
                 .long("addpeer")
-                .env("KASPAD_ADDPEERS")
+                .env("DAHBAD_ADDPEERS")
                 .value_name("IP[:PORT]")
                 .action(ArgAction::Append)
                 .require_equals(true)
@@ -302,16 +336,16 @@ pub fn cli() -> Command {
         .arg(
             Arg::new("listen")
                 .long("listen")
-                .env("KASPAD_LISTEN")
+                .env("DAHBAD_LISTEN")
                 .value_name("IP[:PORT]")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(ContextualNetAddress))
-                .help("Add an interface:port to listen for connections (default all interfaces port: 16111, testnet: 16211)."),
+                .help("Add an interface:port to listen for connections (default all interfaces port: 26111, testnet: 26211)."),
         )
         .arg(
             Arg::new("outpeers")
                 .long("outpeers")
-                .env("KASPAD_OUTPEERS")
+                .env("DAHBAD_OUTPEERS")
                 .value_name("outpeers")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(usize))
@@ -320,7 +354,7 @@ pub fn cli() -> Command {
         .arg(
             Arg::new("maxinpeers")
                 .long("maxinpeers") 
-                .env("KASPAD_MAXINPEERS")
+                .env("DAHBAD_MAXINPEERS")
                 .value_name("maxinpeers")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(usize))
@@ -329,52 +363,52 @@ pub fn cli() -> Command {
         .arg(
             Arg::new("rpcmaxclients")
                 .long("rpcmaxclients")
-                .env("KASPAD_RPCMAXCLIENTS")
+                .env("DAHBAD_RPCMAXCLIENTS")
                 .value_name("rpcmaxclients")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(usize))
                 .help("Max number of RPC clients for standard connections (default: 128)."),
         )
-        .arg(arg!(--"reset-db" "Reset database before starting node. It's needed when switching between subnetworks.").env("KASPAD_RESET_DB"))
-        .arg(arg!(--"enable-unsynced-mining" "Allow the node to accept blocks from RPC while not synced (this flag is mainly used for testing)").env("KASPAD_ENABLE_UNSYNCED_MINING"))
+        .arg(arg!(--"reset-db" "Reset database before starting node. It's needed when switching between subnetworks.").env("DAHBAD_RESET_DB"))
+        .arg(arg!(--"enable-unsynced-mining" "Allow the node to accept blocks from RPC while not synced (this flag is mainly used for testing)").env("DAHBAD_ENABLE_UNSYNCED_MINING"))
         .arg(
             Arg::new("enable-mainnet-mining")
                 .long("enable-mainnet-mining")
-                .env("KASPAD_ENABLE_MAINNET_MINING")
+                .env("DAHBAD_ENABLE_MAINNET_MINING")
                 .action(ArgAction::SetTrue)
                 .hide(true)
                 .help("Allow mainnet mining (currently enabled by default while the flag is kept for backwards compatibility)"),
         )
-        .arg(arg!(--utxoindex "Enable the UTXO index").env("KASPAD_UTXOINDEX"))
+        .arg(arg!(--utxoindex "Enable the UTXO index").env("DAHBAD_UTXOINDEX"))
         .arg(
             Arg::new("max-tracked-addresses")
                 .long("max-tracked-addresses")
-                .env("KASPAD_MAX_TRACKED_ADDRESSES")
+                .env("DAHBAD_MAX_TRACKED_ADDRESSES")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(usize))
                 .help(format!("Max (preallocated) number of addresses being tracked for UTXO changed events (default: {}, maximum: {}). 
 Setting to 0 prevents the preallocation and sets the maximum to {}, leading to 0 memory footprint as long as unused but to sub-optimal footprint if used.", 
 0, Tracker::MAX_ADDRESS_UPPER_BOUND, Tracker::DEFAULT_MAX_ADDRESSES)),
         )
-        .arg(arg!(--testnet "Use the test network").env("KASPAD_TESTNET"))
+        .arg(arg!(--testnet "Use the test network").env("DAHBAD_TESTNET"))
         .arg(
             Arg::new("netsuffix")
                 .long("netsuffix")
-                .env("KASPAD_NETSUFFIX")
+                .env("DAHBAD_NETSUFFIX")
                 .value_name("netsuffix")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(u32))
                 .help("Testnet network suffix number"),
         )
-        .arg(arg!(--devnet "Use the development test network").env("KASPAD_DEVNET"))
-        .arg(arg!(--simnet "Use the simulation test network").env("KASPAD_SIMNET"))
-        .arg(arg!(--archival "Run as an archival node: avoids deleting old block data when moving the pruning point (Warning: heavy disk usage)").env("KASPAD_ARCHIVAL"))
-        .arg(arg!(--sanity "Enable various sanity checks which might be compute-intensive (mostly performed during pruning)").env("KASPAD_SANITY"))
-        .arg(arg!(--yes "Answer yes to all interactive console questions").env("KASPAD_NONINTERACTIVE"))
+        .arg(arg!(--devnet "Use the development test network").env("DAHBAD_DEVNET"))
+        .arg(arg!(--simnet "Use the simulation test network").env("DAHBAD_SIMNET"))
+        .arg(arg!(--archival "Run as an archival node: avoids deleting old block data when moving the pruning point (Warning: heavy disk usage)").env("DAHBAD_ARCHIVAL"))
+        .arg(arg!(--sanity "Enable various sanity checks which might be compute-intensive (mostly performed during pruning)").env("DAHBAD_SANITY"))
+        .arg(arg!(--yes "Answer yes to all interactive console questions").env("DAHBAD_NONINTERACTIVE"))
         .arg(
             Arg::new("user_agent_comments")
                 .long("uacomment")
-                .env("KASPAD_USER_AGENT_COMMENTS")
+                .env("DAHBAD_USER_AGENT_COMMENTS")
                 .action(ArgAction::Append)
                 .require_equals(true)
                 .help("Comment to add to the user agent -- See BIP 14 for more information."),
@@ -382,38 +416,51 @@ Setting to 0 prevents the preallocation and sets the maximum to {}, leading to 0
         .arg(
             Arg::new("ua_rule")
                 .long("ua-rule")
-                .env("KASPAD_UA_RULE")
+                .env("DAHBAD_UA_RULE")
                 .value_name("RULE")
                 .action(ArgAction::Append)
                 .require_equals(true)
-                .help("User agent admission rule. Forms: allow;regex:<regex>, reject;regex:<regex>, allow;ver:<name><op><version>, reject;ver:<name><op><version>. Version operators: <, <=, >, >=, ==. Example: --ua-rule='reject;ver:kaspad<1.1.1'. Policy: if allow rules exist and none match, reject; if any reject rule matches, reject; otherwise accept."),
+                .help("User agent admission rule. Forms: allow;regex:<regex>, reject;regex:<regex>, allow;ver:<name><op><version>, reject;ver:<name><op><version>. Version operators: <, <=, >, >=, ==. Example: --ua-rule='reject;ver:dahbad<1.1.1'. Policy: if allow rules exist and none match, reject; if any reject rule matches, reject; otherwise accept."),
         )
         .arg(
             Arg::new("externalip")
                 .long("externalip")
-                .env("KASPAD_EXTERNALIP")
+                .env("DAHBAD_EXTERNALIP")
                 .value_name("externalip")
                 .require_equals(true)
                 .default_missing_value(None)
                 .value_parser(clap::value_parser!(ContextualNetAddress))
                 .help("Add a socket address(ip:port) to the list of local addresses we claim to listen on to peers"),
         )
-        .arg(arg!(--"perf-metrics" "Enable performance metrics: cpu, memory, disk io usage").env("KASPAD_PERF_METRICS"))
+        .arg(arg!(--"perf-metrics" "Enable performance metrics: cpu, memory, disk io usage").env("DAHBAD_PERF_METRICS"))
         .arg(
             Arg::new("perf-metrics-interval-sec")
                 .long("perf-metrics-interval-sec")
-                .env("KASPAD_PERF_METRICS_INTERVAL_SEC")
+                .env("DAHBAD_PERF_METRICS_INTERVAL_SEC")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(u64))
                 .help("Interval in seconds for performance metrics collection."),
         )
-        .arg(arg!(--"disable-upnp" "Disable upnp").env("KASPAD_DISABLE_UPNP"))
-        .arg(arg!(--"nodnsseed" "Disable DNS seeding for peers").env("KASPAD_NODNSSEED"))
-        .arg(arg!(--"nogrpc" "Disable gRPC server").env("KASPAD_NOGRPC"))
+        .arg(arg!(--"disable-upnp" "Disable upnp").env("DAHBAD_DISABLE_UPNP"))
+        .arg(
+            arg!(--"tor" "Reach peers through Tor, which runs inside the node: other nodes do not see this node's address, and it takes no connections from outside. For a node that mines.")
+                .env("DAHBAD_TOR"),
+        )
+        .arg(
+            Arg::new("proxy")
+                .long("proxy")
+                .env("DAHBAD_PROXY")
+                .value_name("IP[:PORT]")
+                .require_equals(true)
+                .value_parser(clap::value_parser!(ContextualNetAddress))
+                .help("Reach peers through a SOCKS5 proxy, such as a Tor that runs beside the node (default port: 9050). The node takes no connections from outside."),
+        )
+        .arg(arg!(--"nodnsseed" "Disable DNS seeding for peers").env("DAHBAD_NODNSSEED"))
+        .arg(arg!(--"nogrpc" "Disable gRPC server").env("DAHBAD_NOGRPC"))
         .arg(
             Arg::new("ram-scale")
                 .long("ram-scale")
-                .env("KASPAD_RAM_SCALE")
+                .env("DAHBAD_RAM_SCALE")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(f64))
                 .help("Apply a scale factor to memory allocation bounds. Nodes with limited RAM (~4-8GB) should set this to ~0.3-0.5 respectively. Nodes with
@@ -436,7 +483,7 @@ a large RAM (~64GB) can set this value to ~3.0-4.0 and gain superior performance
         .arg(
             Arg::new("rocksdb-preset")
                 .long("rocksdb-preset")
-                .env("KASPAD_ROCKSDB_PRESET")
+                .env("DAHBAD_ROCKSDB_PRESET")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(String))
                 .help("RocksDB configuration preset: 'default' (SSD/NVMe) or 'hdd' (optimized for hard disk drives with BlobDB, compression, rate limiting). \
@@ -445,16 +492,16 @@ a large RAM (~64GB) can set this value to ~3.0-4.0 and gain superior performance
         .arg(
             Arg::new("rocksdb-wal-dir")
                 .long("rocksdb-wal-dir")
-                .env("KASPAD_ROCKSDB_WAL_DIR")
+                .env("DAHBAD_ROCKSDB_WAL_DIR")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(String))
                 .help("Custom WAL (Write-Ahead Log) directory for RocksDB. Useful for hybrid setups: database on HDD, WAL on fast NVMe SSD. \
-                       Example: --rocksdb-wal-dir=/mnt/nvme/kaspa-wal")
+                       Example: --rocksdb-wal-dir=/mnt/nvme/dahba-wal")
         )
         .arg(
             Arg::new("rocksdb-cache-size")
                 .long("rocksdb-cache-size")
-                .env("KASPAD_ROCKSDB_CACHE_SIZE")
+                .env("DAHBAD_ROCKSDB_CACHE_SIZE")
                 .require_equals(true)
                 .value_parser(clap::value_parser!(usize))
                 .help("RocksDB block cache size in MB. Default: 256MB for HDD preset (scales with --ram-scale). \
@@ -508,6 +555,8 @@ impl Args {
             rpclisten_borsh: m.get_one::<WrpcNetAddress>("rpclisten-borsh").cloned().or(defaults.rpclisten_borsh),
             rpclisten_json: m.get_one::<WrpcNetAddress>("rpclisten-json").cloned().or(defaults.rpclisten_json),
             unsafe_rpc: arg_match_unwrap_or::<bool>(&m, "unsaferpc", defaults.unsafe_rpc),
+            no_mining_rpc: arg_match_unwrap_or::<bool>(&m, "nominingrpc", defaults.no_mining_rpc),
+            hide_peers: arg_match_unwrap_or::<bool>(&m, "hidepeers", defaults.hide_peers),
             wrpc_verbose: false,
             log_level: arg_match_unwrap_or::<String>(&m, "log_level", defaults.log_level),
             async_threads: arg_match_unwrap_or::<usize>(&m, "async_threads", defaults.async_threads),
@@ -537,6 +586,8 @@ impl Args {
             // Note: currently used programmatically by benchmarks and not exposed to CLI users
             block_template_cache_lifetime: defaults.block_template_cache_lifetime,
             disable_upnp: arg_match_unwrap_or::<bool>(&m, "disable-upnp", defaults.disable_upnp),
+            tor: arg_match_unwrap_or::<bool>(&m, "tor", defaults.tor),
+            proxy: m.get_one::<ContextualNetAddress>("proxy").cloned().or(defaults.proxy),
             disable_dns_seeding: arg_match_unwrap_or::<bool>(&m, "nodnsseed", defaults.disable_dns_seeding),
             disable_grpc: arg_match_unwrap_or::<bool>(&m, "nogrpc", defaults.disable_grpc),
             ram_scale: arg_match_unwrap_or::<f64>(&m, "ram-scale", defaults.ram_scale),
@@ -598,6 +649,34 @@ mod tests {
     }
 
     #[test]
+    fn a_node_told_to_hide_its_address_has_none_to_tell() {
+        use kaspa_consensus_core::config::{Config, params::MAINNET_PARAMS};
+        use kaspa_utils::networking::ContextualNetAddress;
+
+        let plain = Args::parse(["dahbad", "--externalip=8.8.8.8"]).unwrap();
+        assert!(!plain.hides_address());
+        let mut config = Config::new(MAINNET_PARAMS);
+        plain.apply_to_config(&mut config);
+        assert!(config.externalip.is_some() && !config.disable_upnp);
+        assert_eq!(config.p2p_listen_address, ContextualNetAddress::unspecified());
+
+        for hidden in [
+            Args::parse(["dahbad", "--tor", "--externalip=8.8.8.8", "--listen=0.0.0.0"]).unwrap(),
+            Args::parse(["dahbad", "--proxy=127.0.0.1:9050", "--externalip=8.8.8.8"]).unwrap(),
+            Args::parse(["dahbad", "--proxy=127.0.0.1"]).unwrap(),
+        ] {
+            assert!(hidden.hides_address());
+            let mut config = Config::new(MAINNET_PARAMS);
+            hidden.apply_to_config(&mut config);
+            // No address of its own to hand to peers, no port opened on the router, nothing but loopback to listen on
+            assert!(config.externalip.is_none() && config.disable_upnp);
+            assert_eq!(config.p2p_listen_address, ContextualNetAddress::loopback());
+        }
+        assert!(Args::parse(["dahbad", "--tor"]).unwrap().tor);
+        assert!(Args::parse(["dahbad", "--proxy=not an address"]).is_err());
+    }
+
+    #[test]
     fn rejects_invalid_ua_rule() {
         let err = Args::parse(["kaspad", "--ua-rule=reject;regex:*"]).unwrap_err();
 
@@ -619,7 +698,7 @@ mod tests {
                                             automatically disabled if the --connect or --proxy options are used
                                             without also specifying listen interfaces via --listen
       --listen=                             Add an interface/port to listen for connections (default all interfaces
-                                            port: 16111, testnet: 16211)
+                                            port: 26111, testnet: 26211)
       --outpeers=                           Target number of outbound peers (default: 8)
       --maxinpeers=                         Max number of inbound peers (default: 117)
       --enablebanning                       Enable banning of misbehaving peers
@@ -629,8 +708,8 @@ mod tests {
                                             peers. (default: 100)
       --whitelist=                          Add an IP network or IP that will not be banned. (eg. 192.168.1.0/24 or
                                             ::1)
-      --rpclisten=                          Add an interface/port to listen for RPC connections (default port: 16110,
-                                            testnet: 16210)
+      --rpclisten=                          Add an interface/port to listen for RPC connections (default port: 26110,
+                                            testnet: 26210)
       --rpccert=                            File containing the certificate file (default:
                                             /Users/aspect/Library/Application Support/Kaspad/rpc.cert)
       --rpckey=                             File containing the certificate key (default:

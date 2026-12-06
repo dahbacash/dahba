@@ -91,6 +91,18 @@ pub mod consensus {
     pub const COINBASE_MATURITY_SECONDS: u64 = 100;
 
     //
+    // ~~~~~~~~~~~~~~~~~~~~~~~~~ Launch phase ~~~~~~~~~~~~~~~~~~~~~~~~~
+    //
+
+    /// How long the launch phase lasts: one minute, counted in blocks at the network's block rate
+    pub const LAUNCH_PHASE_SECONDS: u64 = 60;
+
+    /// What the launch phase pays in all, in sompi: 19% of 21 billion coins, spread evenly over its
+    /// blocks. The other 81% follows the yearly table (see `CoinbaseManager`), which is sized to
+    /// this amount: changing it or the length above means regenerating the table.
+    pub const LAUNCH_PHASE_TOTAL_SUBSIDY: u64 = 3_990_000_000 * 100_000_000;
+
+    //
     // ~~~~~~~~~~~~~~~~~~~ Toccata lane limits ~~~~~~~~~~~~~~~~~~~
     //
 

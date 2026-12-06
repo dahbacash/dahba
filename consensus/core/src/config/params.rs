@@ -1,7 +1,9 @@
 pub use super::{
     bps::{Bps, TenBps},
+    checkpoints::CHECKPOINTS,
     constants::consensus::*,
     genesis::{DEVNET_GENESIS, GENESIS, GenesisBlock, SIMNET_GENESIS, TESTNET_GENESIS},
+    launch_chain::LAUNCH_CHAIN,
 };
 use crate::{
     BlockLevel, KType,
@@ -249,6 +251,16 @@ pub struct OverrideParams {
     pub deflationary_phase_daa_score: Option<u64>,
 
     pub pre_deflationary_phase_base_subsidy: Option<u64>,
+    pub public_rewards: Option<bool>,
+
+    /// The network's first blocks (`Params::launch_chain`), for test networks
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_chain: Option<Vec<kaspa_hashes::Hash>>,
+
+    /// The blocks a pruning proof has to lead through (`Params::checkpoints`), for test networks
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<Vec<kaspa_hashes::Hash>>,
+
     pub skip_proof_of_work: Option<bool>,
     pub max_block_level: Option<BlockLevel>,
     pub pruning_proof_m: Option<u64>,
@@ -285,6 +297,9 @@ impl From<Params> for OverrideParams {
             storage_mass_parameter: Some(p.storage_mass_parameter),
             deflationary_phase_daa_score: Some(p.deflationary_phase_daa_score),
             pre_deflationary_phase_base_subsidy: Some(p.pre_deflationary_phase_base_subsidy),
+            public_rewards: Some(p.public_rewards),
+            launch_chain: (!p.launch_chain.is_empty()).then(|| p.launch_chain.to_vec()),
+            checkpoints: (!p.checkpoints.is_empty()).then(|| p.checkpoints.to_vec()),
             skip_proof_of_work: Some(p.skip_proof_of_work),
             max_block_level: Some(p.max_block_level),
             pruning_proof_m: Some(p.pruning_proof_m),
@@ -342,6 +357,43 @@ pub struct Params {
     pub deflationary_phase_daa_score: u64,
 
     pub pre_deflationary_phase_base_subsidy: u64,
+
+    /// Whether a miner may name a public script for its reward. Off on every network people use:
+    /// there a reward is always paid to a shielded address, into the pool. On for the simulation
+    /// network and the consensus test harness, whose inherited tests mine to public scripts.
+    pub public_rewards: bool,
+
+    /// From this DAA score on, a block's coinbase payload ends with its reward script. Kaspa lets a
+    /// miner add text after it (the "extra data"), where its node wrote its version and pool
+    /// software wrote its own name and the pool's; every block then said which software found it,
+    /// and a pool's blocks could be picked out. Here no block says anything of the kind. The
+    /// rule holds from the first block on every network.
+    pub untagged_blocks_activation: ForkActivation,
+
+    /// From this DAA score on, tokens have shielded pools: a block may hold transactions that carry a
+    /// list of shielded bundles, each for a pool of its own (see `kaspa_consensus_core::shielded`),
+    /// and a script may ask how much of a token such a transaction moves into or out of its pool
+    /// (`OpCovPoolBalance`). Before it, both are turned down exactly as they always were. On from the
+    /// first block on the test networks; never on the main network until a score is set here, which
+    /// every node has to be running before the chain gets there.
+    pub token_pools_activation: ForkActivation,
+
+    /// The network's first blocks, in order: entry `i` is the hash of the block whose blue score is
+    /// `i + 1`. A block with one of these blue scores is valid only if it is that block. Every other
+    /// block then has all of them in its past, so nobody can mine another chain from the genesis
+    /// block, nor a block beside one of these (which would be paid the launch reward as well).
+    /// A network with such a list takes no pruning proofs: a proof would let a node skip the very
+    /// headers the list is checked against, unless the node names a later block of the chain as
+    /// well (`checkpoints`). Empty where there is no such list.
+    pub launch_chain: &'static [kaspa_hashes::Hash],
+
+    /// Blocks of the chain that are, or will be, pruning points, named by a release whose makers
+    /// read every header from the first block up to them. A pruning proof is taken only if every
+    /// one of them is in the list of past pruning points that comes with it. That list is tied
+    /// together from its newest entry down: the headers above a pruning point are checked to
+    /// carry it, and each pruning point's header carries the ones before it. With `launch_chain`
+    /// set and no block named here, no proof is taken at all.
+    pub checkpoints: &'static [kaspa_hashes::Hash],
     pub skip_proof_of_work: bool,
     pub max_block_level: BlockLevel,
     pub pruning_proof_m: u64,
@@ -358,6 +410,22 @@ pub struct Params {
 }
 
 impl Params {
+    /// Whether this network takes pruning proofs at all (see `launch_chain` and `checkpoints`)
+    #[must_use]
+    pub fn takes_pruning_proofs(&self) -> bool {
+        self.launch_chain.is_empty() || !self.checkpoints.is_empty()
+    }
+
+    /// The first named checkpoint that a list of past pruning points lacks
+    #[must_use]
+    pub fn missing_checkpoint(&self, past_pruning_points: impl IntoIterator<Item = kaspa_hashes::Hash>) -> Option<kaspa_hashes::Hash> {
+        if self.checkpoints.is_empty() {
+            return None;
+        }
+        let listed: std::collections::HashSet<_> = past_pruning_points.into_iter().collect();
+        self.checkpoints.iter().copied().find(|checkpoint| !listed.contains(checkpoint))
+    }
+
     /// Returns the past median time sample rate
     #[inline]
     #[must_use]
@@ -522,6 +590,15 @@ impl Params {
                 .pre_deflationary_phase_base_subsidy
                 .unwrap_or(self.pre_deflationary_phase_base_subsidy),
 
+            public_rewards: overrides.public_rewards.unwrap_or(self.public_rewards),
+
+            untagged_blocks_activation: self.untagged_blocks_activation,
+            token_pools_activation: self.token_pools_activation,
+
+            // A list from a file lives as long as the program
+            launch_chain: overrides.launch_chain.map_or(self.launch_chain, |list| &*list.leak()),
+            checkpoints: overrides.checkpoints.map_or(self.checkpoints, |list| &*list.leak()),
+
             skip_proof_of_work: overrides.skip_proof_of_work.unwrap_or(self.skip_proof_of_work),
 
             max_block_level: overrides.max_block_level.unwrap_or(self.max_block_level),
@@ -580,26 +657,11 @@ impl From<NetworkId> for Params {
 }
 
 pub const MAINNET_PARAMS: Params = Params {
-    dns_seeders: &[
-        // This DNS seeder is run by Denis Mashkevich
-        "mainnet-dnsseed-1.kaspanet.org",
-        // This DNS seeder is run by Denis Mashkevich
-        "mainnet-dnsseed-2.kaspanet.org",
-        // This DNS seeder is run by Georges Künzli
-        "seeder1.kaspad.net",
-        // This DNS seeder is run by Georges Künzli
-        "seeder2.kaspad.net",
-        // This DNS seeder is run by Georges Künzli
-        "seeder3.kaspad.net",
-        // This DNS seeder is run by Georges Künzli
-        "seeder4.kaspad.net",
-        // This DNS seeder is run by Tim
-        "kaspadns.kaspacalc.net",
-        // This DNS seeder is run by supertypo
-        "n-mainnet.kaspa.ws",
-        // This DNS seeder is run by -gerri-
-        "dnsseeder-kaspa-mainnet.x-con.at",
-    ],
+    // A name whose addresses are the team's always-on nodes, on the network's own port. A node
+    // asks for it when it starts and whenever it is short of peers; one that hides its address asks
+    // through Tor. More names can be added by a release, and the addresses behind a name can change
+    // without one.
+    dns_seeders: &["seed.dahba.cash"],
     net: NetworkId::new(NetworkType::Mainnet),
     genesis: GENESIS,
     timestamp_deviation_tolerance: TIMESTAMP_DEVIATION_TOLERANCE,
@@ -628,14 +690,14 @@ pub const MAINNET_PARAMS: Params = Params {
 
     storage_mass_parameter: STORAGE_MASS_PARAMETER,
 
-    // deflationary_phase_daa_score is the DAA score after which the pre-deflationary period
-    // switches to the deflationary period. This number is calculated as follows:
-    // We define a year as 365.25 days
-    // Half a year in seconds = 365.25 / 2 * 24 * 60 * 60 = 15778800
-    // The network was down for three days shortly after launch
-    // Three days in seconds = 3 * 24 * 60 * 60 = 259200
-    deflationary_phase_daa_score: 15778800 - 259200,
-    pre_deflationary_phase_base_subsidy: 50000000000,
+    // One minute of blocks at the launch reward, then the yearly schedule (10% less each year)
+    deflationary_phase_daa_score: TenBps::deflationary_phase_daa_score(),
+    pre_deflationary_phase_base_subsidy: TenBps::pre_deflationary_phase_base_subsidy(),
+    public_rewards: false,
+    untagged_blocks_activation: ForkActivation::always(),
+    token_pools_activation: ForkActivation::never(),
+    launch_chain: LAUNCH_CHAIN,
+    checkpoints: CHECKPOINTS,
     skip_proof_of_work: false,
     max_block_level: 225,
     pruning_proof_m: 1000,
@@ -644,19 +706,13 @@ pub const MAINNET_PARAMS: Params = Params {
 
     pre_crescendo_target_time_per_block: 1000,
 
-    // Roughly 2025-05-05 1500 UTC
-    crescendo_activation: ForkActivation::new(110_165_000),
+    // A new chain: ten blocks a second from the first block
+    crescendo_activation: ForkActivation::always(),
 };
 
 pub const TESTNET_PARAMS: Params = Params {
-    dns_seeders: &[
-        // This DNS seeder is run by Tiram
-        "seeder1-tn.kaspad.net",
-        // This DNS seeder is run by -gerri-
-        "dnsseeder-kaspa-testnet.x-con.at",
-        // This DNS seeder is run by supertypo
-        "n-testnet-10.kaspa.ws",
-    ],
+    // The name of the test network's always-on node, on the network's own port
+    dns_seeders: &["testnet-seed.dahba.cash"],
     net: NetworkId::with_suffix(NetworkType::Testnet, 10),
     genesis: TESTNET_GENESIS,
     timestamp_deviation_tolerance: TIMESTAMP_DEVIATION_TOLERANCE,
@@ -684,14 +740,14 @@ pub const TESTNET_PARAMS: Params = Params {
     block_lane_limits: BlockLaneLimits { lanes_per_block: DEFAULT_LANES_PER_BLOCK_LIMIT, gas_per_lane: DEFAULT_GAS_PER_LANE_LIMIT },
 
     storage_mass_parameter: STORAGE_MASS_PARAMETER,
-    // deflationary_phase_daa_score is the DAA score after which the pre-deflationary period
-    // switches to the deflationary period. This number is calculated as follows:
-    // We define a year as 365.25 days
-    // Half a year in seconds = 365.25 / 2 * 24 * 60 * 60 = 15778800
-    // The network was down for three days shortly after launch
-    // Three days in seconds = 3 * 24 * 60 * 60 = 259200
-    deflationary_phase_daa_score: 15778800 - 259200,
-    pre_deflationary_phase_base_subsidy: 50000000000,
+    // One minute of blocks at the launch reward, then the yearly schedule (10% less each year)
+    deflationary_phase_daa_score: TenBps::deflationary_phase_daa_score(),
+    pre_deflationary_phase_base_subsidy: TenBps::pre_deflationary_phase_base_subsidy(),
+    public_rewards: false,
+    untagged_blocks_activation: ForkActivation::always(),
+    token_pools_activation: ForkActivation::always(),
+    launch_chain: &[],
+    checkpoints: &[],
     skip_proof_of_work: false,
     max_block_level: 250,
     pruning_proof_m: 1000,
@@ -700,8 +756,8 @@ pub const TESTNET_PARAMS: Params = Params {
 
     pre_crescendo_target_time_per_block: 1000,
 
-    // 18:30 UTC, March 6, 2025
-    crescendo_activation: ForkActivation::new(88_657_000),
+    // As on the main network: ten blocks a second from the first block
+    crescendo_activation: ForkActivation::always(),
 };
 
 pub const SIMNET_PARAMS: Params = Params {
@@ -715,6 +771,7 @@ pub const SIMNET_PARAMS: Params = Params {
     difficulty_window_size: DIFFICULTY_SAMPLED_WINDOW_SIZE as usize,
     min_difficulty_window_size: MIN_DIFFICULTY_WINDOW_SIZE,
 
+    // The same reward schedule as the main network
     deflationary_phase_daa_score: TenBps::deflationary_phase_daa_score(),
     pre_deflationary_phase_base_subsidy: TenBps::pre_deflationary_phase_base_subsidy(),
     coinbase_payload_script_public_key_max_len: 150,
@@ -734,6 +791,11 @@ pub const SIMNET_PARAMS: Params = Params {
 
     storage_mass_parameter: STORAGE_MASS_PARAMETER,
 
+    public_rewards: true, // For simnet only, whose inherited tests and simulator mine to public scripts
+    untagged_blocks_activation: ForkActivation::always(),
+    token_pools_activation: ForkActivation::always(),
+    launch_chain: &[],
+    checkpoints: &[],
     skip_proof_of_work: true, // For simnet only, PoW can be simulated by default
     max_block_level: 250,
     pruning_proof_m: PRUNING_PROOF_M,
@@ -774,8 +836,13 @@ pub const DEVNET_PARAMS: Params = Params {
 
     storage_mass_parameter: STORAGE_MASS_PARAMETER,
 
-    deflationary_phase_daa_score: 0,
+    deflationary_phase_daa_score: TenBps::deflationary_phase_daa_score(),
     pre_deflationary_phase_base_subsidy: TenBps::pre_deflationary_phase_base_subsidy(),
+    public_rewards: false,
+    untagged_blocks_activation: ForkActivation::always(),
+    token_pools_activation: ForkActivation::always(),
+    launch_chain: &[],
+    checkpoints: &[],
     skip_proof_of_work: false,
     max_block_level: 250,
     pruning_proof_m: 1000,

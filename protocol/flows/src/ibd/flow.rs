@@ -34,7 +34,7 @@ use std::{
 };
 use tokio::time::sleep;
 
-use super::{HeadersChunk, IBD_BATCH_SIZE, PruningPointUtxosetChunkStream, progress::ProgressReporter};
+use super::{BODIES_BATCH_SIZE, HeadersChunk, PruningPointUtxosetChunkStream, progress::ProgressReporter};
 type BlockBody = Vec<Transaction>;
 
 /// Flow for managing IBD - Initial Block Download
@@ -439,6 +439,15 @@ impl IbdFlow {
 
         if pruning_points.first().unwrap().hash != self.ctx.config.genesis.hash {
             return Err(ProtocolError::Other("the first pruning point in the list is expected to be genesis"));
+        }
+
+        // A network whose first blocks are fixed names later blocks of its chain, and a proof has to
+        // lead through them (`Params::checkpoints`). Checked here before anything large is asked for,
+        // and again by consensus when the list is imported
+        if let Some(checkpoint) = self.ctx.config.params.missing_checkpoint(pruning_points.iter().map(|header| header.hash)) {
+            return Err(ProtocolError::OtherOwned(format!(
+                "the past pruning points do not hold {checkpoint}, a block of this network's chain that the node names"
+            )));
         }
 
         // Check if past pruning points violate finality of current consensus
@@ -872,7 +881,7 @@ staging selected tip ({}) is too small or negative. Aborting IBD...",
         consensus: &ConsensusProxy,
         diesembodied_hashes: Vec<Hash>,
     ) -> Result<(), ProtocolError> {
-        let iter = diesembodied_hashes.chunks(IBD_BATCH_SIZE);
+        let iter = diesembodied_hashes.chunks(BODIES_BATCH_SIZE);
         for chunk in iter {
             self.router
                 .enqueue(make_message!(
@@ -935,7 +944,7 @@ staging selected tip ({}) is too small or negative. Aborting IBD...",
         let high_header = consensus.async_get_header(*hashes.last().expect("hashes was non empty")).await?;
         let mut progress_reporter = ProgressReporter::new(low_header.daa_score, high_header.daa_score, "blocks");
 
-        let mut iter = hashes.chunks(IBD_BATCH_SIZE);
+        let mut iter = hashes.chunks(BODIES_BATCH_SIZE);
         let QueueChunkOutput { jobs: mut prev_jobs, daa_score: mut prev_daa_score, timestamp: mut prev_timestamp } =
             self.queue_block_processing_chunk(consensus, iter.next().expect("hashes was non empty")).await?;
 

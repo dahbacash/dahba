@@ -27,7 +27,7 @@ const { networkId, encoding } = require("../utils").parseArgs();
     // For example 02dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659
     console.info(keypair.publicKey);
 
-    // An address such as kaspa:qr0lr4ml9fn3chekrqmjdkergxl93l4wrk3dankcgvjq776s9wn9jkdskewva
+    // An address such as dahba1qr0lr4ml9fn3chekrqmjdkergxl93l4wrk3dankcgvjq776s9wn9ju33z2hsf
     const address = keypair.toAddress(networkId);
     console.info(`Full kaspa address: ${address}`);
     console.info(address);

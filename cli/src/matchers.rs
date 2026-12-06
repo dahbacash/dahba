@@ -31,7 +31,7 @@ pub fn register_link_matchers(cli: &Arc<KaspaCli>) -> Result<()> {
         &js_sys::RegExp::new(r"(kaspa|kaspatest):\S+", "i"),
         Arc::new(Box::new(move |modifiers, uri| {
             if modifiers.ctrl || modifiers.meta {
-                if uri.starts_with("kaspatest") {
+                if uri.starts_with("dahbatest") {
                     cli_.term().writeln("testnet addresses can not be currently looked up with the block explorer");
                 } else {
                     let url = format!("https://explorer.kaspa.org/addresses/{uri}");

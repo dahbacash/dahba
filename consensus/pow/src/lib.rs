@@ -75,3 +75,47 @@ pub fn calc_level_from_pow(pow: Uint256, max_block_level: BlockLevel) -> BlockLe
     let signed_block_level = max_block_level as i64 - pow.bits() as i64;
     max(signed_block_level, 0) as BlockLevel
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaspa_hashes::{Hash, KHeavyHash};
+
+    /// A header whose target one hash in 4,096 meets
+    fn header() -> Header {
+        Header::new_finalized(
+            1,
+            vec![vec![Hash::from_u64_word(7)]].try_into().unwrap(),
+            1.into(),
+            2.into(),
+            3.into(),
+            1_700_000_000_000,
+            0x1f10_0000,
+            0,
+            5,
+            9.into(),
+            4,
+            6.into(),
+        )
+    }
+
+    /// What Kaspa's kHeavyHash gives for a nonce: the same steps, closed with Kaspa's own hash
+    fn kaspa_pow(state: &State, nonce: u64) -> Uint256 {
+        let hash = state.hasher.clone().finalize_with_nonce(nonce);
+        Uint256::from_le_bytes(KHeavyHash::hash(Hash::from_bytes(state.matrix.product(hash))).as_bytes())
+    }
+
+    #[test]
+    fn a_kaspa_miner_does_not_mine_dahba() {
+        let state = State::new(&header());
+        // Nonces a Kaspa machine would hand in for this header
+        let kaspa_nonces: Vec<u64> = (0..).filter(|&nonce| kaspa_pow(&state, nonce) <= state.target).take(8).collect();
+        assert!(kaspa_nonces.iter().all(|&nonce| !state.check_pow(nonce).0), "none of them is proof of work here");
+
+        // Dahba's own search finds nonces just as often, and they are different ones
+        let dahba_nonces: Vec<u64> = (0..).filter(|&nonce| state.check_pow(nonce).0).take(8).collect();
+        assert!(dahba_nonces.iter().all(|nonce| !kaspa_nonces.contains(nonce)));
+        assert!(*dahba_nonces.last().unwrap() < 8 * 4096 * 4, "about one nonce in 4,096 works");
+        assert!(state.calculate_pow(dahba_nonces[0]) <= state.target);
+    }
+}

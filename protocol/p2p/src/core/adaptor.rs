@@ -1,6 +1,7 @@
 use crate::ConnectionError;
 use crate::common::ProtocolError;
 use crate::core::hub::Hub;
+use crate::core::outbound::Outbound;
 use crate::{Router, core::connection_handler::ConnectionHandler};
 use kaspa_utils::networking::NetAddress;
 use kaspa_utils_tower::counters::TowerConnectionCounters;
@@ -47,8 +48,19 @@ impl Adaptor {
 
     /// Creates a P2P adaptor with only client-side support. Typical Kaspa nodes should use `Adaptor::bidirectional`
     pub fn client_only(hub: Hub, initializer: Arc<dyn ConnectionInitializer>, counters: Arc<TowerConnectionCounters>) -> Arc<Self> {
+        Self::client_only_via(hub, initializer, counters, Outbound::Direct)
+    }
+
+    /// The same, reaching peers the way `outbound` says: through a proxy or Tor, the node's own
+    /// address stays out of sight, and with no server nobody connects to it
+    pub fn client_only_via(
+        hub: Hub,
+        initializer: Arc<dyn ConnectionInitializer>,
+        counters: Arc<TowerConnectionCounters>,
+        outbound: Outbound,
+    ) -> Arc<Self> {
         let (hub_sender, hub_receiver) = mpsc_channel(Self::hub_channel_size());
-        let connection_handler = ConnectionHandler::new(hub_sender, initializer, counters);
+        let connection_handler = ConnectionHandler::new(hub_sender, initializer, counters, outbound);
         let adaptor = Arc::new(Adaptor::new(None, connection_handler, hub));
         adaptor.hub.clone().start_event_loop(hub_receiver);
         adaptor
@@ -62,7 +74,7 @@ impl Adaptor {
         counters: Arc<TowerConnectionCounters>,
     ) -> Result<Arc<Self>, ConnectionError> {
         let (hub_sender, hub_receiver) = mpsc_channel(Self::hub_channel_size());
-        let connection_handler = ConnectionHandler::new(hub_sender, initializer, counters);
+        let connection_handler = ConnectionHandler::new(hub_sender, initializer, counters, Outbound::Direct);
         let server_termination = connection_handler.serve(serve_address)?;
         let adaptor = Arc::new(Adaptor::new(Some(server_termination), connection_handler, hub));
         adaptor.hub.clone().start_event_loop(hub_receiver);
@@ -82,6 +94,12 @@ impl Adaptor {
         retry_interval: Duration,
     ) -> Result<PeerKey, ConnectionError> {
         self.connection_handler.connect_with_retry(peer_address, retry_attempts, retry_interval).await.map(|r| r.key())
+    }
+
+    /// The addresses a name stands for, asked the way this node reaches its peers: directly, or
+    /// through Tor when the node hides its address
+    pub async fn lookup(&self, name: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        self.connection_handler.lookup(name, port).await
     }
 
     /// Terminates all peers and cleans up any additional async resources

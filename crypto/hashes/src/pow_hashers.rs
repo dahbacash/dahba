@@ -6,6 +6,32 @@ pub struct PowHash([u64; 25]);
 #[derive(Clone)]
 pub struct KHeavyHash;
 
+/// The last step of Dahba's proof of work: BLAKE3, keyed with [`DahbaHeavyHash::KEY`].
+///
+/// Kaspa's kHeavyHash ends in a second cSHAKE256 at this place ([`KHeavyHash`], kept for reference
+/// and tests). That last hash is the one part Dahba swaps: machines built for Kaspa have no BLAKE3
+/// in them, so they cannot mine Dahba, while every graphics-card miner already has both pieces.
+pub struct DahbaHeavyHash;
+
+impl DahbaHeavyHash {
+    /// "DahbaHeavyHash", filled up with zeroes to the length of a BLAKE3 key
+    pub const KEY: [u8; blake3::KEY_LEN] = {
+        let name = b"DahbaHeavyHash";
+        let mut key = [0u8; blake3::KEY_LEN];
+        let mut i = 0;
+        while i < name.len() {
+            key[i] = name[i];
+            i += 1;
+        }
+        key
+    };
+
+    #[inline]
+    pub fn hash(in_hash: Hash) -> Hash {
+        Hash::from_bytes(*blake3::keyed_hash(&Self::KEY, &in_hash.as_bytes()).as_bytes())
+    }
+}
+
 impl PowHash {
     // The initial state of `cSHAKE256("ProofOfWorkHash")`
     // [10] -> 1123092876221303310 ^ 0x04(padding byte) = 1123092876221303306
@@ -102,6 +128,18 @@ mod tests {
         let mut hash2 = [0u8; 32];
         hasher.finalize_xof().read(&mut hash2);
         assert_eq!(Hash(hash2), hash1);
+    }
+
+    #[test]
+    fn test_dahba_heavy_hash() {
+        // The key, spelled out
+        let mut key = [0u8; 32];
+        key[..14].copy_from_slice(b"DahbaHeavyHash");
+        assert_eq!(super::DahbaHeavyHash::KEY, key);
+
+        let val = Hash([42; 32]);
+        assert_eq!(super::DahbaHeavyHash::hash(val).0, *blake3::keyed_hash(&key, &[42; 32]).as_bytes());
+        assert_ne!(super::DahbaHeavyHash::hash(val), KHeavyHash::hash(val), "not Kaspa's last step");
     }
 
     #[test]

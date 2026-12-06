@@ -12,9 +12,19 @@ pub struct EngineContext<'a, Reused> {
     pub(crate) sig_cache: &'a SigCache,
     pub(crate) covenants_ctx: &'a CovenantsContext,
     pub(crate) seq_commit_accessor: Option<&'a dyn SeqCommitAccessor>,
+    /// Whether `OpCovPoolBalance` is an opcode yet (see `Params::token_pools_activation`). Off unless
+    /// the caller says otherwise: the opcode is then as invalid as it was before it existed.
+    pub(crate) token_pools: bool,
 }
 
 impl<'a, Reused> EngineContext<'a, Reused> {
+    /// Says whether tokens have shielded pools where the script runs
+    #[inline]
+    pub fn with_token_pools(mut self, active: bool) -> Self {
+        self.token_pools = active;
+        self
+    }
+
     /// Attach a covenants context to an existing engine context.
     #[inline]
     pub fn with_covenants_ctx(mut self, covenants_ctx: &'a CovenantsContext) -> Self {
@@ -42,7 +52,13 @@ impl<'a> EngineContext<'a, MissingReusedValues> {
 
     /// Create a context without bound reused values, using an empty covenants context.
     pub fn new(sig_cache: &'a SigCache) -> Self {
-        Self { reused_values: &Self::MISSING, sig_cache, covenants_ctx: &EMPTY_COV_CONTEXT, seq_commit_accessor: None }
+        Self {
+            reused_values: &Self::MISSING,
+            sig_cache,
+            covenants_ctx: &EMPTY_COV_CONTEXT,
+            seq_commit_accessor: None,
+            token_pools: false,
+        }
     }
 
     /// Upgrade the context by binding concrete sig-hash reused values (one-way).
@@ -53,6 +69,7 @@ impl<'a> EngineContext<'a, MissingReusedValues> {
             sig_cache: self.sig_cache,
             covenants_ctx: self.covenants_ctx,
             seq_commit_accessor: self.seq_commit_accessor,
+            token_pools: self.token_pools,
         }
     }
 }

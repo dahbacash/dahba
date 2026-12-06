@@ -120,20 +120,16 @@ impl<const BPS: u64> Bps<BPS> {
         BPS * COINBASE_MATURITY_SECONDS
     }
 
-    /// DAA score after which the pre-deflationary period switches to the deflationary period.
-    ///
-    /// This number is calculated as follows:
-    ///
-    /// - We define a year as 365.25 days
-    /// - Half a year in seconds = 365.25 / 2 * 24 * 60 * 60 = 15778800
-    /// - The network was down for three days shortly after launch
-    /// - Three days in seconds = 3 * 24 * 60 * 60 = 259200
+    /// DAA score at which the launch phase ends and the yearly schedule begins. The first block mined
+    /// on genesis has score 0, so exactly this many blocks of a single chain are launch blocks (the
+    /// daemon mining test counts them).
     pub const fn deflationary_phase_daa_score() -> u64 {
-        BPS * (15778800 - 259200)
+        BPS * LAUNCH_PHASE_SECONDS
     }
 
+    /// The reward of each block of the launch phase
     pub const fn pre_deflationary_phase_base_subsidy() -> u64 {
-        50000000000 / BPS
+        LAUNCH_PHASE_TOTAL_SUBSIDY / (BPS * LAUNCH_PHASE_SECONDS)
     }
 }
 

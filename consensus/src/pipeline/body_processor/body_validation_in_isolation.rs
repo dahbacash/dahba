@@ -7,8 +7,9 @@ use super::BlockBodyProcessor;
 use crate::errors::{BlockProcessResult, RuleError};
 use kaspa_consensus_core::{
     block::Block,
-    mass::{ContextualMasses, Mass, NonContextualMasses},
+    mass::{ContextualMasses, Mass, NonContextualMasses, units::GRAMS_PER_SHIELDED_ACTION},
     merkle::calc_hash_merkle_root,
+    shielded::{declared_actions, pool_bundles},
     subnets::SubnetworkId,
     tx::TransactionOutpoint,
 };
@@ -18,10 +19,13 @@ impl BlockBodyProcessor {
         Self::check_has_transactions(block)?;
         Self::check_hash_merkle_root(block)?;
         Self::check_only_one_coinbase(block)?;
+        self.check_token_pools_are_on(block)?;
+        self.check_shielded_actions_fit(block)?;
         self.check_transactions_in_isolation(block)?;
         let mass = self.check_block_mass(block)?;
         self.check_duplicate_transactions(block)?;
         self.check_block_double_spends(block)?;
+        Self::check_block_duplicate_nullifiers(block)?;
         self.check_no_chained_transactions(block)?;
         Ok(mass)
     }
@@ -55,13 +59,50 @@ impl BlockBodyProcessor {
         Ok(())
     }
 
-    fn check_transactions_in_isolation(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
+    /// Which kinds of transaction a block may hold depends on its DAA score alone, and its header
+    /// (checked before any body) says what that is. So this is asked of every block, also of one a
+    /// syncing node takes on trust, and before anything that costs: until token pools are on, a block
+    /// holding a list of shielded bundles is invalid with the error it had while the list meant nothing.
+    fn check_token_pools_are_on(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
         for tx in block.transactions.iter() {
-            if let Err(e) = self.transaction_validator.validate_tx_in_isolation(tx) {
+            if let Err(e) = self.transaction_validator.check_token_pools_are_on(tx, block.header.daa_score) {
                 return Err(RuleError::TxInIsolationValidationFailed(tx.id(), e));
             }
         }
         Ok(())
+    }
+
+    /// Proofs are by far the most expensive thing to check in a block, so a block which declares more
+    /// shielded actions than its compute mass limit has room for is turned down before any proof is
+    /// looked at. Such a block fails the mass check in any case; this only keeps the failure cheap.
+    fn check_shielded_actions_fit(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
+        // The declared count, as the mass calculation prices it
+        let actions: u64 = block.transactions.iter().map(declared_actions).sum();
+        let mass = actions.saturating_mul(GRAMS_PER_SHIELDED_ACTION);
+        if mass > self.block_mass_limits.compute {
+            return Err(RuleError::ExceedsComputeMassLimit(mass, self.block_mass_limits.compute));
+        }
+        Ok(())
+    }
+
+    fn check_transactions_in_isolation(self: &Arc<Self>, block: &Block) -> BlockProcessResult<()> {
+        // The proofs of the block's shielded transactions are verified together at the end, which costs
+        // a fraction of verifying them one by one. The ones this node verified when they arrived are
+        // not verified again.
+        let (mut unproven, mut unproven_ids) = (vec![], vec![]);
+        for tx in block.transactions.iter() {
+            match self.transaction_validator.validate_tx_in_isolation_deferring_proof(tx) {
+                Ok(Some(shielded)) => {
+                    unproven.push(shielded);
+                    unproven_ids.push(tx.id());
+                }
+                Ok(None) => {}
+                Err(e) => return Err(RuleError::TxInIsolationValidationFailed(tx.id(), e)),
+            }
+        }
+        self.transaction_validator
+            .verify_shielded(unproven)
+            .map_err(|(index, e)| RuleError::TxInIsolationValidationFailed(unproven_ids[index], e))
     }
 
     fn check_block_mass(self: &Arc<Self>, block: &Block) -> BlockProcessResult<Mass> {
@@ -128,6 +169,21 @@ impl BlockBodyProcessor {
         for input in block.transactions.iter().flat_map(|tx| &tx.inputs) {
             if !existing.insert(input.previous_outpoint) {
                 return Err(RuleError::DoubleSpendInSameBlock(input.previous_outpoint));
+            }
+        }
+        Ok(())
+    }
+
+    /// The shielded counterpart of the double spend check: within a block no note is spent twice.
+    /// Together they keep the transactions of a block independent, so they can be validated in parallel.
+    /// The nullifiers of all pools are one set, here as in the UTXO set.
+    fn check_block_duplicate_nullifiers(block: &Block) -> BlockProcessResult<()> {
+        let mut existing = HashSet::new();
+        // Payloads were already parsed successfully by the validation in isolation above
+        let bundles = block.transactions.iter().filter_map(|tx| pool_bundles(tx).ok()).flatten();
+        for nullifier in bundles.flat_map(|bundle| bundle.payload.nullifiers()) {
+            if !existing.insert(nullifier) {
+                return Err(RuleError::DuplicateNullifierInSameBlock);
             }
         }
         Ok(())

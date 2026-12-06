@@ -10,10 +10,43 @@ pub mod common;
 pub mod tasks;
 
 #[cfg(test)]
+pub mod toy_token;
+
+#[cfg(test)]
+pub mod toy_token_tests;
+
+#[cfg(test)]
+pub mod private_token_tests;
+
+#[cfg(test)]
 pub mod consensus_integration_tests;
 
 #[cfg(test)]
 pub mod consensus_pipeline_tests;
+
+#[cfg(test)]
+pub mod shielded_tests;
+
+#[cfg(test)]
+pub mod wallet_tests;
+
+#[cfg(test)]
+pub mod wallet_token_tests;
+
+#[cfg(test)]
+pub mod market_tests;
+
+#[cfg(test)]
+pub mod hidden_node_tests;
+
+#[cfg(test)]
+pub mod speed_tests;
+
+#[cfg(test)]
+pub mod mining_tests;
+
+#[cfg(test)]
+pub mod checkpoint_tests;
 
 #[cfg(test)]
 pub mod daemon_integration_tests;

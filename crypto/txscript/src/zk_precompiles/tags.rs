@@ -7,6 +7,8 @@ use crate::zk_precompiles::error::ZkIntegrityError;
 /// The supported ZK proof tags
 pub enum ZkTag {
     Groth16 = 0x20,
+    /// Refused on Dahba: no byte of a script reads as this tag (see `TryFrom<u8>` below)
+    #[deprecated(note = "Vulnerable to RISC Zero GHSA-g6qg-9j8p-7j87. Do not use for new deployments.")]
     R0Succinct = 0x21,
 }
 
@@ -15,7 +17,11 @@ impl TryFrom<u8> for ZkTag {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0x20 => Ok(ZkTag::Groth16),
-            0x21 => Ok(ZkTag::R0Succinct),
+            // RISC Zero's succinct proofs are refused. The circuit their verifier checks accepts
+            // forged claims (GHSA-g6qg-9j8p-7j87), so a coin locked behind one could be taken by
+            // anyone. Kaspa keeps the tag for the scripts already on its chain; Dahba has none, and
+            // refuses it with no switch. Every reader of a tag comes through here
+            0x21 => Err(ZkIntegrityError::RefusedTag(value)),
             _ => Err(ZkIntegrityError::UnknownTag(value)),
         }
     }
@@ -26,6 +32,7 @@ impl ZkTag {
     /// Prices are based on benchmarks and estimations of verification complexity.
     ///
     /// Values are priced in script units.
+    #[allow(deprecated)]
     pub fn cost(&self) -> ScriptUnits {
         match self {
             ZkTag::Groth16 => Gram(1000 * 140),
@@ -40,6 +47,7 @@ impl ZkTag {
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use kaspa_consensus_core::{
         config::params::MAINNET_PARAMS,
@@ -47,6 +55,23 @@ mod tests {
     };
 
     use super::ZkTag;
+    use crate::zk_precompiles::{compute_zk_cost, error::ZkIntegrityError};
+
+    #[test]
+    fn groth16_is_the_only_tag_a_script_can_name() {
+        assert!(matches!(ZkTag::try_from(0x20), Ok(ZkTag::Groth16)));
+        assert!(matches!(ZkTag::try_from(0x21), Err(ZkIntegrityError::RefusedTag(0x21))));
+        for byte in (0..=u8::MAX).filter(|byte| ![0x20, 0x21].contains(byte)) {
+            assert!(matches!(ZkTag::try_from(byte), Err(ZkIntegrityError::UnknownTag(unknown)) if unknown == byte));
+        }
+    }
+
+    #[test]
+    fn a_refused_tag_keeps_its_price() {
+        // What a script that names the refused tag is charged up front is what it was before
+        assert_eq!(compute_zk_cost(0x21), ZkTag::R0Succinct.cost());
+        assert_eq!(compute_zk_cost(0x21), ZkTag::max_cost());
+    }
 
     fn expected_max_cost() -> ScriptUnits {
         let mut max_cost = ScriptUnits(0);

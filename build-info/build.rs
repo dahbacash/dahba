@@ -33,7 +33,11 @@ fn main() {
 fn find_repo_root(start: &Path) -> Option<PathBuf> {
     let mut current = Some(start);
     while let Some(dir) = current {
-        if dir.join(".git").is_dir() {
+        // A worktree has a file named .git, not a folder. The search ends there as well: a .git
+        // folder further up is another repository, and its commit is not this code's. (A build
+        // from a worktree then carries no commit in its version, which is true, where it used to
+        // carry that other repository's.)
+        if dir.join(".git").exists() {
             return Some(dir.to_path_buf());
         }
         current = dir.parent();
