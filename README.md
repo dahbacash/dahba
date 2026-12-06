@@ -7,7 +7,7 @@ A proof-of-work coin: Kaspa's fast block DAG, with Zcash's optional privacy.
 - **Fast.** Ten blocks a second on the GHOSTDAG protocol, from the Kaspa node this is built on.
 - **Private when you want it.** Every wallet has a public balance and a private one. Private payments hide sender, receiver and amount, using Zcash's Orchard shielded pool.
 - **Private mining.** A block's reward is paid into the private balance, at an address that is named once. The chain shows that a block was found and what it paid, not who mined it. A node can reach its peers through Tor, which is built in (`--tor`), so that they do not see its address either.
-- **Proof of work.** The first block pays nobody. Every coin comes from a block reward. Its own mining algorithm (Kaspa's with the last step swapped), so machines built for Kaspa cannot mine it.
+- **Proof of work, no pre-sale.** The first block pays nobody, no coin was sold before launch, and the rules give no founder or development share. Every coin comes from a block reward. Its own mining algorithm (Kaspa's with the last step swapped), so machines built for Kaspa cannot mine it.
 - **21 billion coins**, all of them mined. The reward schedule is in [`DESIGN.md`](DESIGN.md#supply).
 
 Mainnet has been running since December 5, 2026. There is a Testnet beside it, with coins that are worth nothing.
