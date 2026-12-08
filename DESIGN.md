@@ -653,6 +653,22 @@ XChaCha20-Poly1305).
   worked out on all cores before the stretch is applied, and so is the
   nullifier of each that is the wallet's: 6,500 blocks a second for a wallet
   that owns every reward, where working it out while applying gave 2,400.
+- **A wallet that mined a great deal keeps so many notes.** Every block pays
+  its miner a coin of its own, and nothing combines them while the computer
+  mines. A note with its path is some 350 bytes saved and several times that
+  in memory, the wallet's state is written whole at every save and put aside
+  twice more to go back to, so a wallet that kept every one grew with every
+  block it found and the app with it. The app keeps 100,000 notes
+  (`AWAKE_AT_MOST` in `app/src-tauri/src/main.rs`), a browser 20,000. A reward
+  past them is only counted (`Dormant` in `wallet/dahba/src/state.rs`): its
+  nullifier, its place in the tree and its amount, 48 bytes. It is in the
+  balance, it leaves the balance when the chain shows its nullifier, and it is
+  not in what the wallet can spend, which has no path for it. A wallet that
+  held more notes than that when it was opened turns the ones worth the least
+  into counted coins (`Wallet::count_past`), at once and whenever it goes back
+  to a state that still holds them all; a note that a payment on its way
+  spends stays a note. Measured on a wallet of 286,000 notes: 98 MB saved
+  before, 26 MB after with 41,000 notes kept, turned in a fifth of a second.
 - **The proof** of a private payment is made away from the wallet
   (`Wallet::prepare`, then `Unsealed::seal`), so the app goes on following the
   chain and showing balances meanwhile.
@@ -1821,6 +1837,14 @@ seconds.
 
 ## Not done yet
 
+- **Paying a counted coin.** A wallet pays with the notes it keeps. A coin it
+  only counts (see "A wallet that mined a great deal keeps so many notes") has
+  to become a note again first, which takes its path: today that means reading
+  the chain again in a wallet that keeps every note (`Wallet::count_past` with
+  `None`, then `Wallet::read_again`), and no screen offers it. A counted coin
+  still costs 48 bytes for good, so a wallet that mines a large share of the
+  blocks for months still grows, slowly. The cure for both is in the rules:
+  fewer and larger reward coins. Not built.
 - **A wallet that starts on a node without the first blocks.** A node that
   joined through a named block ("Joining after the first blocks are gone") has
   nothing of before it, and the app's wallet then reads through the network's

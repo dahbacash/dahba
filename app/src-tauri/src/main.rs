@@ -1096,6 +1096,16 @@ struct Transactions {
     more: bool,
 }
 
+/// How many notes the wallet keeps before a mined coin of its own is only counted (see
+/// `dahba_wallet::Dormant`). Every block pays its miner a coin of its own, a computer that mines
+/// around the clock gets some hundred thousand a day, and while it mines none are combined. A
+/// note with its path is some 350 bytes saved and several times that in memory, all of it is
+/// written whole at every save and twice more put aside to go back to: a wallet that kept every
+/// one grew without end, and the app with it. This many are 35 MB saved, and more coins than
+/// payments use up: one payment takes eleven. The ones worth the most are the notes; coins past
+/// them are in the balance and are not paid from here as they are.
+const AWAKE_AT_MOST: usize = 100_000;
+
 /// The most lines one answer carries
 const TRANSACTIONS_AT_MOST: usize = 2_000;
 /// How many of the newest payments the overview carries, without mining rewards and the wallet's
@@ -1119,6 +1129,9 @@ struct Overview {
     private_pieces: usize,
     /// How many pieces one payment can use
     pieces_per_payment: usize,
+    /// How many mined coins the wallet only counts (see `AWAKE_AT_MOST`): in the private
+    /// balance, and not in what can be spent
+    counted_only: usize,
     /// Whether the wallet combines pieces by itself
     auto_combine: bool,
     /// Whether it is making the proof for a combining right now
@@ -1739,6 +1752,8 @@ struct App {
     /// For the tests: wallets look for no tokens, as on the main network (`Wallet::without_tokens`)
     #[cfg(test)]
     no_tokens: AtomicBool,
+    /// How many notes a wallet keeps (`AWAKE_AT_MOST`, which a test sets lower)
+    awake_at_most: AtomicUsize,
     /// Set once the wallet file is known to need a password, so that opening it without one is tried only once
     asks_password: AtomicBool,
     /// Told when a wallet was just opened, so that it is brought up to date at once
@@ -1819,6 +1834,7 @@ impl App {
             made_unknown_since: Mutex::new(None),
             #[cfg(test)]
             no_tokens: AtomicBool::new(false),
+            awake_at_most: AtomicUsize::new(AWAKE_AT_MOST),
             node,
             dir,
         }
@@ -1843,10 +1859,19 @@ impl App {
     /// The wallet of a seed phrase on this app's network
     fn wallet_of(&self, phrase: &str, state: State) -> Result<Wallet, dahba_wallet::Error> {
         #[cfg(test)]
-        if self.no_tokens.load(Ordering::SeqCst) {
-            return Wallet::new_without_tokens(phrase, self.network, state);
+        let wallet = match self.no_tokens.load(Ordering::SeqCst) {
+            true => Wallet::new_without_tokens(phrase, self.network, state),
+            false => Wallet::new(phrase, self.network, state),
+        };
+        #[cfg(not(test))]
+        let wallet = Wallet::new(phrase, self.network, state);
+        let mut wallet = wallet?;
+        // One that kept a note for every block it mined keeps the ones worth the most from here on
+        let turned = wallet.count_past(Some(self.awake_at_most.load(Ordering::Relaxed)));
+        if turned > 0 {
+            info!("The wallet held more mined coins than it keeps ready to pay: {turned} of them are counted from here on");
         }
-        Wallet::new(phrase, self.network, state)
+        Ok(wallet)
     }
 
     fn made_path(&self) -> PathBuf {
@@ -2292,6 +2317,7 @@ impl App {
             private_spendable: format_amount(balance.private_spendable),
             private_pieces: wallet.private_pieces(),
             pieces_per_payment: MAX_SPENDS,
+            counted_only: wallet.counted_only(),
             auto_combine: self.auto_combine.load(Ordering::Relaxed),
             combining: self.combining.load(Ordering::Relaxed),
             public_address: wallet.public_address().to_string(),
@@ -5881,6 +5907,81 @@ mod tests {
         std::fs::remove_file(app.wallet_path()).unwrap();
         app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
         assert!(!app.file_of(SETTLED_FILES).exists());
+        app.node.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app that kept a note for every block it mined keeps so many from now on. Opened with
+    /// what it saved before, the wallet holds the same to the coin, with the coins past those
+    /// counted and not in what it can spend. A block that left the chain takes it back to a state
+    /// written down before, with every note in it, and it counts them again. The rewards that
+    /// come now are counted as they come, and what it saves is smaller.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wallet_that_kept_every_mined_coin_keeps_so_many_from_now_on() {
+        let dir = std::env::temp_dir().join(format!("dahba-app-test-keeps-so-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = Arc::new(App::start(dir.clone(), NetworkType::Simnet));
+        app.set_auto_combine(false);
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        let level = || async {
+            app.sync(&|| ()).await;
+            let overview = app.overview().await.unwrap();
+            assert!(overview.up_to_date);
+            overview
+        };
+        let notes = || async { app.session.lock().await.as_ref().unwrap().wallet.state.notes.len() };
+        app.mine(30, |_| ()).await.unwrap();
+        level().await;
+        app.mine(SETTLED_UNDER as u32 + 5, |_| ()).await.unwrap();
+        let before = level().await;
+        let mined = notes().await;
+        assert!(mined > 30 && before.counted_only == 0, "{mined} notes, {} counted", before.counted_only);
+        assert!(app.file_of(SETTLED_FILES).exists());
+
+        // The app closes with every note saved, in what the wallet read and in what was written down
+        {
+            let mut session = app.session.lock().await;
+            app.save_all(session.as_ref().unwrap());
+            session.take();
+        }
+        let saved_before = std::fs::metadata(app.cache_path()).unwrap().len();
+        // The app that opens it keeps ten, and the block the wallet had read to is not the chain's
+        app.awake_at_most.store(10, Ordering::Relaxed);
+        let (_, vault) = app.read_wallet("").unwrap();
+        let mut state = app.load_cache(&vault);
+        assert_eq!(state.notes.len(), mined);
+        state.cursor = Some(Hash::from_u64_word(7));
+        write_whole(&app.cache_path(), &vault.seal(&bincode::serialize(&state).unwrap())).unwrap();
+        let (wallet, vault) = app.read_wallet("").unwrap();
+        assert_eq!((wallet.state.notes.len(), wallet.counted_only()), (10, mined - 10));
+        app.open(wallet, vault, false).await;
+        {
+            let mut session = app.session.lock().await;
+            let wallet = &mut session.as_mut().unwrap().wallet;
+            let read_to = wallet.state.blue_score;
+            assert_eq!(wallet.sync_step(&*app.node.rpc).await.unwrap(), (true, true));
+            assert!(wallet.state.blue_score < read_to, "back to what was written down");
+            assert!(wallet.state.notes.len() <= 10 && wallet.counted_only() > 0, "{} notes", wallet.state.notes.len());
+        }
+        let after = level().await;
+        assert_eq!((after.private.clone(), after.public.clone()), (before.private.clone(), before.public.clone()));
+        assert_eq!((notes().await, after.counted_only), (10, mined - 10));
+        assert!(parse_amount(&after.private_spendable).unwrap() < parse_amount(&after.private).unwrap());
+        assert!(after.private_pieces <= 10);
+
+        // It mines on: the new coins are counted as they come, and it still pays with its notes
+        app.mine(20, |_| ()).await.unwrap();
+        let later = level().await;
+        assert_eq!((notes().await, later.counted_only), (10, mined + 20 - 10));
+        assert!(parse_amount(&later.private).unwrap() > parse_amount(&after.private).unwrap());
+        {
+            let session = app.session.lock().await;
+            app.save_all(session.as_ref().unwrap());
+        }
+        let saved_after = std::fs::metadata(app.cache_path()).unwrap().len();
+        // Twenty coins more, and less to save: its history is the same, its coins take a part of what they took
+        assert!(saved_after < saved_before * 3 / 4, "{saved_after} bytes saved, {saved_before} before");
         app.node.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }

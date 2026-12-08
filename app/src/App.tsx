@@ -1490,8 +1490,11 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
 
 /** How long the line for what can be spent stays after everything can be: longer than the ten seconds new rewards take */
 const PART_STAYS = 20_000;
-/** Said of what a browser wallet can send, where it holds less than it counts */
-const COUNTED_ONLY = "This browser counts most of your mined coins without holding them. To send those, use the Dahba app on a computer.";
+/** Said of what a wallet can send, where it holds less than it counts: in a browser, and in the app on a computer */
+const COUNTED_ONLY =
+  "__TAURI_INTERNALS__" in window
+    ? "The app keeps your biggest mined coins ready to send and counts the rest."
+    : "This browser counts most of your mined coins without holding them. To send those, use the Dahba app on a computer.";
 
 /** What Home is drawn from before the wallet has said anything: no figure of it is shown */
 const NOTHING_YET: Overview = {
@@ -1544,7 +1547,7 @@ function Home({ data, act, reading, dollars }: { data: Overview; act: (action: A
   // While mining, the newest rewards cannot be spent for some seconds, and then they can: the
   // line that says what can be spent would go and come back each time, so it stays a while
   const parted = { public: useLingering(data.public !== data.public_spendable, PART_STAYS), private: useLingering(data.private !== data.private_spendable, PART_STAYS) };
-  // A browser wallet that mined a great deal counts most of those coins without holding them:
+  // A wallet that mined a great deal counts most of those coins without holding them:
   // what it can send is less than what it has for good, so the line stays
   const countedOnly = (kind: Balance) => kind === "private" && (data.counted_only ?? 0) > 0;
   const balance = (kind: Balance, all: string, spendable: string) => {

@@ -313,6 +313,9 @@ pub struct Wallet {
     /// How many notes the wallet keeps before a reward of its own is only counted (see
     /// [`Self::keep_awake_at_most`])
     awake_at_most: Option<usize>,
+    /// Whether the notes a state holds past those are turned into counted coins whenever the
+    /// wallet takes a state (see [`Self::count_past`])
+    turns_past: bool,
     /// The nullifiers of every private payment the wallet has applied since it was asked to
     /// keep them (see [`Self::keep_spends`])
     spends: Option<HashSet<[u8; 32]>>,
@@ -375,6 +378,7 @@ impl Wallet {
             lean: Lean::default(),
             skip: Skip::default(),
             awake_at_most: None,
+            turns_past: false,
             spends: None,
             keeps: (false, false),
             saved: None,
@@ -609,6 +613,8 @@ impl Wallet {
                     hash_based_keys: std::mem::take(&mut self.state.hash_based_keys),
                     ..earlier
                 };
+                // One the app wrote down before the wallet kept so many notes holds them all
+                self.turn_past();
             }
             None => {
                 self.rescan();
@@ -951,6 +957,7 @@ impl Wallet {
             lean: Lean::default(),
             skip: Skip::default(),
             awake_at_most: self.awake_at_most,
+            turns_past: self.turns_past,
             spends: None,
             keeps: (false, false),
             saved: None,
@@ -958,6 +965,7 @@ impl Wallet {
             stepped: Vec::new(),
         };
         wallet.watch_addresses();
+        wallet.turn_past();
         wallet
     }
 
@@ -992,6 +1000,7 @@ impl Wallet {
         self.lean = lean;
         self.skip = Skip { passed: self.skip.passed, ..Skip::default() };
         self.watch_addresses();
+        self.turn_past();
     }
 
     /// How many leaves of the tree this wallet passed over since it was opened: block rewards of
@@ -1024,6 +1033,27 @@ impl Wallet {
     /// a note.
     pub fn keep_awake_at_most(&mut self, most: Option<usize>) {
         self.awake_at_most = most;
+    }
+
+    /// [`Self::keep_awake_at_most`] for a wallet that may hold more notes than that already,
+    /// because it kept a note for every reward before: the notes past the most that are worth
+    /// the most are turned into counted coins, now and whenever the wallet goes back to a state
+    /// of before or takes one over. What it holds stays the same to the coin; what it can pay
+    /// with is the notes that stay. `None` keeps every reward as a note again and turns nothing
+    /// back: a counted coin becomes a note when the chain is read again ([`Self::read_again`]).
+    /// Returns how many notes were turned now.
+    pub fn count_past(&mut self, most: Option<usize>) -> usize {
+        self.awake_at_most = most;
+        self.turns_past = most.is_some();
+        self.turn_past()
+    }
+
+    /// Turns the notes past the ones the wallet keeps into counted coins, where it was told to
+    /// ([`Self::count_past`]). A note a payment on its way spends stays a note.
+    fn turn_past(&mut self) -> usize {
+        let Some(most) = self.awake_at_most.filter(|_| self.turns_past) else { return 0 };
+        let reserved = &self.reserved;
+        self.state.count_past(most, |nullifier| reserved.contains_key(&Reserved::Note(*nullifier)))
     }
 
     /// How many mined coins the wallet only counts
@@ -1870,6 +1900,74 @@ mod tests {
         wallet.earlier.keep(&wallet.state);
         wallet.rescan();
         assert!(wallet.earlier.kept().is_empty());
+    }
+
+    /// A wallet told to keep so many notes turns the ones past them into counted coins, the ones
+    /// worth the least: at once, and again whenever it takes a state that holds them all. That is
+    /// one it put aside, one the app wrote down before, a second wallet's to begin from, and one
+    /// it takes over. A note a payment on its way spends stays a note. It holds the same throughout.
+    #[test]
+    fn a_wallet_that_keeps_so_many_notes_counts_the_rest_whatever_state_it_takes() {
+        let block = |word: u64| Some(kaspa_hashes::Hash::from_u64_word(word));
+        let mut wallet = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        (wallet.state.cursor, wallet.state.blue_score) = (block(7), 700);
+        // Ten notes, worth 100 to 1,000
+        let nullifiers: Vec<[u8; 32]> = (1..=10u64)
+            .map(|word| {
+                let mut leaf = [0; 32];
+                leaf[..8].copy_from_slice(&word.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+                leaf[8] = 1;
+                let position = wallet.state.tree.append(&leaf, true).unwrap();
+                let nullifier = [word as u8; 32];
+                let note = OwnedNote { recipient: vec![], value: word * 100, rho: [0; 32], rseed: [0; 32], position, nullifier };
+                wallet.state.notes.insert(nullifier, note);
+                nullifier
+            })
+            .collect();
+        let whole = wallet.state.clone();
+        let holds = |wallet: &Wallet| (wallet.state.notes.len(), wallet.counted_only(), wallet.balance().private);
+        assert_eq!(holds(&wallet), (10, 0, 5_500));
+        wallet.earlier.keep_now(&wallet.state);
+
+        // The smallest is in a payment on its way: it stays, with the four worth the most
+        wallet.reserved.insert(Reserved::Note(nullifiers[0]), Instant::now());
+        assert_eq!(wallet.count_past(Some(4)), 5);
+        assert_eq!(holds(&wallet), (5, 5, 5_500));
+        let kept = |wallet: &Wallet| {
+            let mut values: Vec<u64> = wallet.state.notes.values().map(|note| note.value).collect();
+            values.sort_unstable();
+            values
+        };
+        assert_eq!(kept(&wallet), [100, 700, 800, 900, 1_000]);
+        assert_eq!(wallet.state.tree.root(), whole.tree.root());
+        wallet.reserved.clear();
+
+        // It reads on and a block leaves the chain: what it put aside holds all ten
+        (wallet.state.cursor, wallet.state.blue_score) = (block(9), 900);
+        wallet.go_back(Why::BlockLeft);
+        assert_eq!((wallet.state.blue_score, holds(&wallet)), (700, (4, 6, 5_500)));
+        assert_eq!(kept(&wallet), [700, 800, 900, 1_000]);
+
+        // Opened anew with nothing put aside, it goes back to what the app wrote down before
+        wallet.earlier.clear();
+        let written = bincode::serialize(&State { cursor: block(5), blue_score: 500, ..whole.clone() }).unwrap();
+        wallet.go_back_to_saved(Box::new(move || Some(written.clone())));
+        (wallet.state.cursor, wallet.state.blue_score) = (block(9), 900);
+        wallet.go_back(Why::BlockLeft);
+        assert_eq!((wallet.state.blue_score, holds(&wallet)), (500, (4, 6, 5_500)));
+
+        // A second wallet that begins from all ten keeps as many, and so does what is taken over
+        let second = wallet.beside(whole.clone());
+        assert_eq!(holds(&second), (4, 6, 5_500));
+        let mut every = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        every.state = State { cursor: block(8), blue_score: 800, ..whole.clone() };
+        assert_eq!(holds(&every), (10, 0, 5_500), "a wallet that was told nothing keeps every note");
+        wallet.take_from(every);
+        assert_eq!((wallet.state.blue_score, holds(&wallet)), (800, (4, 6, 5_500)));
+
+        // Told to keep every note again, it turns nothing back by itself
+        assert_eq!(wallet.count_past(None), 0);
+        assert_eq!(holds(&wallet), (4, 6, 5_500));
     }
 
     /// Only a wallet that was said to be new, has read nothing, and is on a network without

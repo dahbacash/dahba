@@ -341,6 +341,11 @@ impl NoteTree {
         }
     }
 
+    /// Gives back the room of the paths that were forgotten: for after a great many at once
+    pub(crate) fn shrink(&mut self) {
+        self.siblings.shrink_to_fit();
+    }
+
     /// The path that proves the wallet's note at `position` to be in the tree of the newest anchor.
     /// `None` if the anchor does not cover the note, or the note's path was not kept.
     pub fn witness(&self, position: u64) -> Option<MerklePath> {

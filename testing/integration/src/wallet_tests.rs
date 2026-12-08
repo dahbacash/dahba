@@ -1120,6 +1120,35 @@ async fn wallet_passes_over_blocks_that_hold_nothing_for_it() {
     assert_eq!(shown.balance().private, dave.balance().private);
     assert_eq!(reopened_counting.balance().private, dave.balance().private);
 
+    // The app Dave mined in keeps few notes from now on as well. Opened there with what it saved,
+    // his wallet turns the notes past them into counted coins: it holds the same, the notes worth
+    // the most are the ones that stay, and it pays with them. The node takes the payment, so the
+    // paths that stayed are whole. Then it reads on like the wallet that keeps every note.
+    let mut turned = open(&dave_phrase, bincode::deserialize(&bincode::serialize(&dave.state).unwrap()).unwrap());
+    let (notes, held) = (turned.state.notes.len(), turned.balance().private);
+    assert!(notes > 3 && turned.counted_only() == 0, "{notes} notes");
+    let mut worth: Vec<u64> = turned.state.notes.values().map(|note| note.value).collect();
+    worth.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(turned.count_past(Some(3)), notes - 3);
+    assert_eq!((turned.state.notes.len(), turned.counted_only(), turned.balance().private), (3, notes - 3, held));
+    assert!(turned.state.notes.values().all(|note| note.value >= worth[2]), "the three worth the most stay");
+    assert_eq!(turned.state.tree.root(), dave.state.tree.root());
+    assert_eq!(coins(&turned), coins(&dave));
+    alice.sync(&client).await.unwrap();
+    let before = alice.balance().private;
+    let amount = turned.balance().private_spendable / 2;
+    assert!(amount > 0);
+    let plan = turned.plan(Source::Private, alice.parse_destination(&alice.private_address()).unwrap(), amount, feerate).unwrap();
+    turned.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &dave.reward_addresses(), 4).await;
+    mine_privately(&client, &blank, 2).await;
+    for wallet in [&mut alice, &mut turned, &mut dave] {
+        wallet.sync(&client).await.unwrap();
+    }
+    assert_eq!(alice.balance().private, before + amount);
+    assert_eq!((turned.balance().private, turned.state.tree.root()), (dave.balance().private, dave.state.tree.root()));
+    assert_eq!(coins(&turned), coins(&dave));
+
     // Since Bob looked last, others paid each other. Of a block that holds payments and no note
     // of his, his wallet adds no leaf: the node tells it the tree after the block, and with it
     // what the block made of the path of the coin he holds. The same for his phrase restored

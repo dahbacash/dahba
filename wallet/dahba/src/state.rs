@@ -395,6 +395,31 @@ impl State {
         self.history(&kinds, limit).0
     }
 
+    /// Turns the notes past the `most` that are worth the most into coins the wallet only counts
+    /// (see [`Dormant`]): what a wallet does that kept a note for every block it mined and now
+    /// keeps so many. Of notes worth the same the older stay notes. A note in `kept` stays one
+    /// whatever it is worth: a payment on its way spends it. What the wallet holds is the same to
+    /// the coin, the tree is the same tree, and the paths of the notes that stay are untouched.
+    /// Returns how many were turned.
+    pub(crate) fn count_past(&mut self, most: usize, kept: impl Fn(&[u8; 32]) -> bool) -> usize {
+        if self.notes.len() <= most {
+            return 0;
+        }
+        let mut order: Vec<(u64, u64, [u8; 32])> = self.notes.values().map(|note| (note.value, note.position, note.nullifier)).collect();
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut turned = 0usize;
+        for (value, position, nullifier) in order.into_iter().skip(most).filter(|(.., nullifier)| !kept(nullifier)) {
+            self.notes.remove(&nullifier);
+            self.tree.forget(position);
+            self.dormant.add(nullifier, position, value);
+            turned = turned.saturating_add(1);
+        }
+        // What they took is given back, or a wallet of many notes stays as heavy as it was
+        self.notes.shrink_to_fit();
+        self.tree.shrink();
+        turned
+    }
+
     /// Keeps the history to its sizes. `paid` says that a payment was just added.
     fn trim_history(&mut self, paid: bool) {
         if self.activity.len() > ACTIVITY_KEPT.saturating_mul(2) {
@@ -1141,6 +1166,99 @@ mod tests {
         counting.dormant.add(one, 7, 500_000_000);
         counting.dormant.add(one, 7, 500_000_000);
         assert_eq!(worth(&counting), worth(&every));
+    }
+
+    /// A wallet that kept a note for every reward, and now keeps so many: the ones worth the most
+    /// stay notes, of those worth the same the older ones, and so does one a payment on its way
+    /// spends. The rest are counted. It holds the same to the coin, the tree is the same tree, and
+    /// the path of every note that stays still leads to its root.
+    #[test]
+    fn the_notes_past_the_ones_kept_become_counted_coins() {
+        use kaspa_consensus_core::network::NetworkType;
+        let keys = Keys::from_phrase(ONE, NetworkType::Mainnet).unwrap();
+        let (own, others) = (keys.mining_key(), Keys::from_phrase(OTHER, NetworkType::Mainnet).unwrap().mining_key());
+        let transactions: Vec<RpcOptionalTransaction> =
+            (1..=40u64).map(|block| coinbase(block, &if block % 4 == 0 { others.fresh_address() } else { own.fresh_address() })).collect();
+        let worth = |state: &State| state.notes.values().map(|note| note.value).sum::<u64>() + state.dormant.total();
+        let mut every = read(&transactions, &keys, &Rewards::of(transactions.iter(), &keys));
+        every.tree.set_anchor();
+        let mut oldest_first: Vec<&OwnedNote> = every.notes.values().collect();
+        oldest_first.sort_by_key(|note| note.position);
+        let oldest_first: Vec<[u8; 32]> = oldest_first.into_iter().map(|note| note.nullifier).collect();
+        // Where the path of each leads, from the leaf the chain holds for it
+        let leads_to = |state: &State, leaves: &HashMap<[u8; 32], ExtractedNoteCommitment>, nullifier: &[u8; 32]| {
+            state.tree.witness(state.notes[nullifier].position).map(|path| path.root(leaves[nullifier]).to_bytes())
+        };
+        let leaves: HashMap<[u8; 32], ExtractedNoteCommitment> =
+            every.notes.iter().map(|(nullifier, note)| (*nullifier, note.to_note().unwrap().commitment().into())).collect();
+        let root = every.tree.root().unwrap();
+        assert!(oldest_first.iter().all(|nullifier| leads_to(&every, &leaves, nullifier) == Some(root)));
+        // Three are worth more than the others, and a payment on its way spends a fourth
+        let (rich, in_use) = ([oldest_first[7], oldest_first[19], oldest_first[28]], oldest_first[25]);
+        for nullifier in &rich {
+            every.notes.get_mut(nullifier).unwrap().value = 900_000_000;
+        }
+
+        let mut turned = every.clone();
+        assert_eq!(turned.count_past(30, |_| false), 0, "a wallet with no more notes than it keeps turns none");
+        assert_eq!(turned.count_past(5, |nullifier| *nullifier == in_use), 24);
+        let stay: HashSet<[u8; 32]> = rich.into_iter().chain([oldest_first[0], oldest_first[1], in_use]).collect();
+        assert_eq!(turned.notes.keys().copied().collect::<HashSet<_>>(), stay);
+        assert_eq!((turned.dormant.len(), worth(&turned)), (24, worth(&every)));
+        assert_eq!(turned.dormant.value_of(&oldest_first[2]), Some(500_000_000));
+        assert_eq!((turned.tree.size(), turned.tree.root()), (every.tree.size(), every.tree.root()));
+        // Six notes far apart share little of their paths: what is kept of the tree is theirs alone
+        assert!(turned.tree.kept() <= 6 * 32 && turned.tree.kept() < every.tree.kept(), "{} of {} kept", turned.tree.kept(), every.tree.kept());
+        assert!(stay.iter().all(|nullifier| leads_to(&turned, &leaves, nullifier) == Some(root)));
+        // Asked again, it turns none: the one too many is the one in use
+        assert_eq!(turned.count_past(5, |nullifier| *nullifier == in_use), 0);
+        // With the payment landed or given up, that one is counted as well
+        assert_eq!(turned.count_past(5, |_| false), 1);
+        assert_eq!((turned.notes.len(), turned.dormant.len(), worth(&turned)), (5, 25, worth(&every)));
+
+        // It is saved as a wallet that counted them as they came is, and takes less
+        let (saved, before) = (bincode::serialize(&turned).unwrap(), bincode::serialize(&every).unwrap());
+        let back: State = bincode::deserialize(&saved).unwrap();
+        assert_eq!((back.notes.len(), *back.dormant == *turned.dormant, back.tree == turned.tree), (5, true, true));
+        assert!(saved.len() < before.len() * 2 / 3, "{} bytes, {} before", saved.len(), before.len());
+        // One that is spent leaves what the wallet holds, a note or a counted coin alike
+        assert_eq!(turned.dormant.spend(&oldest_first[2]), Some(500_000_000));
+        assert_eq!(worth(&turned), worth(&every) - 500_000_000);
+    }
+
+    /// What turning the notes of a wallet that mined a great deal costs, and what it saves:
+    /// `cargo test --release -p dahba-wallet turning_many_notes_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, run by name"]
+    fn turning_many_notes_cost() {
+        // A chain of this many rewards, of which the wallet mined more than one in four
+        const LEAVES: u64 = 1_000_000;
+        let mut state = State::default();
+        for word in 0..LEAVES {
+            let mut leaf = [0; 32];
+            leaf[..8].copy_from_slice(&word.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+            leaf[8] = 1;
+            let own = word % 7 < 2;
+            let position = state.tree.append(&leaf, own).unwrap();
+            if own {
+                let mut nullifier = [0; 32];
+                nullifier[..8].copy_from_slice(&word.to_le_bytes());
+                let note = OwnedNote { recipient: vec![0; 43], value: 179_500_000, rho: [0; 32], rseed: [0; 32], position, nullifier };
+                state.notes.insert(nullifier, note);
+            }
+        }
+        state.tree.set_anchor();
+        let (notes, before) = (state.notes.len(), bincode::serialize(&state).unwrap().len());
+        let started = std::time::Instant::now();
+        let turned = state.count_past(notes / 7, |_| false);
+        let took = started.elapsed();
+        let after = bincode::serialize(&state).unwrap().len();
+        println!(
+            "{notes} notes, {before} bytes saved ({} a note); {turned} turned in {took:?}; {} notes and {} counted, {after} bytes saved",
+            before / notes,
+            state.notes.len(),
+            state.dormant.len()
+        );
     }
 
     /// What reading other people's rewards costs, made by the wallet and with the node's leaves:
