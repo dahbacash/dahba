@@ -154,6 +154,13 @@ const SETTINGS_FILE: &str = "settings.json";
 /// Left in the data folder by an app that was mining with no end when it started again for a newer
 /// version of itself: the mining goes on in the app that opens next, and the file goes
 const MINING_GOES_ON_FILE: &str = "mining-goes-on";
+/// In the data folder for as long as a mining with no end goes on, with the same in it: a computer
+/// that was switched off or started again under such a mining goes on with it, when it is the
+/// computer that opens the app (`WITH_COMPUTER`). An app somebody opens by hand does not mine
+/// until it is told to.
+const MINING_ON_FILE: &str = "mining-on";
+/// What the computer starts the app with at sign-in, where it was asked to (`at_login`)
+const WITH_COMPUTER: &str = "--with-computer";
 /// How long a switch of networks waits for the node it leaves to be gone from memory
 const LEAVING_WAITS: Duration = Duration::from_secs(20);
 /// How long the background combining waits for its last transaction to show up on the chain before
@@ -534,6 +541,142 @@ impl Node {
     }
 }
 
+/// Lets the waits of a mining end when they are due, for as long as this lives. Windows ends a
+/// wait at its next tick, and its ticks are 15.6 ms apart unless a program asks for finer ones:
+/// the rest between two blocks of this app's own (`OWN_BLOCKS_APART`), and every shorter wait on
+/// the way to a block, then ends a tick late, block after block. Among few miners, where a block
+/// takes a moment to find, that is a good part of what a mining makes. Elsewhere waits are on time
+/// as they are.
+struct WaitsOnTime;
+
+impl WaitsOnTime {
+    fn new() -> Self {
+        #[cfg(windows)]
+        on_time::begin();
+        Self
+    }
+}
+
+impl Drop for WaitsOnTime {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        on_time::end();
+    }
+}
+
+/// Windows: ticks of 1 ms for this program (`timeBeginPeriod`). Windows 11 sets such a request
+/// aside for a program whose window nobody sees, and runs that program slower to save power; a
+/// computer left to mine is one whose window nobody sees. So the program is taken out of both for
+/// as long as it mines, and handed back to the system after.
+#[cfg(windows)]
+mod on_time {
+    use std::ffi::c_void;
+
+    /// `PROCESS_POWER_THROTTLING_STATE`: which kinds of saving the program decides for itself
+    /// (`control`), and which of those are on (`state`)
+    #[repr(C)]
+    struct Saving {
+        version: u32,
+        control: u32,
+        state: u32,
+    }
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    /// The program runs slower
+    const EXECUTION_SPEED: u32 = 0x1;
+    /// Its request for finer ticks is set aside. Windows 11 knows this one, Windows 10 does not.
+    const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+    /// `ProcessPowerThrottling` of `PROCESS_INFORMATION_CLASS`
+    const POWER_THROTTLING: i32 = 4;
+    const TICK_MS: u32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessInformation(process: *mut c_void, class: i32, information: *const c_void, size: u32) -> i32;
+    }
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(milliseconds: u32) -> u32;
+        fn timeEndPeriod(milliseconds: u32) -> u32;
+    }
+
+    /// The program decides on these kinds of saving and has them off; the system decides on the rest
+    fn decides(control: u32) -> bool {
+        let saving = Saving { version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, control, state: 0 };
+        // SAFETY: the handle is the one that always stands for this process, and `saving` is of
+        // the form and size the call is told
+        unsafe {
+            SetProcessInformation(GetCurrentProcess(), POWER_THROTTLING, (&raw const saving).cast(), size_of::<Saving>() as u32) != 0
+        }
+    }
+
+    pub fn begin() {
+        // A Windows that does not know of ticks set aside turns the two together down
+        if !decides(EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION) {
+            decides(EXECUTION_SPEED);
+        }
+        // SAFETY: takes a number alone; `end` gives the same number back
+        unsafe {
+            timeBeginPeriod(TICK_MS);
+        }
+    }
+
+    pub fn end() {
+        // SAFETY: the number `begin` asked with
+        unsafe {
+            timeEndPeriod(TICK_MS);
+        }
+        decides(0);
+    }
+}
+
+/// Where a mining's time goes on the way to its blocks, said in the log once a minute: a mining
+/// that makes fewer blocks than its hashes would give loses the time in one of these steps
+#[derive(Default)]
+struct Spent {
+    since: Option<Instant>,
+    blocks: u32,
+    /// Searches that were given up, for a newer block or at a stop
+    given_up: u32,
+    /// The rest between two blocks of this app's own
+    rest: Duration,
+    /// Asking the node what to build on
+    template: Duration,
+    /// Waiting for the node to put the last block under the next
+    placing: Duration,
+    search: Duration,
+    /// Handing the block to the node, which answers once it has taken it in
+    handing_in: Duration,
+}
+
+impl Spent {
+    const SAID_EVERY: Duration = Duration::from_secs(60);
+
+    fn say_when_due(&mut self) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if since.elapsed() < Self::SAID_EVERY {
+            return;
+        }
+        if self.blocks > 0 {
+            let each = |spent: Duration| spent.as_secs_f64() * 1000.0 / self.blocks as f64;
+            info!(
+                "Mining made {} blocks in {} s and gave {} searches up. Of a block's {:.0} ms: {:.0} resting, {:.0} asking what to build on, {:.0} waiting for the last block to be placed, {:.0} searching, {:.0} handing it in",
+                self.blocks,
+                since.elapsed().as_secs(),
+                self.given_up,
+                each(since.elapsed()),
+                each(self.rest),
+                each(self.template),
+                each(self.placing),
+                each(self.search),
+                each(self.handing_in)
+            );
+        }
+        *self = Self::default();
+    }
+}
+
 /// Does `work` on a thread of its own and waits for it, for `limit` at most. Whether it was done by
 /// then; work that was not goes on behind.
 fn done_within(limit: Duration, work: impl FnOnce() + Send + 'static) -> bool {
@@ -545,6 +688,41 @@ fn done_within(limit: Duration, work: impl FnOnce() + Send + 'static) -> bool {
     waits.recv_timeout(limit).is_ok()
 }
 
+/// Whether this run of the app ends to start again: a newer version was put in place, or a switch
+/// of networks could not finish in this run
+static STARTS_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// Ends this run of the app and starts the next
+fn starts_again(handle: &AppHandle) -> ! {
+    STARTS_AGAIN.store(true, Ordering::SeqCst);
+    handle.restart()
+}
+
+/// A Mac: opens the app anew, for a run that ends without the steps of an ordinary end. The next
+/// run is started after those steps, so an end that leaves them out would leave the app closed.
+/// Through the system's `open`, so that the new app is the system's to look after and not this
+/// run's, which is about to be gone.
+#[cfg(target_os = "macos")]
+fn opens_anew() {
+    // Dahba.app/Contents/MacOS/dahba: the folder of the app is what is opened, whatever the
+    // program in it is called in the version that was just put there
+    let app = std::env::current_exe().ok().and_then(|program| program.ancestors().nth(3).map(Path::to_path_buf));
+    let Some(app) = app.filter(|app| app.extension().is_some_and(|kind| kind == "app")) else {
+        warn!("The app is not in a folder of its own, so it could not be opened anew");
+        return;
+    };
+    let opened = std::process::Command::new("/usr/bin/open")
+        .args(["-n", "-g"])
+        .arg(&app)
+        .arg("--args")
+        .args(std::env::args_os().skip(1))
+        .stdin(std::process::Stdio::null())
+        .status();
+    if !opened.is_ok_and(|status| status.success()) {
+        warn!("The app could not be opened anew");
+    }
+}
+
 /// Stops the app's node and waits for it, for `NODE_STOPS_WITHIN` at most. Whether it stopped.
 fn node_stops(app: &Arc<App>) -> bool {
     let stops = app.clone();
@@ -553,6 +731,50 @@ fn node_stops(app: &Arc<App>) -> bool {
         warn!("The node had not stopped after {} seconds: the app goes on without waiting for it", NODE_STOPS_WITHIN.as_secs());
     }
     stopped
+}
+
+/// The app among what the computer opens when its user signs in, for a computer that is left to
+/// mine: after a power cut or a restart by the system it mines again without anybody at it
+/// (`MINING_ON_FILE`). On Windows it is a line of the user's own in the registry, which names this
+/// program and `WITH_COMPUTER`.
+#[cfg(windows)]
+mod at_login {
+    const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const NAME: &str = "Dahba";
+
+    /// The line for this program, where it is now
+    fn line() -> Option<String> {
+        Some(format!("\"{}\" {}", std::env::current_exe().ok()?.display(), super::WITH_COMPUTER))
+    }
+
+    /// On when the line is there and names this program: one that names a program somewhere else
+    /// opens that one, or nothing
+    pub fn is_on() -> Option<bool> {
+        let there = windows_registry::CURRENT_USER.open(RUN).and_then(|run| run.get_string(NAME)).ok();
+        Some(there.is_some() && there == line())
+    }
+
+    pub fn set(on: bool) -> Result<(), String> {
+        let done = windows_registry::CURRENT_USER.create(RUN).and_then(|run| match (on, line()) {
+            (true, Some(line)) => run.set_string(NAME, line),
+            _ => run.remove_value(NAME).or(Ok(())),
+        });
+        match done {
+            Ok(()) if is_on() == Some(on) => Ok(()),
+            _ => Err("This could not be changed.".into()),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod at_login {
+    pub fn is_on() -> Option<bool> {
+        None
+    }
+
+    pub fn set(_: bool) -> Result<(), String> {
+        Err("This computer does not open the app by itself.".into())
+    }
 }
 
 /// How many threads the processor runs at once
@@ -1165,6 +1387,38 @@ struct UpdateStatus {
     automatic: bool,
     /// Whether one is being fetched and put in place just now, pressed for or not
     installing: bool,
+    /// Whether this version is behind the network's rules, so that the newer one is needed to keep
+    /// going and not only better (`Newer::needed`)
+    needed: bool,
+}
+
+/// A newer version of the app that was found
+#[derive(Clone, PartialEq, Debug)]
+struct Newer {
+    version: String,
+    /// The offer names the first version that follows the network's rules as they are now
+    /// (`RULES_FROM`), and this one is older than that. Such an app's node stays behind at the
+    /// block the rules changed at, whatever it is given, until the app is a newer one.
+    needed: bool,
+}
+
+/// The name under which the offer of a newer version says from which version on an app follows
+/// the network's rules. It is written into the offer at every release from `rulesFrom` in
+/// `package.json`, which is raised in the release that changes a rule from a block on.
+const RULES_FROM: &str = "rules_from";
+
+/// A version as its three numbers, when it is written as three numbers
+fn version_numbers(version: &str) -> Option<[u64; 3]> {
+    let numbers: Vec<u64> = version.trim().split('.').map(|number| number.parse().ok()).collect::<Option<_>>()?;
+    numbers.try_into().ok()
+}
+
+/// Whether an app of version `own` is behind the rules of the network, going by the offer of a
+/// newer version. An offer that does not say, or says it in a way this app does not read, is one
+/// that asks nothing of it.
+fn behind_the_rules(offer: &serde_json::Value, own: &str) -> bool {
+    let from = offer.get(RULES_FROM).and_then(|from| from.as_str()).and_then(version_numbers);
+    matches!((from, version_numbers(own)), (Some(from), Some(own)) if own < from)
 }
 
 /// What the app looks at before it takes a newer version by itself (`takes_by_itself`)
@@ -1327,15 +1581,27 @@ fn mining_was_going_on(dir: &Path) -> bool {
 /// As `mining_was_going_on`, with the reward addresses the note holds: those a wallet with a
 /// password made for the app that opens next (`Carried`). None for a wallet that opens by itself,
 /// and none of another network or another kind than a wallet's private ones.
-fn mining_that_was_going_on(dir: &Path, network: NetworkType) -> (bool, Option<Arc<Carried>>) {
-    let noted = std::fs::read_to_string(dir.join(MINING_GOES_ON_FILE)).unwrap_or_default();
+///
+/// The same for a mining that was going on when the computer went off, if the computer opened
+/// this app (`with_computer`): that note goes with the asking too, whoever opened the app.
+fn mining_that_was_going_on(dir: &Path, network: NetworkType, with_computer: bool) -> (bool, Option<Arc<Carried>>) {
+    let at_update = std::fs::read_to_string(dir.join(MINING_GOES_ON_FILE));
+    let computer_went_off = std::fs::read_to_string(dir.join(MINING_ON_FILE)).ok().filter(|_| with_computer);
+    let _ = std::fs::remove_file(dir.join(MINING_ON_FILE));
+    let was_going_on = mining_was_going_on(dir) || computer_went_off.is_some();
+    let noted = at_update.ok().or(computer_went_off).unwrap_or_default();
     let addresses: Vec<kaspa_addresses::Address> = noted
         .lines()
         .filter_map(|line| kaspa_addresses::Address::try_from(line).ok())
         .filter(|address| address.prefix == kaspa_addresses::Prefix::from(network) && address.version == kaspa_addresses::Version::Shielded)
         .collect();
     let carried = (!addresses.is_empty()).then(|| Arc::new(Carried { addresses, next: AtomicUsize::new(0), wallet: OnceLock::new() }));
-    (mining_was_going_on(dir), carried)
+    (was_going_on, carried.filter(|_| was_going_on))
+}
+
+/// Whether it is the computer that opened this app, at its user's sign-in
+fn started_with_computer() -> bool {
+    std::env::args().any(|arg| arg == WITH_COMPUTER)
 }
 
 /// How many reward addresses a wallet with a password makes for the app that opens next. One is
@@ -1481,7 +1747,7 @@ struct App {
     /// time it starts. `network` is what this one runs.
     test_network: AtomicBool,
     /// The newer version that was found, if any
-    update: Mutex<Option<String>>,
+    update: Mutex<Option<Newer>>,
     /// Whether a newer version is being fetched and installed
     updating: AtomicBool,
 }
@@ -1494,7 +1760,7 @@ impl App {
 
     fn with_node(dir: PathBuf, network: NetworkType, node: Node) -> Self {
         // Read once: an app that is closed before it mined again does not mine at the start after
-        let (resumes, carried) = mining_that_was_going_on(&dir, network);
+        let (resumes, carried) = mining_that_was_going_on(&dir, network, started_with_computer());
         Self {
             network,
             behind: if matches!(network, NetworkType::Mainnet | NetworkType::Testnet) { MAIN_NETWORK_STAYS_BEHIND } else { 0 },
@@ -2587,8 +2853,10 @@ impl App {
     }
 
     fn update_status(&self) -> UpdateStatus {
+        let newer = self.update.lock().unwrap().clone();
         UpdateStatus {
-            available: self.update.lock().unwrap().clone(),
+            needed: newer.as_ref().is_some_and(|newer| newer.needed),
+            available: newer.map(|newer| newer.version),
             small: false,
             automatic: self.check_updates.load(Ordering::Relaxed),
             installing: self.updating.load(Ordering::Relaxed),
@@ -2607,10 +2875,10 @@ impl App {
     }
 
     /// Remembers which newer version there is, or that there is none. Returns whether that is news.
-    fn found_update(&self, version: Option<String>) -> bool {
+    fn found_update(&self, newer: Option<Newer>) -> bool {
         let mut known = self.update.lock().unwrap();
-        let news = *known != version;
-        *known = version;
+        let news = *known != newer;
+        *known = newer;
         news
     }
 
@@ -2719,6 +2987,12 @@ impl App {
         }
         // The computer stays awake from this app to the one that opens in its place
         awake::over_a_restart(AWAKE_OVER_A_RESTART.as_secs());
+        let _ = std::fs::write(self.dir.join(MINING_GOES_ON_FILE), self.note_for_the_next_app().await);
+    }
+
+    /// What an app that opens after this one needs to go on with its mining while its wallet is
+    /// shut: reward addresses of a wallet with a password, and nothing for one that opens by itself
+    async fn note_for_the_next_app(&self) -> String {
         let source = {
             let session = self.session.lock().await;
             match session.as_ref() {
@@ -2729,7 +3003,7 @@ impl App {
                     .or_else(|| self.carried.lock().unwrap().clone().map(|carried| Arc::new(Rewards::Carried(carried)))),
             }
         };
-        let note = match source {
+        match source {
             // So many addresses take a moment to make
             Some(rewards) => tokio::task::spawn_blocking(move || rewards.to_carry())
                 .await
@@ -2738,8 +3012,7 @@ impl App {
                 .map(|address| address.to_string() + "\n")
                 .collect::<String>(),
             None => String::new(),
-        };
-        let _ = std::fs::write(self.dir.join(MINING_GOES_ON_FILE), note);
+        }
     }
 
     /// As `mine`, and `stats` is told once a second how fast the app hashes and what the network is doing
@@ -2749,15 +3022,24 @@ impl App {
         }
         self.mines_on.store(blocks == 0, Ordering::SeqCst);
         if self.resumes.swap(false, Ordering::SeqCst) {
-            info!("Mining goes on: it was going on when the app started again for a newer version");
+            info!("Mining goes on: it was going on when the app last ran");
         }
         self.stop_mining.store(false, Ordering::SeqCst);
         // A computer left to mine is one nobody touches, and such a computer goes to sleep
         let awake = StaysAwake::new();
+        let timely = WaitsOnTime::new();
         let mut found = 0;
         let result = {
             let work = self.mine_blocks(blocks.min(5000), &mut found, progress);
             tokio::pin!(work);
+            // A mining with no end is noted for a computer that goes off under it (`MINING_ON_FILE`),
+            // beside the mining: a wallet with a password takes a moment to make its addresses
+            let notes = async {
+                let note = self.note_for_the_next_app().await;
+                let _ = std::fs::write(self.dir.join(MINING_ON_FILE), note);
+            };
+            tokio::pin!(notes);
+            let mut noted = blocks != 0;
             let mut second = tokio::time::interval(Duration::from_secs(1));
             second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The first tick is at once: there is nothing to tell yet
@@ -2767,6 +3049,7 @@ impl App {
             loop {
                 tokio::select! {
                     result = &mut work => break result,
+                    _ = &mut notes, if !noted => noted = true,
                     _ = second.tick() => {
                         let now = (Instant::now(), self.hashes.load(Ordering::Relaxed));
                         let hashrate = now.1.wrapping_sub(last.1) as f64 / now.0.duration_since(last.0).as_secs_f64().max(0.001);
@@ -2780,10 +3063,16 @@ impl App {
                 }
             }
         };
+        drop(timely);
         drop(awake);
         // Kept while the wallet reads through it
         if !self.through_server.load(Ordering::SeqCst) {
             *self.server.lock().await = None;
+        }
+        // A mining that was told to end does not go on when the computer starts again. One that
+        // ended by itself, or with the app, still does: nobody asked for its end.
+        if self.stop_mining.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(self.dir.join(MINING_ON_FILE));
         }
         self.mines_on.store(false, Ordering::SeqCst);
         self.mining.store(false, Ordering::SeqCst);
@@ -2856,15 +3145,20 @@ impl App {
         self.apart.store(false, Ordering::SeqCst);
         // When this app's node last took a block of this app's
         let mut found_at: Option<Instant> = None;
+        let mut spent = Spent::default();
         while (blocks == 0 || *found < blocks) && !stopped() {
+            spent.say_when_due();
             // No faster than twice what the whole network is meant to make
             let rest = found_at.map_or(Duration::ZERO, |at| OWN_BLOCKS_APART.saturating_sub(at.elapsed()));
             if self.network != NetworkType::Simnet && !rest.is_zero() {
+                let rests = Instant::now();
                 tokio::select! {
                     _ = tokio::time::sleep(rest) => {}
                     _ = self.stopped_mining.notified() => continue,
                 }
+                spent.rest += rests.elapsed();
             }
+            let asks = Instant::now();
             // Miners that hear of each other's blocks too late go on each on a chain of its own,
             // and only one of those chains stays. So the app keeps asking the network's node
             // whether its blocks got there, and while they did not it mines through that node.
@@ -2931,6 +3225,8 @@ impl App {
             if fetching.take().is_some() {
                 progress(MiningProgress { done: *found, total: blocks, waiting: false, fetched: None, left: None });
             }
+            spent.template += asks.elapsed();
+            let places = Instant::now();
             let mut block = template.block;
             // The node needs a moment to put a block it was just given under the next one. A block
             // built before that would only stand beside the last.
@@ -2940,6 +3236,8 @@ impl App {
                 waited += 1;
                 block = rpc.get_block_template(rewards.next(), vec![]).await.map_err(text)?.block;
             }
+            spent.placing += places.elapsed();
+            let searches = Instant::now();
             let mut header: Header = (&block.header).try_into().map_err(text)?;
             if self.network != NetworkType::Simnet {
                 // What was told up to here is about blocks this template already builds on
@@ -2962,13 +3260,20 @@ impl App {
                         }
                     }
                 };
-                let Some(nonce) = nonce else { continue };
+                spent.search += searches.elapsed();
+                let Some(nonce) = nonce else {
+                    spent.given_up += 1;
+                    continue;
+                };
                 header.nonce = nonce;
                 header.finalize();
                 block.header.nonce = nonce;
             }
             let parents = block.header.parents_by_level.clone();
-            if !rpc.submit_block(block, false).await.map_err(text)?.report.is_success() {
+            let hands_in = Instant::now();
+            let taken = rpc.submit_block(block, false).await.map_err(text)?.report.is_success();
+            spent.handing_in += hands_in.elapsed();
+            if !taken {
                 // Among other miners a block can come too late to be taken; alone it cannot
                 if blocks == 0 {
                     continue;
@@ -2977,6 +3282,7 @@ impl App {
             }
             last_parents = Some(parents);
             found_at = Some(Instant::now());
+            spent.blocks += 1;
             *found += 1;
             rewards.found();
             // A set number of blocks is mined one on another, so wait until the node has taken this one in
@@ -3648,6 +3954,8 @@ struct Running {
     now: Mutex<Option<(Arc<App>, [tauri::async_runtime::JoinHandle<()>; 2])>>,
     /// Held for as long as a switch takes. Whatever the screens ask meanwhile waits for it.
     switching: AsyncMutex<()>,
+    /// Whether a switch left a node that had not stopped in time: it still works on its files
+    left_working: AtomicBool,
     /// Where the app keeps its files, on whichever network
     dir: PathBuf,
 }
@@ -3656,7 +3964,7 @@ impl Running {
     fn start(app: Arc<App>, handle: &AppHandle) -> Self {
         let dir = app.dir.clone();
         let following = follow(&app, handle);
-        Self { now: Mutex::new(Some((app, following))), switching: AsyncMutex::new(()), dir }
+        Self { now: Mutex::new(Some((app, following))), switching: AsyncMutex::new(()), left_working: AtomicBool::new(false), dir }
     }
 
     /// The app on the network it runs at this moment, if it is not between two
@@ -3705,13 +4013,18 @@ impl Running {
         }
         let (gone, is_gone) = tokio::sync::oneshot::channel();
         *old.node.gone.lock().unwrap() = Some(gone);
-        let _ = tauri::async_runtime::spawn_blocking(move || old.node.stop()).await;
+        // Not for ever (`NODE_STOPS_WITHIN`). Past that the app starts again on the picked
+        // network, which is saved: the window closes and comes back, and the wallet asks for its
+        // password.
+        if !tauri::async_runtime::spawn_blocking(move || node_stops(&old)).await.unwrap_or(false) {
+            self.left_working.store(true, Ordering::SeqCst);
+            starts_again(handle);
+        }
         // What may still hold it is a command on its last steps, such as the mining that was just
-        // told to end. Should something keep it, the app starts again on the picked network,
-        // which is saved: the window closes and comes back, and the wallet asks for its password.
+        // told to end. Should something keep it, the app starts again the same way.
         if tokio::time::timeout(LEAVING_WAITS, is_gone).await.is_err() {
             warn!("The node that was left was still held after {LEAVING_WAITS:?}: the app starts again");
-            handle.restart();
+            starts_again(handle);
         }
         let stopped = started.elapsed();
         let app = tauri::async_runtime::spawn_blocking(move || Arc::new(App::start(dir, network))).await.map_err(text)?;
@@ -4026,7 +4339,10 @@ async fn newer_version(handle: &AppHandle) -> CommandResult<Option<tauri_plugin_
 /// Asks for a newer version, remembers the answer and tells the screens when it is news
 #[cfg(desktop)]
 async fn look_for_update(handle: &AppHandle) -> CommandResult<UpdateStatus> {
-    let found = newer_version(handle).await?.map(|update| update.version);
+    let found = newer_version(handle).await?.map(|update| Newer {
+        needed: behind_the_rules(&update.raw_json, &update.current_version),
+        version: update.version,
+    });
     // A whole new version brings its own screens
     let pack = match found {
         Some(_) => None,
@@ -4243,7 +4559,7 @@ async fn replace_with_newer(handle: &AppHandle, by_itself: bool) -> CommandResul
     if let Err(err) = update.install(file) {
         // With the node stopped this copy is of no use: open it again as it was
         #[cfg(windows)]
-        handle.restart();
+        starts_again(handle);
         #[cfg(not(windows))]
         return Err(format!("The update could not be put in place: {err}"));
     }
@@ -4251,7 +4567,7 @@ async fn replace_with_newer(handle: &AppHandle, by_itself: bool) -> CommandResul
     app.mining_goes_on_after_restart().await;
     // The wallet stops reading the chain, so that this run can end at once
     app.closing.store(true, Ordering::SeqCst);
-    handle.restart();
+    starts_again(handle);
 }
 
 #[cfg(not(desktop))]
@@ -4359,6 +4675,17 @@ fn network_to_run(named: Option<&str>, dir: &Path) -> NetworkType {
         _ if Settings::load(dir).test_network => NetworkType::Testnet,
         _ => NetworkType::Mainnet,
     }
+}
+
+/// Whether the computer opens the app when its user signs in. None where the app does not offer that.
+#[tauri::command]
+fn opens_with_computer() -> Option<bool> {
+    at_login::is_on()
+}
+
+#[tauri::command]
+fn set_opens_with_computer(on: bool) -> CommandResult<()> {
+    at_login::set(on)
 }
 
 #[tauri::command]
@@ -4589,6 +4916,8 @@ fn main() {
             screens_ready,
             check_for_update,
             set_check_updates,
+            opens_with_computer,
+            set_opens_with_computer,
             set_test_network,
             install_update,
             touched,
@@ -4601,15 +4930,23 @@ fn main() {
             if let RunEvent::Exit = event {
                 // Between two networks there is nothing to save or stop: the wallet was saved as
                 // the first was left
-                if let Some(app) = handle.state::<Running>().now() {
-                    app.save_at_closing();
-                    if !node_stops(&app) {
-                        // The node still works on its files: this process ends here, without the
-                        // steps of an ordinary end, which would take those files from under it
-                        #[cfg(target_os = "macos")]
-                        unsafe {
-                            libc::_exit(0)
+                let running = handle.state::<Running>();
+                let stopped = match running.now() {
+                    Some(app) => {
+                        app.save_at_closing();
+                        node_stops(&app)
+                    }
+                    None => !running.left_working.load(Ordering::SeqCst),
+                };
+                if !stopped {
+                    // The node still works on its files: this process ends here, without the
+                    // steps of an ordinary end, which would take those files from under it
+                    #[cfg(target_os = "macos")]
+                    {
+                        if STARTS_AGAIN.load(Ordering::SeqCst) {
+                            opens_anew();
                         }
+                        unsafe { libc::_exit(0) }
                     }
                 }
             }
@@ -4620,6 +4957,58 @@ fn main() {
 mod tests {
     use super::*;
     use std::{collections::HashSet, sync::atomic::AtomicU32};
+
+    /// A computer that went off under a mining with no end goes on with it when it is the computer
+    /// that opens the app, and an app somebody opens by hand does not mine, then or later
+    #[test]
+    fn a_mining_goes_on_when_the_computer_opens_the_app() {
+        let dir = std::env::temp_dir().join(format!("dahba-with-computer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (on, at_update) = (dir.join(MINING_ON_FILE), dir.join(MINING_GOES_ON_FILE));
+        let asked = |with_computer| mining_that_was_going_on(&dir, NetworkType::Simnet, with_computer);
+
+        // Opened by the computer: the mining goes on, once
+        std::fs::write(&on, "").unwrap();
+        assert!(matches!(asked(true), (true, None)) && !on.exists());
+        assert!(matches!(asked(true), (false, None)));
+        // Opened by hand: it does not, and neither does a later start by the computer
+        std::fs::write(&on, "").unwrap();
+        assert!(matches!(asked(false), (false, None)) && !on.exists());
+        assert!(matches!(asked(true), (false, None)));
+        // An app that starts again for a newer version goes on whoever opened it, and both notes go
+        std::fs::write(&on, "").unwrap();
+        std::fs::write(&at_update, "").unwrap();
+        assert!(matches!(asked(false), (true, None)) && !on.exists() && !at_update.exists());
+        // The addresses a wallet with a password left are carried from either note
+        let address = Wallet::new(&new_phrase(12).unwrap(), NetworkType::Simnet, State::default()).unwrap().reward_addresses().next();
+        std::fs::write(&on, format!("{address}\n")).unwrap();
+        assert!(matches!(asked(false), (false, None)), "addresses were carried into an app that does not mine");
+        std::fs::write(&on, format!("{address}\n")).unwrap();
+        assert!(matches!(asked(true), (true, Some(carried)) if carried.addresses == [address.clone()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app is behind the network's rules when the offer of a newer version names a first
+    /// version that follows them and the app is older than that, and in no other case
+    #[test]
+    fn an_app_older_than_the_rules_is_told_so() {
+        let offer = |from: &str| serde_json::json!({ "version": "0.3.1", "rules_from": from });
+        assert!(behind_the_rules(&offer("0.3.0"), "0.2.36"));
+        assert!(behind_the_rules(&offer("0.2.37"), "0.2.36"));
+        // By number, not by letter
+        assert!(behind_the_rules(&offer("0.2.100"), "0.2.36") && behind_the_rules(&offer("0.10.0"), "0.9.9"));
+        // The app is that version or a later one: the newer version is better, not needed
+        assert!(!behind_the_rules(&offer("0.2.36"), "0.2.36"));
+        assert!(!behind_the_rules(&offer("0.2.30"), "0.2.36") && !behind_the_rules(&offer("0.2.100"), "0.3.0"));
+        // An offer that does not say, or not in three numbers, asks nothing
+        assert!(!behind_the_rules(&serde_json::json!({ "version": "0.3.1" }), "0.2.36"));
+        for from in ["", "soon", "0.3", "0.3.0.1", "0.3.x", "-1.0.0"] {
+            assert!(!behind_the_rules(&offer(from), "0.2.36"), "{from:?}");
+        }
+        assert!(!behind_the_rules(&serde_json::json!({ "rules_from": 3 }), "0.2.36"));
+        assert!(!behind_the_rules(&offer("0.3.0"), "a build of today"));
+    }
 
     /// Work that is done in time is waited for; work that is not is left behind after the limit
     #[test]
@@ -4849,6 +5238,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(app.mine(0, |_| ()).await.err().as_deref(), Some(ALREADY_MINING));
+        // For a computer that goes off under this mining
+        assert!(dir.join(MINING_ON_FILE).exists(), "nothing says that this app mines with no end");
         // An app that starts again for a newer version while it mines like this leaves a note,
         // and the app that opens next says once that the mining is to go on
         assert!(!app.miner().await.resumes && !dir.join(MINING_GOES_ON_FILE).exists());
@@ -4900,6 +5291,7 @@ mod tests {
         // Stopped, it stops: at once, and for good
         app.stop_mining();
         let found = tokio::time::timeout(Duration::from_secs(2), mining).await.expect("mining stops when told").unwrap().unwrap();
+        assert!(!dir.join(MINING_ON_FILE).exists(), "a mining that was stopped would go on when the computer starts again");
         // An app that does not mine leaves no note. One that found a note says so until it mines
         // again or Stop is pressed.
         app.mining_goes_on_after_restart().await;
@@ -5254,10 +5646,10 @@ mod tests {
         assert!(note.lines().all(|line| kaspa_addresses::Address::try_from(line).is_ok()), "{:?}", note.lines().next());
         // A line that is no address of this network's is not taken
         std::fs::write(dir.join(MINING_GOES_ON_FILE), format!("not an address\n{note}")).unwrap();
-        let (resumes, carried) = mining_that_was_going_on(&dir, NetworkType::Simnet);
+        let (resumes, carried) = mining_that_was_going_on(&dir, NetworkType::Simnet, false);
         let carried = carried.expect("the note held addresses");
         assert!(resumes && carried.addresses.len() == REWARD_ADDRESSES_CARRIED && !dir.join(MINING_GOES_ON_FILE).exists());
-        assert!(matches!(mining_that_was_going_on(&dir, NetworkType::Simnet), (false, None)));
+        assert!(matches!(mining_that_was_going_on(&dir, NetworkType::Simnet, false), (false, None)));
 
         // The app that opens next: the wallet is shut. Without those addresses it cannot be mined for.
         app.lock().await;

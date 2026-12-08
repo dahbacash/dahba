@@ -3015,6 +3015,8 @@ function Spark({ values }: { values: number[] }) {
 
 /** How many blocks the network aims at each second */
 const BLOCKS_A_SECOND = 10;
+/** How many seconds of mining, and how many blocks found in them, before the estimate goes by the blocks found */
+const PACE_AFTER = 20;
 
 /** One mining from its start: when it began, when its newest figure came, and its hashrate summed, counted and at its best */
 type Run = { since: number; at: number; sum: number; count: number; best: number };
@@ -3081,6 +3083,7 @@ function Mining({
   miner,
   stats,
   rates,
+  finds,
   run,
   reward,
   price,
@@ -3096,6 +3099,8 @@ function Mining({
   miner: Miner | null;
   stats: MiningStats | null;
   rates: number[];
+  /** How many blocks it had found at each of those seconds */
+  finds: number[];
   /** The mining that is going on, or the last one */
   run: Run | null;
   /** What one block pays, and dollars for one coin: null where not known */
@@ -3115,13 +3120,21 @@ function Mining({
   const difficulty = (mining && stats ? stats.difficulty : null) ?? miner?.difficulty ?? null;
   // A card that was picked takes over some seconds into a mining: the mining's own figures say when
   const card = mining && stats && stats.card !== undefined ? stats.card : (miner?.card ?? null);
-  // The network's figure is taken over its last blocks, so right after a start it can be below this app's own
-  const share = hashing && stats && networkRate ? Math.min(100, (stats.hashrate / networkRate) * 100) : 0;
   const unit = ([figure, letter]: [string, string], of = "") => `${figure}${letter || of ? " " : ""}${letter}${of}`;
   // What this mining can expect: its part of the network's work, over the last minute so that the
   // figures stand still, is its part of the network's blocks
   const steady = hashing && rates.length > 0 ? rates.reduce((sum, each) => sum + each, 0) / rates.length : 0;
-  const found = networkRate ? Math.min(1, steady / networkRate) * BLOCKS_A_SECOND : 0;
+  // A mining that finds blocks all the time is measured by them: what it found over the last
+  // minute is what it can expect. Among few miners that is not its part of the network's work:
+  // a block then takes a moment to find, most of the time goes to handing it in and waiting for
+  // the next, and every miner's work comes to about the network's. A mining that finds a block
+  // now and then has too few to go by, and its part of the work is the better guess.
+  const seconds = finds.length - 1;
+  const lately = seconds > 0 ? finds[seconds] - finds[0] : 0;
+  const pace = hashing && seconds >= PACE_AFTER && lately >= PACE_AFTER ? Math.min(BLOCKS_A_SECOND, lately / seconds) : null;
+  const found = pace !== null ? pace : networkRate ? Math.min(1, steady / networkRate) * BLOCKS_A_SECOND : 0;
+  // The network's figure is taken over its last blocks, so right after a start it can be below this app's own
+  const share = pace !== null ? (pace / BLOCKS_A_SECOND) * 100 : hashing && stats && networkRate ? Math.min(100, (stats.hashrate / networkRate) * 100) : 0;
   // Coins, and what they come to in dollars where the coin has a price
   const worth = (coins: number | null) =>
     coins !== null && (
@@ -3424,6 +3437,20 @@ function Settings({ data, hasPassword, extras, update, syncing }: { data: Overvi
   const [missed, setMissed] = useState(0);
   const [miningKey, setMiningKey] = useState("");
   const [miningKeyError, setMiningKeyError] = useState("");
+  // Whether the computer opens the app at sign-in; null where the app does not offer that
+  const [opens, setOpens] = useState<boolean | null>(null);
+  const [opensError, setOpensError] = useState("");
+  useEffect(() => {
+    if (!__WEB__) api.opensWithComputer().then(setOpens, () => {});
+  }, []);
+  const switchOpens = (on: boolean) => {
+    setOpensError("");
+    setOpens(on);
+    api.setOpensWithComputer(on).catch((err) => {
+      setOpens(!on);
+      setOpensError(String(err));
+    });
+  };
   // Whoever opens Settings for an update finds it there: the app asks at once, as it does by
   // itself now and then, unless that is switched off
   const asks = !__WEB__ && update.status?.automatic === true;
@@ -3571,7 +3598,12 @@ function Settings({ data, hasPassword, extras, update, syncing }: { data: Overvi
               <div>
                 <div className="name">Updates</div>
                 <div className={`note ${update.failed ? "error" : ""}`}>
-                  {update.said || (update.status.available ? `Dahba ${update.status.available} is ready` : update.status.small ? "A small update is ready" : "")}
+                  {update.said ||
+                    (update.status.available
+                      ? `Dahba ${update.status.available} is ${update.status.needed ? "needed to keep going" : "ready"}`
+                      : update.status.small
+                        ? "A small update is ready"
+                        : "")}
                 </div>
               </div>
               {update.status.available || update.status.small ? (
@@ -3591,6 +3623,15 @@ function Settings({ data, hasPassword, extras, update, syncing }: { data: Overvi
               <Toggle on={update.status.automatic} onChange={update.setAutomatic} label="Update automatically" />
             </div>
           </>
+        )}
+        {opens !== null && (
+          <div className="item switched">
+            <div>
+              <Name info="Dahba opens when you sign in to this computer. Mining that was going on starts again by itself.">Open when the computer starts</Name>
+              <div className="note error">{opensError}</div>
+            </div>
+            <Toggle on={opens} onChange={switchOpens} label="Open when the computer starts" />
+          </div>
         )}
         {data.test_network !== undefined && (
           <div className="item switched">
@@ -3703,6 +3744,9 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
   const [miner, setMiner] = useState<Miner | null>(null);
   const [stats, setStats] = useState<MiningStats | null>(null);
   const [rates, setRates] = useState<number[]>([]);
+  // How many blocks the mining had found at each of those seconds, and one more: what it found between them is its pace
+  const [finds, setFinds] = useState<number[]>([]);
+  const foundNow = useRef(0);
   const [run, setRun] = useState<Run | null>(null);
   // A figure that arrives after the mining ended belongs to nothing
   const hashing = useRef(false);
@@ -3726,6 +3770,8 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
     setMiningError("");
     setStats(null);
     setRates([]);
+    setFinds([]);
+    foundNow.current = 0;
     setRun(null);
     setMining((now) => now ?? { done: 0, total: 0 });
   };
@@ -3776,7 +3822,10 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
     refresh();
     const stops = [
       listen("wallet-changed", refresh),
-      listen<Mining>("mining-progress", (event) => setMining((now) => now && event.payload)),
+      listen<Mining>("mining-progress", (event) => {
+        foundNow.current = event.payload.done;
+        setMining((now) => now && event.payload);
+      }),
       listen<number | null>("mining-ended", (event) => {
         if (!taken.current) return;
         if (event.payload !== null) setMined(event.payload);
@@ -3789,6 +3838,7 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
         endsIfQuiet(QUIET_MEANS_ENDED);
         setStats(event.payload);
         setRates((now) => [...now, event.payload.hashrate].slice(-RATES_KEPT));
+        setFinds((now) => [...now, foundNow.current].slice(-(RATES_KEPT + 1)));
         setRun((was) => {
           const [at, rate] = [Date.now(), event.payload.hashrate];
           return was ? { since: was.since, at, sum: was.sum + rate, count: was.count + 1, best: Math.max(was.best, rate) } : { since: at, at, sum: rate, count: 1, best: rate };
@@ -3810,6 +3860,8 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
     setMining({ done: 0, total: blocks });
     setStats(null);
     setRates([]);
+    setFinds([]);
+    foundNow.current = 0;
     setRun(null);
     hashing.current = true;
     api
@@ -3901,9 +3953,9 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
         <div className="spacer" />
         {(update.status?.available || update.status?.small) && (
           <>
-            <button className="nav update" disabled={update.installing} onClick={update.install}>
+            <button className={`nav update ${update.status?.needed && !update.installing ? "needed" : ""}`} disabled={update.installing} onClick={update.install}>
               <Icon name="update" />
-              {update.installing ? "Updating" : "Update now"}
+              {update.installing ? "Updating" : update.status?.needed ? "Update to keep going" : "Update now"}
             </button>
             <Bar active={update.installing} progress={update.progress} />
             {update.failed && <div className="note error">{update.said}</div>}
@@ -3963,6 +4015,7 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
             miner={miner}
             stats={stats}
             rates={rates}
+            finds={finds}
             run={run}
             reward={reward}
             price={dollars?.price ?? null}

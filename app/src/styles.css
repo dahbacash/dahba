@@ -178,6 +178,13 @@ h2 {
   color: var(--muted);
 }
 
+/* The longer words of an app that is behind the network's rules, on one line like every other */
+.nav.update.needed {
+  gap: 8px;
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+
 .sidebar .bar {
   margin: 0 10px;
 }

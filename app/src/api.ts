@@ -107,7 +107,8 @@ export type Balance = "public" | "private";
 /** `available` is the newer version of the app that can be installed, if there is one */
 /** `small`: newer screens for this version are on offer, taken in seconds and without a restart. */
 /** `installing`: one is being fetched and put in place, pressed for or taken by the app itself (a program before 0.2.30 does not say) */
-export type UpdateStatus = { available: string | null; small: boolean; automatic: boolean; installing?: boolean };
+/** `needed`: this version is behind the network's rules, and the newer one is what it takes to keep going */
+export type UpdateStatus = { available: string | null; small: boolean; automatic: boolean; installing?: boolean; needed?: boolean };
 export type UpdateProgress = { done: number; total: number | null };
 
 /** One token that trades in a market, and what the wallet holds of it. Amounts are whole tokens, as text. */
@@ -223,6 +224,9 @@ export const api = {
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   checkForUpdate: () => invoke<UpdateStatus>("check_for_update"),
   setCheckUpdates: (on: boolean) => invoke<void>("set_check_updates", { on }),
+  /** The desktop app only: whether the computer opens the app at sign-in, null where the app does not offer that */
+  opensWithComputer: () => invoke<boolean | null>("opens_with_computer"),
+  setOpensWithComputer: (on: boolean) => invoke<void>("set_opens_with_computer", { on }),
   /** Goes to the public test network, or back to the main one. The wallet starts again on it, so this only comes back when that failed. */
   setTestNetwork: (on: boolean) => invoke<void>("set_test_network", { on }),
   /** Fetches the newer version, installs it and reopens the app. Only comes back when that failed.

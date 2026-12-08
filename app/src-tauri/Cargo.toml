@@ -72,6 +72,11 @@ semver.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
+# The line in the user's part of the registry that opens the app at sign-in (`at_login`). In the
+# build already.
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+
 [dev-dependencies]
 # The test of a named node asks a second node, in its own process, what it holds
 kaspa-grpc-client.workspace = true

@@ -190,6 +190,7 @@ function price(payment: Payment) {
 }
 
 let checkUpdates = true;
+let opensWithComputer: boolean | null = query.has("starts") ? query.get("starts") === "on" : null;
 let testNetwork = false;
 
 mockWindows("main");
@@ -410,10 +411,21 @@ mockIPC(
         return;
       case "update_status":
       case "check_for_update":
-        // ?update=ready: a newer version is there
-        return { available: query.get("update") === "ready" ? "9.9.9" : null, small: false, automatic: checkUpdates };
+        // ?update=ready: a newer version is there. ?update=needed: and this one is behind the network's rules
+        return {
+          available: ["ready", "needed"].includes(query.get("update") ?? "") ? "9.9.9" : null,
+          small: false,
+          automatic: checkUpdates,
+          needed: query.get("update") === "needed",
+        };
       case "set_check_updates":
         checkUpdates = args.on as boolean;
+        return;
+      // ?starts=off or on: a computer whose app can be opened at sign-in
+      case "opens_with_computer":
+        return opensWithComputer;
+      case "set_opens_with_computer":
+        opensWithComputer = args.on as boolean;
         return;
       case "touched":
         return;
