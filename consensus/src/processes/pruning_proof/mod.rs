@@ -1,5 +1,7 @@
 mod apply;
 mod build;
+#[cfg(test)]
+mod size_tests;
 mod validate;
 
 use std::{
@@ -62,16 +64,30 @@ use super::window::WindowManager;
 
 /// Pruning proof manager internal errors
 #[derive(Error, Debug)]
-enum ProofInternalError {
+pub(crate) enum ProofInternalError {
     #[error("block at depth error: {0}")]
     BlockAtDepth(String),
 
     #[error("missing headers to build proof: {0}")]
     NotEnoughHeadersToBuildProof(String),
+
+    #[error("level {0} of the proof takes more than {1} headers")]
+    TooManyHeaders(BlockLevel, u64),
+
+    #[error("the node is closing")]
+    Closing,
 }
 
+/// The most headers one level of a pruning proof is built with. A level takes about 2M headers
+/// where the level above it is M deep, and more where many blocks are red. Where the level above
+/// is thinner than M the level reaches back to the first block, and on a network whose proof of
+/// work is far below 2^(256 - max_block_level) hashes a block that is level 0 with every block
+/// of the chain in it: a search over all of them holds a core for hours and takes memory without
+/// an end, for a proof no node can hold or send. Past this many headers the proof is not built.
+pub(crate) const MOST_HEADERS_OF_A_PROOF_LEVEL: u64 = 200_000;
+
 /// Pruning proof manager internal result
-type ProofInternalResult<T> = std::result::Result<T, ProofInternalError>;
+pub(crate) type ProofInternalResult<T> = std::result::Result<T, ProofInternalError>;
 
 struct CachedPruningPointData<T: ?Sized> {
     pruning_point: Hash,
@@ -109,6 +125,9 @@ pub struct PruningProofManager {
     parents_manager: DbParentsManager,
 
     cached_proof: Mutex<Option<CachedPruningPointData<PruningPointProof>>>,
+    /// The pruning point whose proof was found too large to build, and why (read and written
+    /// under the lock of `cached_proof`), so that it is not searched for again at every request
+    proof_not_built: Mutex<Option<(Hash, String)>>,
     cached_anticone: Mutex<Option<CachedPruningPointData<PruningPointTrustedData>>>,
 
     max_block_level: BlockLevel,
@@ -165,6 +184,7 @@ impl PruningProofManager {
             parents_manager,
 
             cached_proof: Mutex::new(None),
+            proof_not_built: Mutex::new(None),
             cached_anticone: Mutex::new(None),
 
             max_block_level,
@@ -373,22 +393,40 @@ impl PruningProofManager {
         }
     }
 
-    pub fn get_pruning_point_proof(&self) -> Arc<PruningPointProof> {
+    /// The proof of the current pruning point, built at the first call and kept. An error where
+    /// the proof is too large to build (see `MOST_HEADERS_OF_A_PROOF_LEVEL`), which is kept too,
+    /// or where the node is closing.
+    pub fn get_pruning_point_proof(&self) -> ConsensusResult<Arc<PruningPointProof>> {
         let pp = self.pruning_point_store.read().pruning_point().unwrap();
         let mut cache_lock = self.cached_proof.lock();
         if let Some(cache) = cache_lock.clone()
             && cache.pruning_point == pp
         {
-            return cache.data;
+            return Ok(cache.data);
         }
-        let proof = Arc::new(self.build_pruning_point_proof(pp));
+        if let Some((of, why)) = self.proof_not_built.lock().clone()
+            && of == pp
+        {
+            return Err(ConsensusError::ProofNotBuilt(why));
+        }
+        let proof = match self.build_pruning_point_proof(pp) {
+            Ok(proof) => Arc::new(proof),
+            Err(err) => {
+                let why = err.to_string();
+                if matches!(err, ProofInternalError::TooManyHeaders(..)) {
+                    info!("The pruning proof of {pp} is not built: {why}");
+                    self.proof_not_built.lock().replace((pp, why.clone()));
+                }
+                return Err(ConsensusError::ProofNotBuilt(why));
+            }
+        };
         info!(
             "Built headers proof with overall {} headers ({} unique)",
             proof.iter().map(|l| l.len()).sum::<usize>(),
             proof.iter().flatten().unique_by(|h| h.hash).count()
         );
         cache_lock.replace(CachedPruningPointData { pruning_point: pp, data: proof.clone() });
-        proof
+        Ok(proof)
     }
 
     pub fn get_pruning_point_anticone_and_trusted_data(&self) -> ConsensusResult<Arc<PruningPointTrustedData>> {

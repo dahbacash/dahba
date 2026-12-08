@@ -39,8 +39,10 @@ pub struct CompactGhostdagData {
 impl MemSizeEstimator for GhostdagData {
     fn estimate_mem_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>();
-        bytes += (self.mergeset_blues.len() + self.mergeset_reds.len()) * size_of::<Hash>();
-        bytes += self.blues_anticone_sizes.len() * size_of::<(Hash, KType)>();
+        // The room the lists hold, not the entries in them: a list with room for k + 1 blocks that
+        // names six takes the memory of k + 1
+        bytes += (self.mergeset_blues.capacity() + self.mergeset_reds.capacity()) * size_of::<Hash>();
+        bytes += self.blues_anticone_sizes.capacity() * size_of::<(Hash, KType)>();
         bytes
     }
 }
@@ -220,6 +222,13 @@ impl GhostdagData {
     pub fn finalize_score_and_work(&mut self, blue_score: u64, blue_work: BlueWorkType) {
         self.blue_score = blue_score;
         self.blue_work = blue_work;
+        // The lists were made with room for the most blocks a record can name (k + 1), and a record
+        // names a few. It is kept in the cache as it stands, so the room it does not use is given
+        // back here. Left as it was, a record took about 14 KB where the cache counted 500 bytes,
+        // and a cache with a budget of 80 MB held over 2 GB.
+        BlockHashes::make_mut(&mut self.mergeset_blues).shrink_to_fit();
+        BlockHashes::make_mut(&mut self.mergeset_reds).shrink_to_fit();
+        HashKTypeMap::make_mut(&mut self.blues_anticone_sizes).shrink_to_fit();
     }
 }
 pub trait GhostdagStoreReader {
@@ -566,5 +575,26 @@ mod tests {
 
         let expected = BlockHashSet::from_iter([1.into(), 4.into(), 2.into(), 5.into(), 3.into(), 6.into()]);
         assert_eq!(expected, data.unordered_mergeset().collect::<BlockHashSet>());
+    }
+
+    #[test]
+    fn a_finished_record_holds_no_room_it_does_not_use() {
+        // The main network's k: room for 125 blocks
+        let mut data = GhostdagData::new_with_selected_parent(1.into(), 124);
+        data.add_blue(2.into(), Default::default(), &Default::default());
+        data.add_red(3.into());
+        let before = data.estimate_mem_bytes();
+        assert!(before > 8000, "{before}");
+
+        data.finalize_score_and_work(2, Default::default());
+        assert!(data.mergeset_blues.capacity() <= 4, "{}", data.mergeset_blues.capacity());
+        assert!(data.mergeset_reds.capacity() <= 4, "{}", data.mergeset_reds.capacity());
+        assert!(data.blues_anticone_sizes.capacity() <= 7, "{}", data.blues_anticone_sizes.capacity());
+        assert!(data.estimate_mem_bytes() < 500, "{}", data.estimate_mem_bytes());
+
+        // What the record says is as it was
+        assert_eq!(*data.mergeset_blues, vec![Hash::from(1), 2.into()]);
+        assert_eq!(*data.mergeset_reds, vec![Hash::from(3)]);
+        assert_eq!(data.blues_anticone_sizes.len(), 2);
     }
 }

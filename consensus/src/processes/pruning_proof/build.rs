@@ -2,7 +2,7 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, VecDeque},
     ops::DerefMut,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 use itertools::Itertools;
@@ -31,7 +31,7 @@ use crate::{
     },
     processes::{
         ghostdag::{ordering::SortableBlock, protocol::GhostdagManager},
-        pruning_proof::{GhostdagReaderExt, ProofInternalError},
+        pruning_proof::{GhostdagReaderExt, MOST_HEADERS_OF_A_PROOF_LEVEL, ProofInternalError},
         reachability::inquirer as reachability,
         relations::RelationsStoreExtensions,
     },
@@ -146,7 +146,9 @@ impl PruningProofManager {
     /// collecting the headers in `future(root) ∩ past(tip)` for each level.
     /// Temporary stores are used during construction, and headers are shared (via arcs)
     /// across levels in the final proof.
-    pub(crate) fn build_pruning_point_proof(&self, pp: Hash) -> PruningPointProof {
+    ///
+    /// An error where a level takes more headers than a proof is built with, or the node is closing.
+    pub(crate) fn build_pruning_point_proof(&self, pp: Hash) -> ProofInternalResult<PruningPointProof> {
         let descriptor = self.pruning_point_store.read().pruning_proof_descriptor().optional().unwrap();
         if let Some(descriptor) = descriptor.as_ref() {
             // Use a locally built descriptor (when it matches the current pruning point) for fast reconstruction.
@@ -164,21 +166,26 @@ impl PruningProofManager {
             }
             false => {
                 // General case
-                self.calc_new_proof(pp, descriptor.as_deref())
+                self.calc_new_proof(pp, descriptor.as_deref())?
             }
         };
 
-        let proof = self.proof_from_descriptor(&new_descriptor);
+        let proof = self.proof_from_descriptor(&new_descriptor)?;
         self.pruning_point_store.write().set_pruning_proof_descriptor(new_descriptor).unwrap();
 
-        proof
+        Ok(proof)
     }
 
     /// Reconstructs the pruning proof described by `descriptor` by loading headers from storage
     /// and collecting, per level, the blocks in `future(root) ∩ past(tip)`.
     ///
     /// Uses a local header-arc cache to deduplicate headers shared across levels.
-    fn proof_from_descriptor(&self, descriptor: &PruningProofDescriptor) -> PruningPointProof {
+    fn proof_from_descriptor(&self, descriptor: &PruningProofDescriptor) -> ProofInternalResult<PruningPointProof> {
+        // A descriptor kept from before proofs had a largest size may describe a level that is not built
+        if let Some((level, _)) = descriptor.counts.iter().find_position(|&&count| count > MOST_HEADERS_OF_A_PROOF_LEVEL) {
+            return Err(ProofInternalError::TooManyHeaders(level as BlockLevel, MOST_HEADERS_OF_A_PROOF_LEVEL));
+        }
+
         // The pruning proof can contain many duplicate headers (across levels), so we use a local cache in order
         // to make sure we hold a single Arc per header
         let mut cache: BlockHashMap<Arc<Header>> = BlockHashMap::with_capacity(4 * self.pruning_proof_m as usize);
@@ -248,14 +255,18 @@ impl PruningProofManager {
                     headers.len(),
                     expected_count
                 );
-                headers.into()
+                Ok(headers.into())
             })
             .collect()
     }
 
     /// Computes level-proof contexts for all levels, processing levels from high to low to satisfy
     /// MLS inter-level constraints, and aggregates the results into a pruning-proof descriptor.
-    fn calc_new_proof(&self, pp: Hash, prev_descriptor: Option<&PruningProofDescriptor>) -> PruningProofDescriptor {
+    fn calc_new_proof(
+        &self,
+        pp: Hash,
+        prev_descriptor: Option<&PruningProofDescriptor>,
+    ) -> ProofInternalResult<PruningProofDescriptor> {
         let (_db_lifetime, temp_db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let pp_header = self.headers_store.get_header_with_block_level(pp).unwrap();
 
@@ -276,21 +287,24 @@ impl PruningProofManager {
                 None
             };
             level_proof_ctxs[level_idx] = Some(
-                self.calc_level_proof_context(
+                match self.calc_level_proof_context(
                     &pp_header,
                     level,
                     required_block,
                     prev_descriptor.as_ref().map(|d| d.tips[level_idx]),
                     prev_descriptor.as_ref().map(|d| d.roots[level_idx]),
                     temp_db.clone(),
-                )
-                .unwrap_or_else(|e| panic!("calc_level_proof_context failed for level {level}: {e}")),
+                ) {
+                    Ok(ctx) => ctx,
+                    Err(e @ (ProofInternalError::TooManyHeaders(..) | ProofInternalError::Closing)) => return Err(e),
+                    Err(e) => panic!("calc_level_proof_context failed for level {level}: {e}"),
+                },
             );
         }
 
         let (tips, roots, counts) = level_proof_ctxs.into_iter().map(Option::unwrap).map(|l| (l.tip, l.root, l.count)).multiunzip();
 
-        PruningProofDescriptor::new(pp, tips, roots, counts)
+        Ok(PruningProofDescriptor::new(pp, tips, roots, counts))
     }
 
     /// Computes a level-proof context by incrementally expanding the level relations subgraph and
@@ -417,6 +431,15 @@ impl PruningProofManager {
         while let Some(SortableBlock { hash: current, .. }) = queue.pop() {
             if !visited.insert(current) {
                 continue;
+            }
+
+            // The search has an end: see `MOST_HEADERS_OF_A_PROOF_LEVEL`. And a node that closes
+            // does not wait for it
+            if visited.len() as u64 > MOST_HEADERS_OF_A_PROOF_LEVEL {
+                return Err(ProofInternalError::TooManyHeaders(level, MOST_HEADERS_OF_A_PROOF_LEVEL));
+            }
+            if self.is_consensus_exiting.load(Ordering::Relaxed) {
+                return Err(ProofInternalError::Closing);
             }
 
             if let Some(prev_root) = prev_root {

@@ -299,7 +299,14 @@ impl PruningProcessor {
 
         info!("Header and Block pruning: preparing proof and anticone data...");
 
-        let proof = self.pruning_proof_manager.get_pruning_point_proof();
+        // Data is deleted only by what the proof keeps: without the proof nothing is deleted
+        let proof = match self.pruning_proof_manager.get_pruning_point_proof() {
+            Ok(proof) => proof,
+            Err(err) => {
+                warn!("Header and Block pruning: nothing is pruned ({err})");
+                return;
+            }
+        };
         let data = self
             .pruning_proof_manager
             .get_pruning_point_anticone_and_trusted_data()
@@ -678,7 +685,8 @@ impl PruningProcessor {
 
     fn assert_proof_rebuilding(&self, ref_proof: Arc<PruningPointProof>, new_pruning_point: Hash) {
         info!("Rebuilding the pruning proof after pruning data (sanity test)");
-        let built_proof = self.pruning_proof_manager.build_pruning_point_proof(new_pruning_point);
+        let built_proof =
+            self.pruning_proof_manager.build_pruning_point_proof(new_pruning_point).expect("sanity test: the proof was built before");
         if ref_proof.len() != built_proof.len() {
             panic!("Rebuilt proof does not match the original one ({} ref vs. {} rebuilt levels)", ref_proof.len(), built_proof.len());
         }

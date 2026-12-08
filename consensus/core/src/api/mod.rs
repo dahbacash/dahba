@@ -433,7 +433,8 @@ pub trait ConsensusApi: Send + Sync {
         unimplemented!()
     }
 
-    fn get_pruning_point_proof(&self) -> Arc<PruningPointProof> {
+    /// An error where the proof is too large to build, or the node is closing
+    fn get_pruning_point_proof(&self) -> ConsensusResult<Arc<PruningPointProof>> {
         unimplemented!()
     }
 

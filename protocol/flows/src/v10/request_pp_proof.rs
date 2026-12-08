@@ -41,7 +41,12 @@ impl RequestPruningPointProofFlow {
         loop {
             let (_, request_id) = dequeue_with_request_id!(self.incoming_route, Payload::RequestPruningPointProof)?;
             debug!("Got pruning point proof request");
-            let proof = self.ctx.consensus().unguarded_session().async_get_pruning_point_proof().await;
+            // A proof this node does not build (it is too large, or the node is closing) is not
+            // waited for by the peer: the flow ends with the reason, which the peer is told
+            let proof = match self.ctx.consensus().unguarded_session().async_get_pruning_point_proof().await {
+                Ok(proof) => proof,
+                Err(err) => return Err(ProtocolError::OtherOwned(format!("a pruning proof was asked for: {err}"))),
+            };
             if self.use_pruning_proof_chunks {
                 // Send levels from highest to lowest to allow on-the-fly proof validation in the future.
                 for (level, headers) in proof.iter().enumerate().rev() {

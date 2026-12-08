@@ -1423,7 +1423,7 @@ impl ConsensusApi for Consensus {
         Ok(self.services.dag_traversal_manager.anticone(hash, virtual_state.parents.iter().copied(), None)?)
     }
 
-    fn get_pruning_point_proof(&self) -> Arc<PruningPointProof> {
+    fn get_pruning_point_proof(&self) -> ConsensusResult<Arc<PruningPointProof>> {
         // PRUNE SAFETY: proof is cached before the prune op begins and the
         // pruning point cannot move during the prune so the cache remains valid
         self.services.pruning_proof_manager.get_pruning_point_proof()

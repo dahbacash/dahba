@@ -333,7 +333,7 @@ impl PruningProofManager {
 
         // Get the proof for the current consensus (the defender) and recreate the stores for it
         // This is expected to be fast because if a proof exists, it will be cached.
-        let defender_proof = self.get_pruning_point_proof();
+        let defender_proof = self.get_pruning_point_proof().map_err(|err| PruningImportError::OwnProofNotBuilt(err.to_string()))?;
         let defender = ProofContext::from_proof(self, &defender_proof, false)
             .expect("local")
             .continue_value()

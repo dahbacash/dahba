@@ -512,6 +512,10 @@ impl Node {
             // public test network is started over now and then, with a chain to fetch again. The
             // main network's chain is never thrown away without asking: the node stops instead.
             yes: !main,
+            // The node's caches at three tenths of their full size, as on the always-on nodes. At
+            // full size they come to several GB once they are filled, on a machine that the app
+            // shares with everything else its owner runs.
+            ram_scale: 0.3,
             ..Default::default()
         };
         // Windows' C runtime allows 8192 open files at most, and it stops the program on the spot

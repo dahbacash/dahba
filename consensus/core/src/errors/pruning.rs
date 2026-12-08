@@ -75,6 +75,9 @@ pub enum PruningImportError {
     #[error("process exit was initiated while validating pruning point proof")]
     PruningValidationInterrupted,
 
+    #[error("this node's own pruning proof, which the proof is held against, is not built: {0}")]
+    OwnProofNotBuilt(String),
+
     #[error("block {0} at level {1} has invalid proof of work for level")]
     ProofOfWorkFailed(Hash, BlockLevel),
 

@@ -358,7 +358,7 @@ impl ConsensusSessionOwned {
         self.clone().spawn_blocking(move |c| c.get_anticone(hash)).await
     }
 
-    pub async fn async_get_pruning_point_proof(&self) -> Arc<PruningPointProof> {
+    pub async fn async_get_pruning_point_proof(&self) -> ConsensusResult<Arc<PruningPointProof>> {
         self.clone().spawn_blocking(|c| c.get_pruning_point_proof()).await
     }
 
