@@ -7,6 +7,7 @@ pub use super::{
 };
 use crate::{
     BlockLevel, KType,
+    header::Header,
     constants::{BLOCK_VERSION, STORAGE_MASS_PARAMETER},
     mass::{BlockLaneLimits, BlockMassLimits, MassCofactors},
     network::{NetworkId, NetworkType},
@@ -263,6 +264,10 @@ pub struct OverrideParams {
 
     pub skip_proof_of_work: Option<bool>,
     pub max_block_level: Option<BlockLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_block_level_before: Option<BlockLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_levels_activation: Option<ForkActivation>,
     pub pruning_proof_m: Option<u64>,
 
     /// Blockrate-related params
@@ -302,6 +307,8 @@ impl From<Params> for OverrideParams {
             checkpoints: (!p.checkpoints.is_empty()).then(|| p.checkpoints.to_vec()),
             skip_proof_of_work: Some(p.skip_proof_of_work),
             max_block_level: Some(p.max_block_level),
+            max_block_level_before: (p.max_block_level_before != p.max_block_level).then_some(p.max_block_level_before),
+            more_levels_activation: (p.more_levels_activation != ForkActivation::always()).then_some(p.more_levels_activation),
             pruning_proof_m: Some(p.pruning_proof_m),
             blockrate: Some(p.blockrate),
             crescendo_activation: Some(p.crescendo_activation),
@@ -408,7 +415,24 @@ pub struct Params {
     /// set and no block named here, no proof is taken at all.
     pub checkpoints: &'static [kaspa_hashes::Hash],
     pub skip_proof_of_work: bool,
+    /// The figure a block's level is counted down from: the level is this less the bits of the
+    /// block's proof of work hash, so a block's lowest level is this less the bits of the target.
+    /// The pruning proof is built from the blocks of each level, and it is small only where every
+    /// level up to some height has blocks in plenty: the figure has to stand above the target's
+    /// bits, as 250 does on a young network.
     pub max_block_level: BlockLevel,
+    /// The figure of before `more_levels_activation`, for the blocks under it
+    pub max_block_level_before: BlockLevel,
+    /// From this DAA score on a block's level is counted from `max_block_level`, under it from
+    /// `max_block_level_before`. Always on a network that never had another figure.
+    ///
+    /// The main network began at 225, the figure of Kaspa's main network, whose target has some
+    /// 190 bits. Its own has 240: one block in a hundred thousand was above level 0, the proof had
+    /// to hold every header of the chain, and no node could take it. A block's level is not
+    /// written in its header, and its parents at each level follow from the levels of the blocks
+    /// before it: a node of an older build expects other parents from the second block on, and is
+    /// on a chain of its own from there.
+    pub more_levels_activation: ForkActivation,
     pub pruning_proof_m: u64,
 
     /// Blockrate-related params
@@ -422,7 +446,41 @@ pub struct Params {
     pub crescendo_activation: ForkActivation,
 }
 
+/// How a network counts the levels of its blocks (see `Params::more_levels_activation`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockLevels {
+    /// The figure levels are counted from, and the highest level there is
+    pub max_block_level: BlockLevel,
+    max_block_level_before: BlockLevel,
+    more_levels_activation: ForkActivation,
+}
+
+impl BlockLevels {
+    pub const fn new(max_block_level: BlockLevel, max_block_level_before: BlockLevel, more_levels_activation: ForkActivation) -> Self {
+        Self { max_block_level, max_block_level_before, more_levels_activation }
+    }
+
+    /// The same figure for every block
+    pub const fn always(max_block_level: BlockLevel) -> Self {
+        Self::new(max_block_level, max_block_level, ForkActivation::always())
+    }
+
+    /// The figure the level of this header's block is counted from. The first block stands at
+    /// every level, whatever the figure was when the network began.
+    pub fn counted_from(&self, header: &Header) -> BlockLevel {
+        if header.parents_by_level.is_empty() || self.more_levels_activation.is_active(header.daa_score) {
+            self.max_block_level
+        } else {
+            self.max_block_level_before
+        }
+    }
+}
+
 impl Params {
+    pub fn block_levels(&self) -> BlockLevels {
+        BlockLevels::new(self.max_block_level, self.max_block_level_before, self.more_levels_activation)
+    }
+
     /// Whether this network takes pruning proofs at all (see `launch_chain` and `checkpoints`)
     #[must_use]
     pub fn takes_pruning_proofs(&self) -> bool {
@@ -617,6 +675,12 @@ impl Params {
             skip_proof_of_work: overrides.skip_proof_of_work.unwrap_or(self.skip_proof_of_work),
 
             max_block_level: overrides.max_block_level.unwrap_or(self.max_block_level),
+            // A file that sets the figure alone sets it for every block, as it did before there were two
+            max_block_level_before: overrides
+                .max_block_level_before
+                .or(overrides.max_block_level.filter(|_| overrides.more_levels_activation.is_none()))
+                .unwrap_or(self.max_block_level_before),
+            more_levels_activation: overrides.more_levels_activation.unwrap_or(self.more_levels_activation),
 
             pruning_proof_m: overrides.pruning_proof_m.unwrap_or(self.pruning_proof_m),
 
@@ -683,6 +747,10 @@ pub const LOWER_REWARD_FROM: u64 = 2_060_000;
 
 /// The same for the test network, which goes first
 pub const TESTNET_LOWER_REWARD_FROM: u64 = 7_900;
+
+/// The DAA score from which a block of the main network has its level counted from 250 (see
+/// `Params::more_levels_activation`). The test networks count from 250 from their first block.
+pub const MORE_LEVELS_FROM: u64 = 3_000_000;
 
 /// The public key of the main network's fixed points. The secret one is held by one node of the
 /// team's and nowhere in this repository.
@@ -757,7 +825,10 @@ pub const MAINNET_PARAMS: Params = Params {
     launch_chain: LAUNCH_CHAIN,
     checkpoints: CHECKPOINTS,
     skip_proof_of_work: false,
-    max_block_level: 225,
+    // 250 from the switch on, the 225 the network began with under it
+    max_block_level: 250,
+    max_block_level_before: 225,
+    more_levels_activation: ForkActivation::new(MORE_LEVELS_FROM),
     pruning_proof_m: 1000,
 
     blockrate: BlockrateParams::new::<10>(),
@@ -810,6 +881,8 @@ pub const TESTNET_PARAMS: Params = Params {
     checkpoints: &[],
     skip_proof_of_work: false,
     max_block_level: 250,
+    max_block_level_before: 250,
+    more_levels_activation: ForkActivation::always(),
     pruning_proof_m: 1000,
 
     blockrate: BlockrateParams::new::<10>(),
@@ -860,6 +933,8 @@ pub const SIMNET_PARAMS: Params = Params {
     checkpoints: &[],
     skip_proof_of_work: true, // For simnet only, PoW can be simulated by default
     max_block_level: 250,
+    max_block_level_before: 250,
+    more_levels_activation: ForkActivation::always(),
     pruning_proof_m: PRUNING_PROOF_M,
 
     // For simnet, we deviate from default 10BPS configuration and allow at least 64 parents in order to support mempool benchmarks out of the box
@@ -909,6 +984,8 @@ pub const DEVNET_PARAMS: Params = Params {
     checkpoints: &[],
     skip_proof_of_work: false,
     max_block_level: 250,
+    max_block_level_before: 250,
+    more_levels_activation: ForkActivation::always(),
     pruning_proof_m: 1000,
 
     blockrate: BlockrateParams::new::<10>(),

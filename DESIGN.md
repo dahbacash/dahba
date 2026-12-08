@@ -1196,6 +1196,47 @@ What this gives, and what it does not:
   first block (`holds_the_chain_from` in the wallet crate, `own_node_is_whole`
   in the app), and where it does not, the wallet reads and pays through the
   network's always-on node for good, as it does while the app's node fetches.
+
+### The proof and the count of block levels
+
+A pruning proof is small because blocks stand at levels. A block's level is a
+figure (`Params::max_block_level`) less the bits of its proof of work hash, so
+half the blocks of one level reach the next, and the proof takes some two
+thousand headers of each level in place of the chain. That holds only where
+the figure stands above the bits of the target: every block then starts at a
+level well above 0, and the levels above it fill.
+
+The main network began with 225, the figure of Kaspa's main network, whose
+target has some 190 bits. Its own has 230 to 240. One block in thousands was
+above level 0, the levels above stayed all but empty, and the rule that ties
+each level to the one above it (a level's headers reach back to the block a
+thousand deep in the level above) took level 0 back to the first block: the
+proof was every header of the chain. No node could build it in the time a
+joining node waits, so no node could join through a proof at all.
+
+From DAA score 3,000,000 a block's level is counted from 250
+(`Params::more_levels_activation`, `MORE_LEVELS_FROM`), as on the test
+networks from their first block. Blocks under that score keep the level they
+had. What follows from it:
+
+- A level is not written in a header. A block names its parents at every level
+  it knows of, and those follow from the levels of the blocks before it
+  (`ParentsManager::calc_block_parents`). So the first blocks from the switch
+  on, whose parents are all under it, are the same under both counts, and
+  every block built on them differs: a node of an older build turns it down.
+  The change splits the network like any change of the rules, and a node that
+  was left behind starts over by itself once it runs the present build
+  (`consensus/src/consensus/other_rules.rs`).
+- The proof of a pruning point becomes small once the level above level 0 has
+  a thousand blocks from the switch on under that pruning point, which is as
+  soon as the pruning point has moved past the switch. Until then a proof is
+  refused as before (`MOST_HEADERS_OF_A_PROOF_LEVEL`).
+- In a proof every header's level is counted from the figure of its own
+  height (`PruningProofManager::level_of`), and the work a level stands for is
+  counted from 250 for all of them, which is never more than the work a block
+  of before the switch did to stand at that level.
+- A node that does not keep every block starts to prune at the same time: it
+  prunes with the proof in hand, and had none before.
   The always-on nodes read the chain from the first block and keep all of it.
 
 **What has to be done, and when.** Blocks are counted by blue score, which on

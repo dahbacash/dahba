@@ -149,7 +149,15 @@ impl PruningProofManager {
     ///
     /// An error where a level takes more headers than a proof is built with, or the node is closing.
     pub(crate) fn build_pruning_point_proof(&self, pp: Hash) -> ProofInternalResult<PruningPointProof> {
-        let descriptor = self.pruning_point_store.read().pruning_proof_descriptor().optional().unwrap();
+        // A descriptor of another number of levels was kept under another count of levels, and
+        // describes no proof of this one
+        let descriptor = self
+            .pruning_point_store
+            .read()
+            .pruning_proof_descriptor()
+            .optional()
+            .unwrap()
+            .filter(|descriptor| descriptor.tips.len() == self.max_block_level as usize + 1);
         if let Some(descriptor) = descriptor.as_ref() {
             // Use a locally built descriptor (when it matches the current pruning point) for fast reconstruction.
             // Otherwise, recalculate the descriptor to optimize proof size.

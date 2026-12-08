@@ -51,6 +51,9 @@ pub mod mining_tests;
 pub mod checkpoint_tests;
 
 #[cfg(test)]
+pub mod levels_tests;
+
+#[cfg(test)]
 pub mod daemon_integration_tests;
 
 #[cfg(test)]

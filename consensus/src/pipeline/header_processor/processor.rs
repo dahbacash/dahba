@@ -23,7 +23,7 @@ use crate::{
             statuses::{DbStatusesStore, StatusesStore, StatusesStoreBatchExtensions, StatusesStoreReader},
         },
     },
-    params::Params,
+    params::{BlockLevels, Params},
     pipeline::deps_manager::{BlockProcessingMessage, BlockTask, BlockTaskDependencyManager, TaskId},
     processes::{ghostdag::ordering::SortableBlock, reachability::inquirer as reachability, relations::RelationsStoreExtensions},
 };
@@ -109,6 +109,7 @@ pub struct HeaderProcessor {
     pub(super) skip_proof_of_work: bool,
     pub(super) launch_chain: &'static [Hash],
     pub(super) max_block_level: BlockLevel,
+    pub(super) block_levels: BlockLevels,
     pub(super) block_version: u16,
 
     // DB
@@ -197,6 +198,7 @@ impl HeaderProcessor {
             skip_proof_of_work: params.skip_proof_of_work,
             launch_chain: params.launch_chain,
             max_block_level: params.max_block_level,
+            block_levels: params.block_levels(),
             block_version: params.block_version(),
         }
     }

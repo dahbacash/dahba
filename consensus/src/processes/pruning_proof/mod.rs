@@ -1,6 +1,8 @@
 mod apply;
 mod build;
 #[cfg(test)]
+mod levels_tests;
+#[cfg(test)]
 mod size_tests;
 mod validate;
 
@@ -19,6 +21,7 @@ use rocksdb::WriteBatch;
 use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet, BlockLevel, HashMapCustomHasher, KType,
     blockhash::{self, BlockHashExtensions},
+    config::params::BlockLevels,
     errors::{
         consensus::{ConsensusError, ConsensusResult},
         pruning::{PruningImportError, PruningImportResult},
@@ -30,7 +33,7 @@ use kaspa_consensus_core::{
 use kaspa_core::info;
 use kaspa_database::prelude::StoreResultExt;
 use kaspa_hashes::Hash;
-use kaspa_pow::calc_block_level;
+use kaspa_pow::calc_block_level_check_pow;
 use thiserror::Error;
 
 use crate::{
@@ -130,7 +133,9 @@ pub struct PruningProofManager {
     proof_not_built: Mutex<Option<(Hash, String)>>,
     cached_anticone: Mutex<Option<CachedPruningPointData<PruningPointTrustedData>>>,
 
+    /// The highest level there is: a proof has a list of headers for each level up to it
     max_block_level: BlockLevel,
+    block_levels: BlockLevels,
     genesis_hash: Hash,
     pruning_proof_m: u64,
     anticone_finalization_depth: u64,
@@ -151,7 +156,7 @@ impl PruningProofManager {
         ghostdag_manager: DbGhostdagManager,
         traversal_manager: DbDagTraversalManager,
         window_manager: DbWindowManager,
-        max_block_level: BlockLevel,
+        block_levels: BlockLevels,
         genesis_hash: Hash,
         pruning_proof_m: u64,
         anticone_finalization_depth: u64,
@@ -187,7 +192,8 @@ impl PruningProofManager {
             proof_not_built: Mutex::new(None),
             cached_anticone: Mutex::new(None),
 
-            max_block_level,
+            max_block_level: block_levels.max_block_level,
+            block_levels,
             genesis_hash,
             pruning_proof_m,
             anticone_finalization_depth,
@@ -197,6 +203,17 @@ impl PruningProofManager {
 
             is_consensus_exiting,
         }
+    }
+
+    /// The level of this header's block, counted from the figure that holds at its height, and
+    /// whether its proof of work passes
+    pub(crate) fn level_of_checking_work(&self, header: &Header) -> (BlockLevel, bool) {
+        calc_block_level_check_pow(header, self.block_levels.counted_from(header))
+    }
+
+    /// The level of this header's block
+    pub(crate) fn level_of(&self, header: &Header) -> BlockLevel {
+        self.level_of_checking_work(header).0
     }
 
     pub fn import_pruning_points(&self, pruning_points: &[Arc<Header>]) -> PruningImportResult<()> {
@@ -224,7 +241,7 @@ impl PruningProofManager {
                 continue;
             }
 
-            let block_level = calc_block_level(header, self.max_block_level);
+            let block_level = self.level_of(header);
             self.headers_store.insert(header.hash, header.clone(), block_level).unwrap();
         }
 

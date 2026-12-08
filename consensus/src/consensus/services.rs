@@ -177,7 +177,7 @@ impl ConsensusServices {
             ghostdag_manager.clone(),
             dag_traversal_manager.clone(),
             window_manager.clone(),
-            params.max_block_level,
+            params.block_levels(),
             params.genesis.hash,
             params.pruning_proof_m,
             params.anticone_finalization_depth(),

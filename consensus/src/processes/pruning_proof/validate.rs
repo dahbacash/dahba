@@ -17,7 +17,6 @@ use kaspa_database::{
     utils::DbLifetime,
 };
 use kaspa_hashes::Hash;
-use kaspa_pow::{calc_block_level, calc_block_level_check_pow};
 use kaspa_utils::vec::VecExtensions;
 use parking_lot::RwLock;
 use rocksdb::WriteBatch;
@@ -165,7 +164,7 @@ impl ProofContext {
         }
 
         let proof_pp_header = proof[0].last().expect("checked if empty").clone();
-        let proof_pp_level = calc_block_level(&proof_pp_header, ppm.max_block_level);
+        let proof_pp_level = ppm.level_of(&proof_pp_header);
         let proof_pp = proof_pp_header.hash;
 
         //
@@ -189,7 +188,7 @@ impl ProofContext {
                 if header.parents_by_level.is_empty() && header.hash != ppm.genesis_hash {
                     return Err(PruningImportError::NonGenesisParentlessHeader(header.hash));
                 }
-                let (header_level, pow_passes) = calc_block_level_check_pow(header, ppm.max_block_level);
+                let (header_level, pow_passes) = ppm.level_of_checking_work(header);
                 if header_level < level {
                     return Err(PruningImportError::PruningProofWrongBlockLevel(header.hash, header_level, level));
                 }
