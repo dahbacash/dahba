@@ -5,6 +5,7 @@ use clap::{ArgMatches, FromArgMatches};
 use kaspa_miner::{Plugin, Worker, WorkerSpec};
 use log::{info, LevelFilter};
 use opencl3::device::{Device, CL_DEVICE_TYPE_ALL};
+use opencl3::error_codes::{ClError, CL_PLATFORM_NOT_FOUND_KHR, DLOPEN_RUNTIME_LOAD_FAILED};
 use opencl3::platform::{get_platforms, Platform};
 use opencl3::types::cl_device_id;
 use std::error::Error as StdError;
@@ -49,8 +50,16 @@ impl Plugin for OpenCLPlugin {
         let opts: OpenCLOpt = OpenCLOpt::from_arg_matches(matches)?;
 
         self._enabled = opts.opencl_enable;
+        // The OpenCL library is looked for now, when the miner runs. A computer without a graphics
+        // driver has none, and one with the library alone has no card to show: both in plain words
         let platforms = match get_platforms() {
-            Ok(p) => p,
+            Ok(p) if !p.is_empty() => p,
+            Ok(_) | Err(ClError(CL_PLATFORM_NOT_FOUND_KHR)) => {
+                return Err("OpenCL finds no graphics card: its driver is missing, or has no OpenCL part".into());
+            }
+            Err(ClError(DLOPEN_RUNTIME_LOAD_FAILED)) => {
+                return Err("no OpenCL library on this computer (OpenCL.dll on Windows, libOpenCL.so.1 on Linux): the graphics card's driver brings it".into());
+            }
             Err(e) => {
                 return Err(e.to_string().into());
             }

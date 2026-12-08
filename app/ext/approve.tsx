@@ -132,7 +132,7 @@ function TradeAsk({ trade, site }: { trade: Trade; site: string }) {
           <Row name="You get" value={quote && tokens(quote.tokens)} sub={least && quote ? `at least ${tokens(least)}` : undefined} />
           <Row name="Buy" value={quote && coins(quote.traded)} />
           <Row name="Trade fee" value={quote && coins(quote.market_fee)} />
-          {holding && <Row name="Kept with your tokens" value={holding} />}
+          {holding && <Row name="Refundable deposit" value={holding} />}
           <Row name="Network fee" value={quote && coins(quote.network_fee)} />
           <Row name="Total" value={quote && coins(quote.total)} sum />
         </div>
@@ -141,7 +141,7 @@ function TradeAsk({ trade, site }: { trade: Trade; site: string }) {
           <Row name="You sell" value={quote && tokens(quote.tokens)} />
           <Row name="Sale" value={quote && coins(quote.traded)} sub={least ? `at least ${coins(least)} after the fee` : undefined} />
           <Row name="Trade fee" value={quote && `−${coins(quote.market_fee)}`} />
-          {holding && <Row name="Back from your tokens" value={holding} />}
+          {holding && <Row name="Deposit refund" value={holding} />}
           <Row name="Network fee" value={quote && `−${coins(quote.network_fee)}`} />
           <Row name="You receive" value={quote && coins(quote.total)} sum />
         </div>
@@ -162,7 +162,7 @@ function LaunchAsk({ launch, site }: { launch: Launch; site: string }) {
         <Row name="Starting market cap" value={quote && coins(String(Number(quote.market_cap.toFixed(8))))} />
         <Row name="Kept in the market" value={quote && coins(quote.coins)} />
         {(first || (!quote && launch.amount)) && <Row name="Your first buy" value={first ? coins(first.coins) : undefined} sub={first ? `${pretty(first.tokens)} ${launch.ticker}` : undefined} />}
-        {first && first.under !== "0" && <Row name="Kept with your tokens" value={coins(first.under)} />}
+        {first && first.under !== "0" && <Row name="Refundable deposit" value={coins(first.under)} />}
         <Row name="Network fee" value={quote && coins(quote.network_fee)} />
         <Row name="Total" value={quote && coins(quote.total)} sum />
       </div>

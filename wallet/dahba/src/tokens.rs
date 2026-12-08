@@ -21,7 +21,7 @@ use crate::{
     keys::{KeyPath, Keys},
     market::Market,
     state::{Added, OwnedNote},
-    token::{Descriptor, TokenState, holding_spk, read_spend},
+    token::{Descriptor, TokenState, holding_spk, read_note, read_spend},
     tree::NoteTree,
 };
 use dahba_shielded::encoding::decode;
@@ -170,6 +170,46 @@ pub struct Tokens {
     /// The script of the address that launched a token into its market, by id, where the launch
     /// said it (see [`Descriptor::to_launch_payload`]): where the creator's part of the fees is paid
     pub creators: Added<HashMap<Hash, ScriptPublicKey>>,
+    /// The payments of tokens that came to the wallet with a note, oldest first, for a wallet that
+    /// keeps them (`keeps_noted`): the keeper of a token that stands for something kept elsewhere
+    /// reads there where to pay it out, and forgets each once it has ([`Wallet::forget_noted`])
+    pub noted: Added<Vec<Noted>>,
+    /// Every move of a token's market the wallet read off the chain, oldest first, for a wallet
+    /// that keeps them (`keeps_steps`): what a chart of the market is drawn from. Whoever draws it
+    /// takes them and has them forgotten ([`Wallet::forget_steps`]).
+    pub steps: Added<Vec<MarketStep>>,
+    /// Whether payments with a note are kept. Not for a wallet that is nobody's keeper: nothing
+    /// would ever take them off the list. Not saved; the keeper says so at every start.
+    #[serde(skip)]
+    pub keeps_noted: bool,
+    /// Whether the moves of markets are kept. Not saved, and for the same reason.
+    #[serde(skip)]
+    pub keeps_steps: bool,
+}
+
+/// One move of a token's market as the chain has it: a trade, a payout of its fees, or its
+/// keeper putting in or taking out
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarketStep {
+    pub transaction_id: TransactionId,
+    pub daa_score: u64,
+    /// The time of the block that took the transaction, in milliseconds since 1970
+    pub time: u64,
+    pub token: Hash,
+    /// The market before and after: the tokens it holds, the fees it owes, the coins it sits on
+    pub before: (i64, i64, u64),
+    pub after: (i64, i64, u64),
+}
+
+/// A payment of a token that came to the wallet with a note
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Noted {
+    pub transaction_id: TransactionId,
+    pub daa_score: u64,
+    pub token: Hash,
+    /// What came to the wallet, in the token's smallest unit
+    pub amount: u64,
+    pub note: Vec<u8>,
 }
 
 /// How one transaction changed what the wallet holds of each token: public, private, and whether
@@ -197,9 +237,10 @@ impl Moved {
 /// is then the holding it is said to be. `outputs` are their positions, in order. The last of the
 /// answer says whether the transaction is the token's launch.
 fn read_outputs(transaction: &RpcOptionalTransaction, id: Hash, outputs: &[usize]) -> Option<(Descriptor, Vec<TokenState>, bool)> {
-    // A launch says what it launches in its payload, and makes one holding out of coins alone
+    // A launch says what it launches in its payload, and makes its holdings out of coins alone: the
+    // supply, and the market of a token launched with one beside it
     let launch = transaction.payload.as_deref().and_then(Descriptor::from_marked_bytes).map(|descriptor| {
-        let states = vec![descriptor.launch_state()];
+        let states: Vec<TokenState> = descriptor.launch_states().into_iter().map(|(state, _)| state).collect();
         let spends_launch_coins = transaction.inputs.iter().any(|input| {
             input.previous_outpoint.as_ref().is_some_and(|outpoint| {
                 outpoint.transaction_id == Some(descriptor.launch_outpoint.transaction_id)
@@ -234,18 +275,28 @@ impl Tokens {
         transaction: &RpcOptionalTransaction,
         transaction_id: TransactionId,
         daa_score: u64,
+        time: u64,
         owners: &Owners,
         moved: &mut Moved,
     ) -> Option<Option<u32>> {
+        // The tokens the wallet itself pays in this transaction: what comes back of those is no payment to it
+        let mut pays: Vec<Hash> = Vec::new();
+        // The markets it spends, as they were
+        let mut markets: Vec<(Hash, TokenState, u64)> = Vec::new();
         if !self.holdings.is_empty() {
             for input in &transaction.inputs {
                 let outpoint = input.previous_outpoint.as_ref()?;
                 let outpoint = TransactionOutpoint::new(outpoint.transaction_id?, outpoint.index?);
-                if let Some(holding) = self.holdings.remove(&outpoint).filter(|holding| holding.path.is_some()) {
+                let Some(holding) = self.holdings.remove(&outpoint) else { continue };
+                if holding.path.is_some() {
                     moved.public(holding.token, holding.state.amount.saturating_neg());
+                    pays.push(holding.token);
+                } else if holding.state.is_market() {
+                    markets.push((holding.token, holding.state, holding.coins));
                 }
             }
         }
+        let note = transaction.payload.as_deref().and_then(read_note).filter(|_| self.keeps_noted);
 
         // The outputs the chain knows as a token's, by token and in their order
         let mut bound: Vec<(Hash, Vec<usize>)> = Vec::new();
@@ -263,6 +314,7 @@ impl Tokens {
         for (id, outputs) in bound {
             // A token under other rules than the wallet's, or a launch that does not say what it launches
             let Some((descriptor, states, launch)) = read_outputs(transaction, id, &outputs) else { continue };
+            let mut came = 0u64;
             for (index, state) in outputs.into_iter().zip(states) {
                 let path = owners.get(&state.owner).copied();
                 let market = descriptor.has_market() && state.is_market();
@@ -279,7 +331,12 @@ impl Tokens {
                 let outpoint = TransactionOutpoint::new(transaction_id, u32::try_from(index).ok()?);
                 self.known.entry(id).or_insert_with(|| descriptor.clone());
                 self.holdings.insert(outpoint, Holding { token: id, state, coins, daa_score, path });
+                if let (true, true, Some((_, was, on))) = (market, self.keeps_steps, markets.iter().find(|(token, ..)| *token == id)) {
+                    let (before, after) = ((was.amount, was.price, *on), (state.amount, state.price, coins));
+                    self.steps.push(MarketStep { transaction_id, daa_score, time, token: id, before, after });
+                }
                 if let Some(path) = path {
+                    came = came.saturating_add(u64::try_from(state.amount).unwrap_or(0));
                     moved.public(id, state.amount);
                     if launch {
                         moved.launched(id);
@@ -288,6 +345,12 @@ impl Tokens {
                         paid = paid.max(Some(path.index));
                     }
                 }
+            }
+            // A payment from somebody else that says something to whoever it pays
+            if let (Some(note), true, false) = (note, came > 0, pays.contains(&id))
+                && !self.noted.iter().any(|noted| noted.transaction_id == transaction_id && noted.token == id)
+            {
+                self.noted.push(Noted { transaction_id, daa_score, token: id, amount: came, note: note.to_vec() });
             }
         }
         Some(paid)
@@ -435,6 +498,43 @@ impl Wallet {
     /// Whether an owner a holding names is one of this wallet's addresses
     pub fn is_own(&self, owner: &[u8; 32]) -> bool {
         self.owners.contains_key(owner)
+    }
+
+    /// Keeps the payments of tokens that come to the wallet with a note from here on
+    /// ([`Wallet::noted`]). For the keeper of a token alone, which takes each off the list once it
+    /// has done what the note asks: said again at every start, before the chain is read.
+    pub fn keep_noted(&mut self) {
+        self.keeps.0 = true;
+        self.state.tokens.keeps_noted = true;
+    }
+
+    /// The payments of tokens that came to the wallet with a note and were not forgotten yet,
+    /// oldest first
+    pub fn noted(&self) -> &[Noted] {
+        &self.state.tokens.noted
+    }
+
+    /// Keeps every move of a market the wallet reads off the chain from here on
+    pub fn keep_steps(&mut self) {
+        self.keeps.1 = true;
+        self.state.tokens.keeps_steps = true;
+    }
+
+    /// The moves of markets that were kept and not yet forgotten, oldest first
+    pub fn steps(&self) -> &[MarketStep] {
+        &self.state.tokens.steps
+    }
+
+    /// Forgets the oldest `count` of the moves that were kept: whoever draws from them has them
+    pub fn forget_steps(&mut self, count: usize) {
+        let steps = &mut self.state.tokens.steps;
+        let count = count.min(steps.len());
+        steps.drain(..count);
+    }
+
+    /// Takes the payment of `token` in `transaction_id` off the list of those that came with a note
+    pub fn forget_noted(&mut self, transaction_id: TransactionId, token: Hash) {
+        self.state.tokens.noted.retain(|noted| noted.transaction_id != transaction_id || noted.token != token);
     }
 
     /// The script of the address that launched a token into its market, where the wallet knows it:

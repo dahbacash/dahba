@@ -436,6 +436,23 @@ impl ConsensusSessionOwned {
         self.clone().spawn_blocking(move |c| c.get_shielded_tip(block)).await
     }
 
+    pub async fn async_get_wallet_chain(&self, low: Hash, min_confirmation_count: Option<u64>) -> ConsensusResult<(bool, Vec<u8>, u64)> {
+        self.clone().spawn_blocking(move |c| c.get_wallet_chain(low, min_confirmation_count)).await
+    }
+
+    pub async fn async_get_wallet_skip(
+        &self,
+        low: Hash,
+        min_confirmation_count: Option<u64>,
+        short: bool,
+    ) -> ConsensusResult<(bool, Vec<u8>)> {
+        self.clone().spawn_blocking(move |c| c.get_wallet_skip(low, min_confirmation_count, short)).await
+    }
+
+    pub async fn async_keep_wallet_tree_level(&self) -> ConsensusResult<Option<bool>> {
+        self.clone().spawn_blocking(|c| c.keep_wallet_tree_level()).await
+    }
+
     pub async fn async_get_seq_commit_lane_proof(&self, block_hash: Hash, lane_key: Hash) -> ConsensusResult<SeqCommitLaneProof> {
         self.clone().spawn_blocking(move |c| c.get_seq_commit_lane_proof(block_hash, lane_key)).await
     }

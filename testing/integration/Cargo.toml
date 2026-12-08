@@ -71,6 +71,8 @@ workflow-perf-monitor.workspace = true
 [dev-dependencies]
 dahba-shielded.workspace = true
 dahba-wallet.workspace = true
+dahba-keeper.workspace = true
+dahba-placer.workspace = true
 criterion.workspace = true
 rand = { workspace = true, features = ["small_rng"] }
 tokio = { workspace = true, features = ["rt", "macros", "process", "net", "io-util"] }

@@ -1,5 +1,6 @@
 # The Windows side of run.sh: runs one phase of wallet.js in the test build of the app, on the
-# local test network, in a data folder of its own.
+# local test network (or, with E2E_NETWORK=settings, the one its settings name), in a data folder
+# of its own.
 #   run.ps1 <dahba.exe built with --features e2e> <phase> <data folder> <report file> ['<expect json>']
 # Ends with exit code 0 only when the report closes with "DONE all passed".
 param(
@@ -11,6 +12,10 @@ param(
 )
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+# Combining by itself is on in a new folder, and pays fees whenever it likes: the phases count on
+# balances to the last coin, so a folder that says nothing of it starts with it switched off
+$settings = Join-Path $Dir "settings.json"
+if (-not (Test-Path $settings)) { [IO.File]::WriteAllText($settings, '{"combine_by_itself":false}') }
 $script = Join-Path (Split-Path $Dir -Parent) "e2e-$Phase.js"
 $head = "const PHASE = `"$Phase`"; const EXPECT = $Expect;"
 $body = Get-Content -Raw (Join-Path $PSScriptRoot "wallet.js")
@@ -18,7 +23,9 @@ $body = Get-Content -Raw (Join-Path $PSScriptRoot "wallet.js")
 Remove-Item -Force -ErrorAction SilentlyContinue $Out
 
 $env:DAHBA_APP_DIR = $Dir
-$env:DAHBA_NETWORK = "test"
+# E2E_NETWORK=settings starts the app on the network its settings name (in a new folder: the main
+# one), for the phase "network": put a peer.txt and a peer-testnet.txt into the data folder first
+if ($env:E2E_NETWORK -eq "settings") { Remove-Item Env:DAHBA_NETWORK -ErrorAction SilentlyContinue } else { $env:DAHBA_NETWORK = "test" }
 $env:DAHBA_E2E_SCRIPT = $script
 $env:DAHBA_E2E_OUT = $Out
 # What the app writes to its two output streams is kept: a build for Windows has no terminal, and

@@ -184,6 +184,8 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let cli = Cli::parse();
     kaspa_stratum_bridge::set_mine_when_not_synced(cli.mine_when_not_synced);
+    // Before anything is written to the bridge's folder (the log file is the first)
+    let folder_moved = app_dirs::keep_the_folder_of_earlier_versions();
 
     // Single-config model: default to `config.yaml` for both mainnet and testnet runs.
     // `--testnet` affects the network behavior, but does not imply a different config file.
@@ -228,6 +230,9 @@ async fn main() -> Result<(), anyhow::Error> {
     static FILE_GUARD: std::sync::OnceLock<tracing_appender::non_blocking::WorkerGuard> = std::sync::OnceLock::new();
     if let Some(guard) = tracing_setup::init_tracing(&config, filter, node_mode == NodeMode::Inprocess) {
         let _ = FILE_GUARD.set(guard);
+    }
+    if let Some(folder_moved) = folder_moved {
+        tracing::info!("{folder_moved}");
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

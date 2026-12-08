@@ -519,3 +519,80 @@ fn verification_cost() {
         );
     }
 }
+
+/// Notes read many at a time (`scan`) are the ones each key reads one by one, whatever key they
+/// were sent to and wherever they are among the outputs of others
+#[test]
+fn notes_are_found_many_at_a_time() {
+    use crate::{
+        reward::{reward_note, reward_script},
+        scan,
+    };
+    use kaspa_hashes::Hash;
+    use orchard::{
+        note::ExtractedNoteCommitment,
+        note_encryption::{IronwoodDomain, IronwoodNoteEncryption},
+    };
+    use zcash_note_encryption::Domain;
+
+    let (_, ours) = full_viewing_key(1);
+    let (_, theirs) = full_viewing_key(2);
+    // Who each output pays: this wallet at an address it gave out, this wallet's own change, and
+    // somebody else
+    let paid = [
+        theirs.address_at(0u32, Scope::External),
+        ours.address_at(5u32, Scope::External),
+        theirs.address_at(1u32, Scope::External),
+        ours.address_at(0u32, Scope::Internal),
+        theirs.address_at(0u32, Scope::Internal),
+        ours.address_at(0u32, Scope::External),
+    ];
+    // Of each output: nullifier, note commitment, ephemeral key, the start of the ciphertext
+    let parts: Vec<([u8; 32], [u8; 32], [u8; 32], [u8; scan::NOTE_SIZE])> = paid
+        .iter()
+        .enumerate()
+        .map(|(index, address)| {
+            // A note as the pool makes them, bound to a nullifier as an action's is
+            let note =
+                reward_note(Hash::from_u64_word(9), index as u32, reward_script(address).script(), 1000 + index as u64).unwrap();
+            let sealed = IronwoodNoteEncryption::new(None, note, [0; 512]);
+            let ciphertext = sealed.encrypt_note_plaintext();
+            (
+                note.rho().to_bytes(),
+                ExtractedNoteCommitment::from(note.commitment()).to_bytes(),
+                IronwoodDomain::epk_bytes(sealed.epk()).0,
+                ciphertext.0[..scan::NOTE_SIZE].try_into().unwrap(),
+            )
+        })
+        .collect();
+    let outputs: Vec<scan::Output> =
+        parts.iter().map(|(nullifier, cmx, epk, note)| scan::output(nullifier, cmx, epk, note).unwrap()).collect();
+
+    let keys = [ours.to_ivk(Scope::External), ours.to_ivk(Scope::Internal)];
+    let found = scan::read(&keys, &outputs);
+    assert_eq!(found.len(), outputs.len());
+    for (index, found) in found.iter().enumerate() {
+        match found {
+            Some((note, address)) => {
+                assert!([1, 3, 5].contains(&index), "output {index} is somebody else's");
+                assert_eq!(*address, paid[index]);
+                assert_eq!(note.value().inner(), 1000 + index as u64);
+                assert_eq!(ExtractedNoteCommitment::from(note.commitment()).to_bytes(), parts[index].1);
+            }
+            None => assert!([0, 2, 4].contains(&index), "output {index} is this wallet's"),
+        }
+    }
+    // One key reads what was sent to it and not the wallet's other notes
+    let received = scan::read(&keys[..1], &outputs);
+    assert_eq!(received.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, false, false, false, true]);
+    let change = scan::read(&keys[1..], &outputs);
+    assert_eq!(change.iter().map(Option::is_some).collect::<Vec<_>>(), [false, false, false, true, false, false]);
+    assert!(scan::read(&[], &outputs).iter().all(Option::is_none));
+    assert!(scan::read(&keys, &[]).is_empty());
+    // A note whose commitment is another's is nobody's
+    let wrong = scan::output(&parts[1].0, &parts[0].1, &parts[1].2, &parts[1].3).unwrap();
+    assert!(scan::read(&keys, &[wrong])[0].is_none());
+    // Bytes that are no nullifier or no commitment are no output
+    assert!(scan::output(&[0xff; 32], &parts[1].1, &parts[1].2, &parts[1].3).is_none());
+    assert!(scan::output(&parts[1].0, &[0xff; 32], &parts[1].2, &parts[1].3).is_none());
+}

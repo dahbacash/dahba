@@ -23,6 +23,7 @@ bincode.workspace = true
 dahba-wallet.workspace = true
 futures.workspace = true
 js-sys.workspace = true
+kaspa-addresses.workspace = true
 kaspa-consensus-core.workspace = true
 kaspa-hashes.workspace = true
 kaspa-notify.workspace = true

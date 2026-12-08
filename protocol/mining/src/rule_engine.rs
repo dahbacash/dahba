@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,6 +28,21 @@ use crate::rules::{ExtraData, mining_rule::MiningRule, sync_rate_rule::SyncRateR
 
 const RULE_ENGINE: &str = "mining-rule-engine";
 pub const SNAPSHOT_INTERVAL: u64 = 10;
+/// How far behind a node may know itself to be, in milliseconds, and still hand out blocks to mine
+/// and call itself synced
+pub const BEHIND: u64 = 30_000;
+
+/// Whether a node knows that it is behind the network: it has been taking a longer chain from a peer
+/// for more than [`BEHIND`] (`catching_up_since`, in Unix milliseconds, 0 for not at all), or it has
+/// headers that are more than [`BEHIND`] worth of blocks past the block it has validated up to.
+///
+/// The age of the newest block says nothing here, and is not asked: when nobody mines for a while
+/// every node's newest block is old, and a node that then refused to mine would keep the network
+/// stopped. This asks only for what shows that others are ahead.
+pub fn knows_it_is_behind(catching_up_since: u64, now: u64, headers_ahead: u64, blocks_per_second: u64) -> bool {
+    let catching_up = catching_up_since != 0 && now.saturating_sub(catching_up_since) > BEHIND;
+    catching_up || headers_ahead > (BEHIND / 1000).saturating_mul(blocks_per_second)
+}
 
 #[derive(Clone)]
 pub struct MiningRuleEngine {
@@ -37,6 +55,11 @@ pub struct MiningRuleEngine {
     hub: Hub,
     mining_rules: Arc<MiningRules>,
     rules: Vec<Arc<dyn MiningRule>>,
+    /// When the node began to take a longer chain from a peer (Unix milliseconds), 0 while it does not
+    catching_up_since: Arc<AtomicU64>,
+    /// By how many blocks the newest header the node knows is past the block it has validated up
+    /// to, as of the last look (every [`SNAPSHOT_INTERVAL`] seconds)
+    headers_ahead: Arc<AtomicU64>,
 }
 
 impl MiningRuleEngine {
@@ -64,6 +87,16 @@ impl MiningRuleEngine {
 
             if elapsed_time.as_secs() > 0 {
                 let session = self.consensus_manager.consensus().unguarded_session();
+
+                // How far the headers are ahead of what is validated. On a node that keeps up the two
+                // are the same block or neighbors
+                let sink = session.async_get_sink_daa_score_timestamp().await;
+                let newest_header = session.async_get_headers_selected_tip().await;
+                let ahead = match session.async_get_header(newest_header).await {
+                    Ok(header) => header.daa_score.saturating_sub(sink.daa_score),
+                    Err(_) => 0,
+                };
+                self.headers_ahead.store(ahead, Ordering::Relaxed);
 
                 let finality_point = session.async_finality_point().await;
                 let finality_point_timestamp = session.async_get_header(finality_point).await.unwrap().timestamp;
@@ -100,7 +133,18 @@ impl MiningRuleEngine {
         let use_sync_rate_rule = Arc::new(AtomicBool::new(false));
         let rules: Vec<Arc<dyn MiningRule + 'static>> = vec![Arc::new(SyncRateRule::new(use_sync_rate_rule.clone()))];
 
-        Self { consensus_manager, config, processing_counters, tick_service, hub, use_sync_rate_rule, mining_rules, rules }
+        Self {
+            consensus_manager,
+            config,
+            processing_counters,
+            tick_service,
+            hub,
+            use_sync_rate_rule,
+            mining_rules,
+            rules,
+            catching_up_since: Default::default(),
+            headers_ahead: Default::default(),
+        }
     }
 
     pub fn should_mine(&self, sink_daa_score_timestamp: DaaScoreTimestamp) -> bool {
@@ -111,6 +155,24 @@ impl MiningRuleEngine {
         let is_nearly_synced = self.is_nearly_synced(sink_daa_score_timestamp);
 
         is_nearly_synced || self.use_sync_rate_rule.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Where the flows write down when the node began to take a longer chain from a peer (Unix
+    /// milliseconds), and 0 when it is done
+    pub fn catching_up_since(&self) -> Arc<AtomicU64> {
+        self.catching_up_since.clone()
+    }
+
+    /// Whether the node knows that it is behind the network (see [`knows_it_is_behind`]). Such a
+    /// node hands out no blocks to mine and does not call itself synced, whatever the age of its
+    /// newest block: a block mined on what it has would stand beside the network's chain
+    pub fn knows_it_is_behind(&self) -> bool {
+        knows_it_is_behind(
+            self.catching_up_since.load(Ordering::Relaxed),
+            unix_now(),
+            self.headers_ahead.load(Ordering::Relaxed),
+            self.config.bps(),
+        )
     }
 
     /// In non-mining contexts, we consider the node synced if the sink is recent and it is connected
@@ -161,5 +223,26 @@ impl AsyncService for MiningRuleEngine {
             trace!("{} stopped", RULE_ENGINE);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_knows_it_is_behind_by_what_others_have() {
+        let now = 1_000_000_000;
+        // Keeping up: no longer chain being taken, headers and blocks level
+        assert!(!knows_it_is_behind(0, now, 0, 10));
+        assert!(!knows_it_is_behind(0, now, 300, 10));
+        // A short catching up is what every node does all day
+        assert!(!knows_it_is_behind(now - BEHIND, now, 0, 10));
+        // A long one: the peer's chain is longer and this node is not on it yet
+        assert!(knows_it_is_behind(now - BEHIND - 1, now, 0, 10));
+        // Headers far past what is validated: the node is short of processor, not of blocks
+        assert!(knows_it_is_behind(0, now, 301, 10));
+        // A clock that went back does not make a node behind
+        assert!(!knows_it_is_behind(now + 5_000, now, 0, 10));
     }
 }

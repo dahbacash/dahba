@@ -19,6 +19,8 @@ orchard = { version = "0.16", default-features = false, features = ["circuit", "
 # orchard 0.16 is on rand 0.10; the rest of the workspace is on rand 0.8.
 rand = { version = "0.10", default-features = false, features = ["std", "sys_rng"] }
 thiserror.workspace = true
+# The one orchard reads notes with: for reading many at a time (`scan`)
+zcash_note_encryption = "0.5.1"
 zip32 = "0.3"
 
 # Proofs are made on every processor core wherever there are threads: everywhere but in a

@@ -11,6 +11,10 @@ pub struct PeerProperties {
     pub disable_relay_tx: bool,
     pub subnetwork_id: Option<SubnetworkId>,
     pub time_offset: i64,
+    /// The address that stands in for the peer's Tor onion service, if it told of one
+    /// (`kaspa_utils::onion`). It is the peer's word: only a connection made to that address
+    /// shows that the service is the peer's.
+    pub onion: Option<std::net::IpAddr>,
 }
 
 #[derive(Debug)]

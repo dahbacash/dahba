@@ -234,15 +234,46 @@ instead.
   nothing has to be installed. Its files are under the node's data folder.
   `--proxy=IP[:PORT]` uses a SOCKS5 proxy instead, such as a Tor that already
   runs on the machine.
-- **A hidden node only connects out.** Its peers are still plain addresses on
-  the open internet; Tor carries each connection and lets it out through one of
-  its exits. The node opens no port, takes no connections, tells its peers no
-  address of its own and asks the router for nothing. Its own machine looks no
+- **A hidden node shows no address.** To a peer on the open internet Tor
+  carries the connection and lets it out through one of its exits. The node
+  opens no port to the outside, tells its peers no address of the machine and
+  asks the router for nothing. Its own machine looks no
   name up either: the network's seed names are asked through Tor, where the
   relay the question leaves through does the lookup (`Outbound::lookup`).
   Through a plain proxy (`--proxy`) no seed name is asked, and peers come from
   `--addpeer` or `--connect` and from what those peers tell it. If Tor cannot
   be started the node stops rather than connect in the open.
+- **Hidden nodes take connections through Tor.** A node with `--tor` runs a
+  Tor onion service inside its own Tor (`--no-onion` turns it off). Whoever
+  knows the service's key reaches the node through Tor, and neither side
+  learns where the other is. What arrives is handed to a server of the node
+  that listens on this machine alone, on a free port. The key is kept in
+  Tor's files, so a node has the same onion name each time it starts. Only
+  the network's port is answered, and at most 64 connections are carried at
+  once before the node has looked at them.
+- **Onion peers in the books.** Such a peer has no IP address. It is kept
+  under an address that stands in for it: `fd87:d87e:eb43::/48` (the range
+  Bitcoin used for the same) and the first ten bytes of its key
+  (`kaspa_utils::onion`). The range is private by its number, so it is never
+  anybody's address on the internet. The key is kept beside it, on disk too
+  (`OnionKeys` in the node's database). Over the wire goes the key, never the
+  stand-in: a node tells its own in its version message
+  (`VersionMessage.onion`) and passes on the ones it knows in a list of their
+  own (`AddressesMessage.onionList`). Both are added fields, so a node of an
+  older version reads past them and the protocol version is the same. A peer
+  can also be named by its onion name: `--addpeer=<56 letters>.onion`.
+- **Who connects to onion peers.** A node behind Tor (or behind a proxy,
+  which is taken to be a Tor) does. A node on the open internet keeps their
+  keys to pass on and connects to none, so the always-on nodes are where
+  hidden nodes learn of each other. The limits: a hidden node takes 8 peers
+  through its service, gives at most half of its outgoing connections to
+  onion peers (the rest stays for open nodes, which are many times faster),
+  and keeps at most 1,024 onion peers in its book of 4,096. When that part is
+  full a peer it never reached makes room: keys cost nothing to make up. Two
+  hidden nodes that connect to each other at once keep one connection, the
+  one made by the node with the lower id. A chain to fetch is left to an open
+  node while one is connected, for up to a minute: through an onion service
+  it comes several times slower.
 - **Finding the network.** A node that is given no peer asks for the seed
   names in the code (`dns_seeders`; the main network's is `seed.dahba.cash`)
   when it starts and whenever it is short of peers, and connects to the
@@ -266,14 +297,30 @@ seconds to open another. The chain is built for five seconds of network delay
 (`NETWORK_DELAY_BOUND`), so a block found behind Tor arrives well in time to be
 paid. A whole network of nodes talking over Tor has not been measured.
 
+Onion peers, tried on the test network on December 6, 2026 with three hidden
+nodes on one computer, each with a Tor of its own, and the network's server: a node
+has its onion name 3 to 9 seconds after it starts and is reached by it some 10
+seconds later. A new node that was told nothing got the others' keys from the
+server and connected to them. A node whose only peer was an onion peer fetched
+the chain of 6,200 blocks through it in 47 seconds (18 from the server through
+an exit) and had each new block about 1.5 seconds after that peer; with the
+server connected as well, all three had a block within 50 ms of each other.
+After a restart each node had the same name and found the others from its own
+book. Not tried: many nodes, other machines, a day of ten blocks a second.
+
 What it does not do:
 
 - **Fewer paths.** About a third of Tor's exits carry connections to port
   26111 (Bitcoin's port is carried by two thirds), so a hidden node has fewer
   to choose from.
-- **Someone has to be open.** Hidden nodes cannot connect to each other. The
-  network needs nodes that take connections, and those show their address.
-  Peers as Tor onion addresses would lift that, and are not built.
+- **Someone has to be open at the start.** A new node finds the network
+  through the seed name, which leads to nodes that show their address. Hidden
+  nodes that know each other stay connected without them, and a node that
+  kept its book finds them again, but a node with an empty book and no open
+  node to ask finds nobody unless it is given an onion name.
+- **An onion name is a lasting name.** It says nothing of where a node is,
+  but it is the same from start to start, so a peer can tell that it met the
+  same node again.
 - **Tor has limits of its own.** It is blocked in some countries, and a
   watcher of both ends of a connection can still match them up.
 - **The library can stop the program** when the Tor network declares its
@@ -568,17 +615,44 @@ XChaCha20-Poly1305).
   be spent once an anchor covers them (ten seconds at most). One transaction
   spends up to eleven pieces. A payment that needs more goes as several
   transactions, up to fifty (`plan_all`); the receiver is paid in as many parts.
-- **Combining.** `plan_combine` turns the eleven smallest pieces into one. The
-  app does it in the background while the balance is in more than eleven
-  pieces: on a quarter of the processor (eight seconds a transaction on three
-  cores of an Apple M2 Max), one transaction on its way at a time, not while
-  mining. That keeps up with a miner finding one block in ten. It is a setting,
-  on at first.
+- **Combining.** `plan_combine` turns the eleven smallest pieces into one.
+  With its setting on, the app does it in the background while the balance is
+  in more than eleven pieces: one transaction on its way at a time, not while mining. A proof runs
+  on a quarter of the cores (eight seconds on three cores of an Apple M2 Max),
+  in a browser on all the engine has, and the app then rests until the proofs
+  have taken a sixteenth of the processor over time (`rest_after_combining`):
+  a wallet left open must not keep a computer hot. A combining the node turns
+  down is followed by a longer rest each time, up to half an hour
+  (`rest_after_refusals`): it means another app holds the same wallet and is
+  combining the same pieces, and two that do so at full pace only burn each
+  other's proofs. Combining pressed by hand does not rest. It is a
+  setting, on at first: a payment out of one piece is the quickest there is,
+  and the rows combining writes stay out of the list of transactions unless
+  they are asked for. (In 0.2.17 and 0.2.18 it was off at first, because
+  those rows filled the list. What versions up to 0.2.15 kept is not read: a
+  wallet that never chose is on, one switched off since stays off.)
+- **A block the wallet read leaves the chain.** The tree only grows, so the
+  wallet cannot take a block back out. It puts what it knows aside every
+  minute, two deep and at least a hundred blocks apart, and goes back to the
+  newest of those (`wallet/dahba/src/earlier.rs`); only with none of use does
+  it read from the first block, which is minutes on every core. On the main
+  network the newest one to four blocks changed places all the time (23 times
+  in ten minutes for a reader right at the newest block, never for one thirty
+  blocks behind), and a wallet reads right up to the newest block whenever
+  none has come for four seconds.
+- **Saving.** What the wallet read is saved as a whole. A wallet that mined is
+  large (a reward it holds is some 340 bytes), so the time between
+  two saves grows with the last one's size and length: no more than 256 KB a
+  second on average and a fiftieth of the wallet's time (`between_saves`).
+  Closing saves at once, and waits for a wallet that is busy five seconds at
+  most.
 - **The tree.** The wallet follows the note commitment tree leaf by leaf but
   keeps only its right edge and, for each of its own notes, the nodes beside
   the note's path: about 400 bytes a note, whatever the age of the chain
   (`wallet/dahba/src/tree.rs`). The notes of a stretch of block rewards are
-  worked out on all cores before the stretch is applied.
+  worked out on all cores before the stretch is applied, and so is the
+  nullifier of each that is the wallet's: 6,500 blocks a second for a wallet
+  that owns every reward, where working it out while applying gave 2,400.
 - **The proof** of a private payment is made away from the wallet
   (`Wallet::prepare`, then `Unsealed::seal`), so the app goes on following the
   chain and showing balances meanwhile.
@@ -594,7 +668,9 @@ XChaCha20-Poly1305).
   a payment by what the pool lost: where the wallet's private balance went down
   by exactly the fee, nothing public moved and one note came back, nobody was
   paid (a payment to an address of the wallet's own comes back as two notes and
-  stays "Sent privately"). `payments` is
+  stays "Sent privately"). Combinings are the wallet's own housekeeping: the
+  list leaves them out, under "All" too, until "Combined" is ticked under
+  "More" (`QUIET` in `App.tsx`). `payments` is
   the last field of the saved state (`Added`): a state saved before it existed
   ends there and reads back with none, its older payments still among the
   rewards, from where they move over before the rewards would push them out.
@@ -701,6 +777,31 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   how long it still takes (`Fetching::measure`: headers are a seventh of the
   way, the speed is the one of the last half minute). The moment its own node
   has the chain the app mines on that and closes the connection to the server.
+- **The wallet does not wait for the chain either.** A node that was away has
+  to fetch what it missed before it is with the network again: a computer that
+  slept an hour, an app that was closed for a day, a first start (hours by now
+  for the whole chain through Tor). A wallet that reads only its own node shows
+  old figures all that while, and nothing can be sent. So while the app's own
+  node fetches, the wallet reads through the network's always-on node, over
+  the same connection the mining uses and the same calls a wallet in a browser
+  makes (`App::asked`): a restored wallet holds its payments within seconds
+  and counts its mined coins behind the screen, the screens say it is up to
+  date, and a payment goes out through that node, which is with the network
+  and passes it on. It begins only when the newest block of the app's own
+  node is more than a minute old, and only if the network's node is itself
+  with the network (its newest block is fresh); a node that merely lost its
+  peers for a moment is not left. The wallet goes back to its own node once
+  that has the chain and is as far as the wallet has read. While it reads
+  through the network's node and that node cannot be reached, it asks nobody:
+  to its own node the wallet's newest blocks would be unknown, the way blocks
+  that left the chain are, and the wallet would step back for nothing. What
+  the server learns is what it learns of a wallet in a browser, without the
+  address of the computer: from which block a wallet reads, the wallet's
+  public addresses (their funds are asked for by address), and the payments
+  it sends. Which private payments are the wallet's it cannot tell: the
+  wallet tries its keys on every one itself. A copy that is given one
+  node to stay with (`peer.txt`) has no such node to ask and reads its own.
+  Test: `a_wallet_reads_through_the_network_while_its_node_fetches`.
 - **A miner that hears of the others' blocks too late does not go on alone.** Every
   app is connected to the others through the same few nodes that can be
   reached, on the first evening through one. When that node could not pass
@@ -781,10 +882,11 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
 
 ## Updates of the desktop app
 
-The desktop app replaces itself with a newer version at one press. It asks
-`https://dahba.cash/downloads/latest-<kind>.json` when it opens and every six
-hours while it stays open; a switch in Settings turns that off, and "Check"
-there asks once. Each kind of computer (`darwin-aarch64`, `darwin-x86_64`,
+The desktop app replaces itself with a newer version by itself, or at one
+press for whoever does not want to wait. It asks
+`https://dahba.cash/downloads/latest-<kind>.json` when it opens and every hour
+while it stays open; the switch "Update automatically" in Settings turns both
+the asking and the taking off, and "Check" there asks once. Each kind of computer (`darwin-aarch64`, `darwin-x86_64`,
 `windows-x86_64`) has its own file there, so a release reaches a kind as soon
 as that kind is built: the Macs do not wait for the Windows build, and a
 Windows app is told the truth meanwhile, that it has the newest there is for
@@ -792,9 +894,41 @@ it. `latest.json`, one file that names every kind, is asked when the kind's
 own file is not there, and is all that apps up to 0.2.3 ask: while it names
 the Macs alone, those apps on Windows cannot check. When the answer names a newer version, the sidebar and Settings
 show "Update now". A press fetches the file for this kind of computer, checks
-it, puts it in the app's place and opens it again. Nothing is installed
-without a press. The wallet in a browser has no such part: a page is always
-the newest.
+it, puts it in the app's place and opens it again. The wallet in a browser has
+no such part: a page is always the newest.
+
+**Without a press** (from 0.2.31; `takes_by_itself` in `app/src-tauri/src/main.rs`).
+Four times a minute the app looks whether a newer version, or newer screens,
+were found and whether this is a moment at which nothing is cut off:
+- nobody pressed a key or a button in the window for three minutes, or not at
+  all since the app opened ten or more seconds ago (the window tells the app,
+  at most once in ten seconds);
+- no payment is on its way out;
+- a window without a wallet was not touched: whoever is there is making one.
+
+Mining is not cut off: it goes on in the app that opens next (`mining_goes_on`,
+started by the program and not by the window, which may not draw on a locked
+screen). A wallet without a password opens by itself there. A wallet with a
+password stays shut until the password is typed, and a new reward address
+takes a key that is behind it. So before it starts again the app has the
+wallet make 100,000 reward addresses and leaves them in the note
+`mining-goes-on` in the data folder (from 0.2.32; `Carried`). The app that
+opens next reads the note, deletes it, and mines for the shut wallet: each
+block it finds names the next of those addresses, and after the last the first
+again, which only then tells that two blocks are one miner's. When the
+password is typed the mining has the wallet's own new addresses again. The
+key that makes addresses is never written down: whoever reads it sees what the
+wallet receives, and an address shows nobody anything. The note is trusted
+like every other file of the app's folder: whoever can write there can also
+replace the program. An app of 0.2.31 leaves no addresses, and does not take
+an update by itself while it mines for a wallet with a password.
+Then it does what the press does. On a Mac it first asks whether this user may
+write the app's folder: where the app was put in Applications by another user
+the update needs an administrator's password, and that box only comes up at a
+press. A version the app put in its place twice by itself and still does not
+run (`update-tried` in the data folder) is left to the press as well, so an
+update that does not hold cannot start the app over and over. After a try that
+failed the next is a minute later, twice as long each time.
 
 **What an app takes.** Only a file with a signature of the update key, whose
 public half is in `app/src-tauri/tauri.conf.json`. The signature also names
@@ -809,9 +943,9 @@ app take anything the key did not sign for that version. The check is made by
 password. It is not in this repository and on no build server: an installer is
 signed after it is built. Whoever holds the key and can
 change what `dahba.cash` serves can give every installed app a program of
-their choosing at its owner's next press, which makes it the most sensitive
+their choosing without a press, which makes it the most sensitive
 secret of the project after a seed phrase. If it is lost, installed apps can
-no longer be updated by the button: a release under a new key has to be
+no longer be updated by themselves or by the button: a release under a new key has to be
 downloaded by hand once.
 
 **What it does not do.**
@@ -924,8 +1058,8 @@ of its own and no mining: it talks to a Dahba node over a WebSocket.
   for the proof, and combining is done by hand in Settings.
 - **Catching up.** A wallet with much to read (one restored from its seed
   phrase) reads in steps (`Wallet::sync_step`), shows its balances so far in
-  between, and saves what it read every ten seconds, so a closed page goes on
-  where it stopped.
+  between, and saves what it read every ten seconds (less often once there
+  is much to save, see "Saving"), so a closed page goes on where it stopped.
 
 Measured on an Apple M2 Max, in Chromium 151 and in WebKit 26.5 (Safari's
 engine), with `app/web/e2e.mjs` on a dev network: a wallet made on a phone-sized
@@ -995,7 +1129,8 @@ its first block. Nothing is deleted and nobody is asked
 `daemon_sets_aside_data_of_another_first_block`). Tried on a copy of the first
 chain's 808 blocks: moved aside whole, and the node stood at this chain's
 first block. A wallet's own records need no such step: a wallet whose last
-block the node does not know reads the chain again from the first block.
+block the node does not know goes back to what it put aside, and failing
+that reads the chain again from the first block.
 
 ### The first blocks are fixed
 
@@ -1038,7 +1173,9 @@ points that come with it (`MissingCheckpoint` otherwise). That list is tied
 together from its newest entry down: the headers above a pruning point carry
 it, which the node checks, and each pruning point's header carries the ones
 before it. With the first blocks fixed and no block named, no proof is taken
-at all (`NoProofsOnThisNetwork`), which is how the main network stands today.
+at all (`NoProofsOnThisNetwork`). On the main network the first
+pruning point (the chain block at blue score 432,000, `9d5dc7f7...845b`) is
+named since December 7, 2026.
 
 What this gives, and what it does not:
 
@@ -1052,6 +1189,14 @@ What this gives, and what it does not:
   whole chain claiming the named block can mislead a node that hears from
   nobody else. A node that is in step with the network is not moved by a proof:
   it refuses one that goes against its own finality point.
+- A node that took a proof has no block of before the pruning point it joined
+  at, also where it keeps every block from there on (the app's node does). It
+  mines like any other. A wallet restored from its phrase cannot read the
+  chain on it, so the app asks its node whether it holds the chain from the
+  first block (`holds_the_chain_from` in the wallet crate, `own_node_is_whole`
+  in the app), and where it does not, the wallet reads and pays through the
+  network's always-on node for good, as it does while the app's node fetches.
+  The always-on nodes read the chain from the first block and keep all of it.
 
 **What has to be done, and when.** Blocks are counted by blue score, which on
 a chain mined one block on another is the block count.
@@ -1078,35 +1223,48 @@ on the chain stay at the genesis block.
 
 ## Supply
 
-21 billion coins, all of them mined. The reward schedule has two parts:
+21 billion coins, all of them mined. The reward schedule has three parts:
 
 1. **Launch phase.** The first minute of blocks (600 of them) each pay
    6,650,000 coins: 3.99 billion in all, which is 19% of the supply.
-2. **10% less every year.** After that the reward is 53.88 coins a second
-   (5.39 a block). It stays the same for a year and is then cut by 10%, once
-   a year, until it reaches zero 197 years later. This pays the other 81%.
+2. **The first table, up to block 2,060,000.** After the launch phase the
+   reward was 53.88 coins a second (5.39 a block), on a table that cuts it by
+   10% once a year. The main network was paid by it for its first two days or so.
+3. **The lower reward: a thirtieth less every year.** From DAA score 2,060,000
+   on (December 8, 2026) the reward is 17.95 coins a second (1.79 a block). It
+   stays the same for a year and is then cut by a thirtieth, once a year, the
+   years counted from the end of the launch phase, until it reaches zero 546
+   years later. This pays what is left of the other 81%.
+
+Why the change: the first table paid a third of all mined coins in four years,
+which is a great many new coins for a young network's buyers to take up, and
+the dollars a miner gets for them were set by that, not by what mining costs.
+The lower reward gives out the same coins over a far longer time: half of the
+mined coins are out after 20 years, where it was under 7.
 
 | Time since the first block | Share of the supply paid out | Reward a block |
 |---|---|---|
 | 1 minute | 19% | 6,650,000 |
-| 1 month | 19.7% | 5.39 |
-| 2 months | 20.3% | 5.39 |
-| 3 months | 21.0% | 5.39 |
-| 6 months | 23.0% | 5.39 |
-| 1 year | 27.1% | 4.85 from here |
-| 2 years | 34.4% | 4.36 from here |
-| 3 years | 40.9% | 3.93 from here |
-| 4 years | 46.8% | 3.54 from here |
-| 5 years | 52.2% | 3.18 from here |
-| 10 years | 71.7% | 1.88 from here |
-| 15 years | 83.3% | 1.11 from here |
-| 20 years | 90.1% | 0.66 from here |
-| 30 years | 96.5% | 0.23 from here |
-| 50 years | 99.6% | 0.03 from here |
+| 1 month | 19.3% | 1.79 |
+| 2 months | 19.5% | 1.79 |
+| 3 months | 19.7% | 1.79 |
+| 6 months | 20.4% | 1.79 |
+| 1 year | 21.7% | 1.74 from here |
+| 2 years | 24.3% | 1.68 from here |
+| 3 years | 26.9% | 1.62 from here |
+| 4 years | 29.3% | 1.57 from here |
+| 5 years | 31.7% | 1.52 from here |
+| 10 years | 42.3% | 1.28 from here |
+| 15 years | 51.3% | 1.08 from here |
+| 20 years | 58.9% | 0.91 from here |
+| 30 years | 70.7% | 0.65 from here |
+| 50 years | 85.1% | 0.33 from here |
+| 100 years | 97.2% | 0.06 from here |
 
 - The schedule counts blocks, not days: if nobody mines, it waits.
-- It pays 20,993,340,000 coins, which is 6,660,000 short of 21 billion on
-  purpose. A block's reward goes by its position in the DAG, and blocks found
+- It pays 20,989,962,419 coins, which is 10,037,580 short of 21 billion: 6,660,010
+  on purpose, and 3,377,570 because the switch came sooner than the block the
+  reward was worked out for (3,000,000). A block's reward goes by its position in the DAG, and blocks found
   at the same moment just before the reward steps down all get the higher
   reward.
 - **The 21 billion cap is not guaranteed by the rules at the end of the launch
@@ -1123,8 +1281,78 @@ on the chain stay at the genesis block.
   a block is not on the chain: its reward goes to a private address that is
   named once (see "Private mining").
 - The launch phase is two numbers in `consensus/core/src/config/constants.rs`
-  (length and amount); the yearly table is sized to them and to the 10% cut
-  (one starting number in `consensus/src/processes/coinbase.rs`).
+  (length and amount); each yearly table is one starting number in
+  `consensus/src/processes/coinbase.rs`, the largest that keeps the whole
+  schedule under the cap. The switch between the tables is a DAA score in the
+  network's parameters (`lower_reward_activation`): a node or miner of a build
+  from before it pays and expects the old reward, and is on a chain of its own
+  from that block. The test network switches at a score of its own; the
+  networks made new for a test never do.
+
+## Fixed points
+
+A mined chain is as hard to undo as the mining power behind it, and a young
+network has little: whoever out-mines everybody else for a while can mine a
+second chain in private from a block of some minutes or hours ago, show it,
+and have every node go over to it, which undoes the payments of the chain that
+was. Not for more than the finality depth (12 hours), and never against the
+rules: such a chain cannot pay its miners more or spend what is not its to
+spend. But a payment of an hour ago is not safe from it.
+
+Until the network's own mining power is defense enough, one key says which
+chain is the chain (`consensus/core/src/fixed_point.rs`).
+
+- A node of the team's that holds the key signs, once a minute, the block of
+  its own chain that has a minute of blocks on top: "this block is final".
+  Nodes pass the message on to each other (protocol version 12, message
+  `FixedPoint`) and tell it to every peer as a connection opens.
+- A node that holds a fixed point follows no chain that the block is not on,
+  whatever work is in that chain (the search for the sink in
+  `consensus/src/pipeline/virtual_processor/processor.rs`). So nothing older
+  than about two minutes can be undone by anybody but the key.
+- It is a rule about which chain a node follows, not about which blocks are
+  valid: a block of a chain that is turned down is stored like any other.
+- **The key can end it and start it again.** A message that names no block
+  takes the place of the one before, and from then on nodes follow the most
+  work as on a network without a key, until a later message names a block
+  again. On the signing node that is `DAHBAD_FIXED_POINTS_OFF=1` and a start;
+  no release is needed either way.
+- **Letting go for good is a release.** As long as the key is in the network's
+  parameters (`fixed_point_key`), its holder has this say. A release that takes
+  it out makes nodes deaf to such messages; bringing it back would take another
+  release that miners and nodes choose to run.
+- The newest message wins, by its serial (the signing node uses the time). The
+  key holder could name a block that is not on the chain named before, and
+  nodes would go over to it, within finality. That is the power this is, and
+  why the secret key is kept like the release key: in the signing node's
+  environment (`DAHBAD_FIXED_POINT_SECRET`), never in the repository or on a
+  command line.
+- Several nodes may hold the key. Each takes the others' messages like any
+  node, so each signs only blocks on the chain of the newest one.
+- A node that hears nothing keeps the last block it was told. That block only
+  gets older, so it stops nothing: with the signing node down the chain goes
+  on as it would without fixed points.
+- A node whose own finality is against a fixed point (it followed another chain
+  for more than 12 hours) is not brought back by it; its data folder is emptied
+  and it fetches the chain anew.
+- The signature is Schnorr over secp256k1. It does not stand against a quantum
+  computer; a key holder who fears one ends the fixed points or changes the key
+  by a release.
+- A miner with most of the power who builds a chain against the fixed point
+  that takes in the honest blocks as it goes could make every search for the
+  sink walk that whole chain. The search stops looking under chains it turned
+  down after 256 blocks and stays with the sink it had
+  (`FIXED_POINT_SEARCH_DEPTH`): slower to see the newest honest block in that
+  case, never on the other chain.
+
+The main network and the test network each have a key. The networks made new
+for a test share one whose secret is in the code (`LOCAL_FIXED_POINT_SECRET`),
+so that a test can start a signing node.
+
+Tests: `fixed_point::tests` (the message and the cell),
+`a_chain_without_the_fixed_point_is_not_followed` (a node with a chain twice as
+long shown to it: stays, is let go, follows the most work, is brought back),
+and with real nodes `a_longer_chain_mined_in_private_is_not_followed`.
 
 ## Mining
 
@@ -1493,8 +1721,17 @@ The wallet is the same on both
 networks (one seed phrase, one password); what it has read of each chain is
 kept in a file of its own, so the balances never mix.
 
-- **Desktop app.** The pick is saved in `settings.json` and the app starts
-  again: the network is fixed for a run, as before. The node keeps each
+- **Desktop app.** The pick is saved in `settings.json`, for the next start
+  too, and the app goes over in its open window (`Running::switch` in
+  `app/src-tauri/src/main.rs`): mining ends, the wallet's reading is saved,
+  the node of the network that is left is stopped, and once it is gone from
+  memory the other network's node is started in the same process, with the
+  wallet open on it if it was open (its key never leaves memory; no password
+  is asked). The two nodes never run side by side: they share what the system
+  lets one program open, and a switch back starts a node on the first one's
+  files. A switch takes about 0.6 s. Should the node
+  that is left still be held after 20 s, the app starts again on the picked
+  network instead. The node keeps each
   network's chain in its own folder under `node/`, the wallet's reading is
   `wallet-cache-3-testnet.dahba`, and one node to stay with is named in
   `peer-testnet.txt`. Everything else is as on the main network: the node
@@ -1513,7 +1750,7 @@ kept in a file of its own, so the balances never mix.
   The content security policy names both nodes and nothing else. The engine
   already kept one reading for each network (`cache-3-<network>`).
 
-Payments that were on their way are forgotten when the wallet starts on the
+Payments that were on their way are forgotten when the wallet goes to the
 other network: they belong to the network that was left, and show in the
 activity there once a block has them.
 
@@ -1543,11 +1780,12 @@ seconds.
 
 ## Not done yet
 
-- **Naming a block for new nodes. Needed before block 1,512,000.** The rule is
-  built and tested ("Joining after the first blocks are gone"); the main
-  network's list is empty because its chain has no block yet that can be
-  named. One has to be named between blocks 864,000 and 1,512,000, or new
-  nodes cannot join from then on.
+- **A wallet that starts on a node without the first blocks.** A node that
+  joined through a named block ("Joining after the first blocks are gone") has
+  nothing of before it, and the app's wallet then reads through the network's
+  always-on node. For a wallet to read such a node of its own it would need
+  what the pool held at the node's oldest block for its keys, which nobody but
+  the wallet can work out. Not built.
 - **A floor under the work of a proof.** A new node that takes a proof checks
   that the named block is claimed, not how much work the chain on top of it
   has. A release could also name the least difficulty a proof's headers may
@@ -1566,9 +1804,8 @@ seconds.
   has not been built or run on Windows or Linux, nor on an NVIDIA or AMD card,
   so its speed there is not known. No CUDA version (OpenCL runs on NVIDIA cards
   too). The node and the bridge have not been built on Windows either.
-- **More of Tor.** Peers as onion
-  addresses (so that hidden nodes can take connections and talk to each
-  other), and a measurement of a whole network of nodes over Tor.
+- **More of Tor.** A measurement of a whole network of nodes over Tor, and
+  onion names in the code for a node to start from when no open node answers.
 - **Combining for large miners.** The app's background combining keeps up
   with a miner that finds one block in ten. A larger miner, or a pool, needs
   its own machine for it; pool software has to combine too.

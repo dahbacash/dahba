@@ -72,6 +72,8 @@ members = [
     "shielded",
     "wallet/dahba",
     "wallet/web",
+    "keeper",
+    "placer",
     "app/src-tauri",
 ]
 
@@ -102,6 +104,8 @@ kaspa-cli = { version = "2.1.0", path = "cli" }
 kaspa-connectionmanager = { version = "2.1.0", path = "components/connectionmanager" }
 dahba-shielded = { version = "2.1.0", path = "shielded" }
 dahba-wallet = { version = "2.1.0", path = "wallet/dahba" }
+dahba-keeper = { version = "2.1.0", path = "keeper" }
+dahba-placer = { version = "2.1.0", path = "placer" }
 kaspa-consensus = { version = "2.1.0", path = "consensus" }
 kaspa-consensus-core = { version = "2.1.0", path = "consensus/core" }
 kaspa-consensus-client = { version = "2.1.0", path = "consensus/client" }
@@ -304,7 +308,12 @@ tower = "0.5.1"
 tokio-socks = "0.5.3"
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Tor inside the node. The defaults would bring in the system's TLS; sqlite is built in so that nothing has to be installed.
-arti-client = { version = "0.48.0", default-features = false, features = ["tokio", "rustls", "static-sqlite", "compression"] }
+# The onion-service features: a node that hides behind Tor takes connections as an onion service
+# and reaches peers that do (protocol/p2p/src/core/outbound.rs)
+arti-client = { version = "0.48.0", default-features = false, features = ["tokio", "rustls", "static-sqlite", "compression", "onion-service-service", "onion-service-client"] }
+tor-hsservice = { version = "0.48.0", default-features = false }
+tor-cell = { version = "0.48.0", default-features = false }
+tor-proto = { version = "0.48.0", default-features = false }
 tor-rtcompat = { version = "0.48.0", default-features = false, features = ["tokio", "rustls"] }
 chrono = "0.4.31"
 indexed_db_futures = "0.5.0"

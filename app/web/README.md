@@ -30,7 +30,7 @@ Without `web/pkg-threads` the page still works, on one core.
 must be served with (the format Cloudflare Pages and Netlify read):
 
 - A content security policy under which only the site's own files run and the page connects to
-  nothing but its node. No third-party script, font or counter is loaded, and none can be.
+  nothing but its node and the server dollars come in and go out at (`../src/desks.ts`). No third-party script, font or counter is loaded, and none can be.
 - Cross-origin isolation (the two `Cross-Origin-…-Policy` headers). With it the browser lets the
   page share memory between workers, and proofs use several cores. Without it, or in a browser
   that refuses (an app's built-in browser on Android, for one), the page runs the one-core engine.
@@ -65,5 +65,7 @@ only open encrypted sockets, so the node sits behind something that ends TLS), s
 `--utxoindex`, keeping every block (`--archival`) until wallets can start from a pruned chain
 (DESIGN.md, "Not done yet"). The wallet uses these calls: `getBlockDagInfo`, `getSink`,
 `getSinkBlueScore`, `getBlock`, `getVirtualChainFromBlockV2`, `getShieldedFrontier`,
+`getServerInfo`, `getWalletChain` and `getWalletSkip` (a node that lacks the last two is read
+the older way),
 `getUtxosByAddresses`, `getFeeEstimate`, `submitTransaction`, and the notification of a changed
 virtual DAA score.

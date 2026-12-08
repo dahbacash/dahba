@@ -50,7 +50,14 @@ pub fn init_logger(log_dir: Option<&str>, filters: &str) {
         )
         .unwrap();
 
-    let _handle = log4rs::init_config(config).unwrap();
+    // One logger for the process. A node that is started in a process which had one before (the
+    // desktop app at a switch of networks) takes it over, with its own files to write to.
+    static LOGGER: std::sync::Mutex<Option<log4rs::Handle>> = std::sync::Mutex::new(None);
+    let mut logger = LOGGER.lock().unwrap();
+    match logger.as_ref() {
+        Some(handle) => handle.set_config(config),
+        None => *logger = Some(log4rs::init_config(config).unwrap()),
+    }
 
     set_log_level(level);
 }

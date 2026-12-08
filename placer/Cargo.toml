@@ -1,0 +1,31 @@
+[package]
+name = "dahba-placer"
+description = "Reads the chain as a wallet that owns nothing and leaves what it has read beside a node, for wallets made new to begin at"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors = ["Dahba developers"]
+include.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "dahba-placer"
+path = "src/main.rs"
+
+[dependencies]
+dahba-wallet.workspace = true
+kaspa-consensus-core.workspace = true
+kaspa-hashes.workspace = true
+kaspa-rpc-core.workspace = true
+kaspa-wrpc-client.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

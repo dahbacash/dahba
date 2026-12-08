@@ -12,7 +12,7 @@ use itertools::Itertools;
 use kaspa_addressmanager::{AddressManager, NetAddress};
 use kaspa_core::{debug, info, warn};
 use kaspa_p2p_lib::{ConnectionError, Peer, common::ProtocolError};
-use kaspa_utils::triggers::SingleTrigger;
+use kaspa_utils::{onion, triggers::SingleTrigger};
 use parking_lot::Mutex as ParkingLotMutex;
 use rand::{seq::SliceRandom, thread_rng};
 use tokio::{
@@ -106,6 +106,7 @@ impl ConnectionManager {
         let peers = self.p2p_adaptor.active_peers();
         let peer_by_address: HashMap<SocketAddr, Peer> = peers.into_iter().map(|peer| (peer.net_address(), peer)).collect();
 
+        self.end_second_onion_connections(&peer_by_address).await;
         self.handle_connection_requests(&peer_by_address).await;
         self.handle_outbound_connections(&peer_by_address).await;
         self.handle_inbound_connections(&peer_by_address).await;
@@ -181,6 +182,17 @@ impl ConnectionManager {
             return;
         }
 
+        // Peers that are Tor onion services: a node on the open internet keeps their addresses to
+        // pass on and connects to none. A node behind Tor gives them half of its connections at
+        // most: the rest stays for the open nodes, which are many times faster.
+        let reaches_onions = self.p2p_adaptor.reaches_onions();
+        let onions_at_most = self.outbound_target / 2;
+        let mut onions = active_outbound.iter().filter(|address| onion::is_stand_in(address.ip.0)).count();
+
+        // A peer that connected to this node through Tor and told of its own onion service is a
+        // peer already: no second connection is made to it
+        let connected_onions: HashSet<IpAddr> = peer_by_address.values().filter_map(|peer| peer.properties().onion).collect();
+
         let mut addr_iter = self.address_manager.lock().iterate_prioritized_random_addresses(active_outbound);
         let mut progressing = true;
         let mut connecting = true;
@@ -191,10 +203,18 @@ impl ConnectionManager {
             let mut addrs_to_connect = Vec::with_capacity(missing_connections);
             let mut jobs = Vec::with_capacity(missing_connections);
             for _ in 0..missing_connections {
-                let Some(net_addr) = addr_iter.next() else {
+                let Some(net_addr) =
+                    addr_iter.find(|address| {
+                        !onion::is_stand_in(address.ip.0)
+                            || (reaches_onions && onions < onions_at_most && !connected_onions.contains(&address.ip.0))
+                    })
+                else {
                     connecting = false;
                     break;
                 };
+                if onion::is_stand_in(net_addr.ip.0) {
+                    onions = onions.saturating_add(1);
+                }
                 let socket_addr = SocketAddr::new(net_addr.ip.into(), net_addr.port).to_string();
                 debug!("Connecting to {}", &socket_addr);
                 addrs_to_connect.push(net_addr);
@@ -234,10 +254,16 @@ impl ConnectionManager {
                     Err(ConnectionError::ProtocolError(ProtocolError::PeerAlreadyExists(_))) => {
                         // We avoid marking the existing connection as connection failure
                         debug!("Failed connecting to {:?}, peer already exists", net_addr);
+                        if onion::is_stand_in(net_addr.ip.0) {
+                            onions = onions.saturating_sub(1);
+                        }
                     }
                     Err(err) => {
                         debug!("Failed connecting to {:?}, err: {}", net_addr, err);
                         self.address_manager.lock().mark_connection_failure(net_addr);
+                        if onion::is_stand_in(net_addr.ip.0) {
+                            onions = onions.saturating_sub(1);
+                        }
                     }
                 }
             }
@@ -259,6 +285,21 @@ impl ConnectionManager {
                 // Try to obtain at least twice the number of missing connections
                 #[allow(clippy::arithmetic_side_effects, reason = "`missing_connections <= self.outbound_target / 2`")]
                 self.dns_seed_with_address_target(2 * missing_connections).await;
+            }
+        }
+    }
+
+    /// Two nodes behind Tor that connected to each other's onion service at the same moment have
+    /// two connections. One is ended, the same one on both sides (`onion::own_dial_is_kept`).
+    async fn end_second_onion_connections(self: &Arc<Self>, peer_by_address: &HashMap<SocketAddr, Peer>) {
+        let through_tor = |peer: &&Peer| onion::is_link(peer.net_address().ip(), peer.is_outbound());
+        for made in peer_by_address.values().filter(|peer| peer.is_outbound()).filter(through_tor) {
+            for taken in peer_by_address.values().filter(|peer| !peer.is_outbound()).filter(through_tor) {
+                if taken.identity() == made.identity() {
+                    let ends = if onion::own_dial_is_kept(made.net_address().ip()) { taken } else { made };
+                    debug!("Disconnecting from {} because the peer is connected through Tor twice", ends.net_address());
+                    self.p2p_adaptor.terminate(ends.key()).await;
+                }
             }
         }
     }

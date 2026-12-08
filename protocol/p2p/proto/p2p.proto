@@ -10,6 +10,15 @@ message RequestAddressesMessage{
 
 message AddressesMessage{
   repeated NetAddress addressList = 1;
+  // Peers that are reached as Tor onion services. A node from before these existed skips the field.
+  repeated OnionAddress onionList = 2;
+}
+
+// A peer that is reached as a Tor onion service (version 3): the service's public key, which its
+// .onion name is made of, and the port it answers on
+message OnionAddress{
+  bytes key = 1;
+  uint32 port = 2;
 }
 
 message NetAddress{
@@ -158,6 +167,9 @@ message VersionMessage{
   bool disableRelayTx = 8;
   SubnetworkId subnetworkId = 9;
   string network = 10;
+  // The onion service this node takes connections on, when it hides its address and runs one.
+  // A node from before these existed skips the field.
+  OnionAddress onion = 11;
 }
 
 message RejectMessage{
@@ -348,4 +360,13 @@ message SmtLaneChunkMessage {
 }
 
 message RequestNextPruningPointSmtChunkMessage {
+}
+
+// A block that the network's key has signed as final, or with no block: none is, from this
+// message on. Sent to a peer as the connection opens and whenever a newer one is taken. Only
+// between peers of protocol version 12 and up.
+message FixedPointMessage {
+  uint64 serial = 1;
+  Hash block = 2;        // absent or all zeroes: no block
+  bytes signature = 3;   // 64 bytes
 }

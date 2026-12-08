@@ -4,7 +4,7 @@ use crate::flowcontext::{
     transactions::TransactionsSpread,
 };
 use crate::user_agent_rule::{UserAgentRuleRejectReason, UserAgentRuleSet};
-use crate::{v10, v11};
+use crate::{v10, v11, v12};
 use async_trait::async_trait;
 use futures::future::join_all;
 use kaspa_addressmanager::AddressManager;
@@ -39,6 +39,7 @@ use kaspa_p2p_lib::{
 use kaspa_p2p_mining::rule_engine::MiningRuleEngine;
 use kaspa_utils::iter::IterExtensions;
 use kaspa_utils::networking::PeerId;
+use kaspa_utils::onion;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -48,7 +49,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -60,7 +61,7 @@ use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 /// The P2P protocol version.
-const PROTOCOL_VERSION: u32 = 11;
+const PROTOCOL_VERSION: u32 = 12;
 
 /// See `check_orphan_resolution_range`
 const BASELINE_ORPHAN_RESOLUTION_RANGE: u32 = 5;
@@ -235,6 +236,8 @@ pub struct FlowContextInner {
     transactions_spread: AsyncRwLock<TransactionsSpread>,
     shared_transaction_requests: Arc<Mutex<HashMap<TransactionId, RequestScopeMetadata>>>,
     is_ibd_running: Arc<AtomicBool>,
+    /// When a chain was first left for a faster peer to be fetched from (`leaves_the_chain_to_another_peer`), 0 if never
+    chain_left_since: std::sync::atomic::AtomicU64,
     ibd_metadata: Arc<RwLock<Option<IbdMetadata>>>,
     pub address_manager: Arc<Mutex<AddressManager>>,
     connection_manager: RwLock<Option<Arc<ConnectionManager>>>,
@@ -263,10 +266,13 @@ pub struct FlowContext {
 
 pub struct IbdRunningGuard {
     indicator: Arc<AtomicBool>,
+    /// Since when, for the mining rules (0: not running)
+    since: Arc<AtomicU64>,
 }
 
 impl Drop for IbdRunningGuard {
     fn drop(&mut self) {
+        self.since.store(0, Ordering::Relaxed);
         let result = self.indicator.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
         assert!(result.is_ok())
     }
@@ -346,6 +352,7 @@ impl FlowContext {
                 transactions_spread: AsyncRwLock::new(TransactionsSpread::new(hub.clone())),
                 shared_transaction_requests: Arc::new(Mutex::new(HashMap::new())),
                 is_ibd_running: Default::default(),
+                chain_left_since: Default::default(),
                 ibd_metadata: Default::default(),
                 hub,
                 address_manager,
@@ -381,6 +388,7 @@ impl FlowContext {
         if let Some(logger) = self.block_event_logger.as_ref() {
             logger.start();
         }
+        self.start_fixed_point_signing();
     }
 
     pub fn set_connection_manager(&self, connection_manager: Arc<ConnectionManager>) {
@@ -410,7 +418,9 @@ impl FlowContext {
     pub fn try_set_ibd_running(&self, peer: PeerKey, relay_daa_score: u64) -> Option<IbdRunningGuard> {
         if self.is_ibd_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             self.ibd_metadata.write().replace(IbdMetadata { peer, daa_score: relay_daa_score });
-            Some(IbdRunningGuard { indicator: self.is_ibd_running.clone() })
+            let since = self.mining_rule_engine.catching_up_since();
+            since.store(unix_now(), Ordering::Relaxed);
+            Some(IbdRunningGuard { indicator: self.is_ibd_running.clone(), since })
         } else {
             None
         }
@@ -418,6 +428,30 @@ impl FlowContext {
 
     pub fn is_ibd_running(&self) -> bool {
         self.is_ibd_running.load(Ordering::SeqCst)
+    }
+
+    /// Whether a chain this peer is ahead by is left for another peer to be fetched from.
+    ///
+    /// Through an onion service a chain comes many times slower than from a node on the open
+    /// internet, so while one of those is connected the fetching is left to it: it tells of the
+    /// same blocks. Not for longer than a minute, though: an open node that starts nothing in that
+    /// time is behind itself, and then any peer that is ahead will do.
+    pub fn leaves_the_chain_to_another_peer(&self, router: &Router) -> bool {
+        const LEFT_FOR: u64 = 60_000;
+        const FORGOTTEN_AFTER: u64 = 5 * LEFT_FOR;
+        if !onion::is_link(router.net_address().ip(), router.is_outbound()) {
+            return false;
+        }
+        if !self.hub.active_peers().iter().any(|peer| !onion::is_link(peer.net_address().ip(), peer.is_outbound())) {
+            return false;
+        }
+        let now = unix_now();
+        let since = self.chain_left_since.load(Ordering::Relaxed);
+        if since == 0 || now.saturating_sub(since) > FORGOTTEN_AFTER {
+            self.chain_left_since.store(now, Ordering::Relaxed);
+            return true;
+        }
+        now.saturating_sub(since) < LEFT_FOR
     }
 
     /// If IBD is running, returns the IBD peer we are syncing from
@@ -748,6 +782,9 @@ impl ConnectionInitializer for FlowContext {
         // Subnets are not currently supported
         let mut self_version_message = Version::new(local_address, self.node_id, network_name.clone(), None, PROTOCOL_VERSION);
         self_version_message.add_user_agent(name(), version(), &self.config.user_agent_comments);
+        // A node that hides its address can still take connections, as a Tor onion service: its
+        // peers are told the service's key, and pass it on to nodes that ask them for peers
+        self_version_message.onion = kaspa_utils::onion::own();
         // TODO: disable_relay_tx from config/cmd
 
         // Perform the handshake
@@ -764,6 +801,23 @@ impl ConnectionInitializer for FlowContext {
         // And loopback connections...
         if self.node_id == router.identity() {
             return Err(ProtocolError::LoopbackConnection(router.key()));
+        }
+        // Two nodes behind Tor can each connect to the other's onion service, and the addresses of
+        // the two connections differ. One is kept (`onion::own_dial_is_kept`). Two that are made
+        // at the same moment both get past here, and the connection manager ends one.
+        if onion::is_link(router.net_address().ip(), router.is_outbound()) {
+            for peer in self.hub.active_peers() {
+                if peer.identity() != router.identity() || !onion::is_link(peer.net_address().ip(), peer.is_outbound()) {
+                    continue;
+                }
+                // Of the two, the one this node made is to the peer's service
+                let service = if router.is_outbound() { router.net_address().ip() } else { peer.net_address().ip() };
+                if peer.is_outbound() != router.is_outbound() && router.is_outbound() == onion::own_dial_is_kept(service) {
+                    self.hub.terminate(peer.key()).await;
+                } else {
+                    return Err(ProtocolError::PeerAlreadyExists(peer.key()));
+                }
+            }
         }
 
         if peer_version.network != network_name {
@@ -796,7 +850,8 @@ impl ConnectionInitializer for FlowContext {
 
         // Peers must advertise at least the current protocol version. Register all flows according to version.
         let (flows, applied_protocol_version) = match peer_protocol_version {
-            v if v >= PROTOCOL_VERSION => (v11::register(self.clone(), router.clone()), PROTOCOL_VERSION),
+            v if v >= PROTOCOL_VERSION => (v12::register(self.clone(), router.clone()), PROTOCOL_VERSION),
+            11 => (v11::register(self.clone(), router.clone()), 11),
             10 => (v10::register(self.clone(), router.clone()), 10),
             v => return Err(ProtocolError::VersionMismatch(PROTOCOL_VERSION, v)),
         };
@@ -809,6 +864,7 @@ impl ConnectionInitializer for FlowContext {
             disable_relay_tx: peer_version.disable_relay_tx,
             subnetwork_id: peer_version.subnetwork_id,
             time_offset,
+            onion: peer_version.onion.map(|(key, _)| key.stand_in().0),
         });
         router.set_properties(peer_properties);
 
@@ -820,6 +876,10 @@ impl ConnectionInitializer for FlowContext {
         // Launch all flows. Note we launch only after the ready signal was exchanged
         for flow in flows {
             flow.launch();
+        }
+
+        if let Some((key, port)) = peer_version.onion {
+            self.address_manager.lock().add_onion_address(key, port);
         }
 
         if router.is_outbound() || peer_version.address.is_some() {

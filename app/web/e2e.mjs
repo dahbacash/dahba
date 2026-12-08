@@ -14,7 +14,7 @@
 
 import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -30,7 +30,10 @@ const single = process.argv.includes("--single");
 const bin = path.resolve(process.env.DAHBA_BIN ?? path.resolve(app, "../target/release"));
 const dir = process.env.E2E_DIR ?? mkdtempSync(path.join(tmpdir(), "dahba-web-e2e-"));
 const shots = process.env.E2E_SHOTS ?? path.join(dir, "shots");
-const PORTS = { p2p: 46611, grpc: 46610, borsh: 47610, stratum: 45555, prom: 42114, page: 1431, plain: 1432 };
+// Two of these at once on one computer (two checkouts, each testing its own change) took each
+// other's node: E2E_PORTS=<number> moves every port of this one up by that much
+const MOVED = Number(process.env.E2E_PORTS ?? 0) || 0;
+const PORTS = Object.fromEntries(Object.entries({ p2p: 46611, grpc: 46610, borsh: 47610, stratum: 45555, prom: 42114, page: 1431, plain: 1432 }).map(([name, port]) => [name, port + MOVED]));
 const NODE = `ws://127.0.0.1:${PORTS.borsh}`;
 const PASSWORD = "correct horse battery";
 const PHONE = { width: 393, height: 852 };
@@ -220,9 +223,14 @@ async function pay(who, { to, from, amount }) {
   await dialog.locator(".segments button").nth(from === "public" ? 0 : 1).click();
   // The window prices itself; the fee line fills in
   await until("a price for the payment", async () => (await dialog.locator(".lines .row").first().locator("span").nth(1).textContent()).trim() !== "", 30_000);
+  // E2E_READS=<milliseconds>: the form stands that long before the press, as it does under a
+  // person who reads it. The payment is proven meanwhile, and the press then only sends it.
+  const reads = Number(process.env.E2E_READS ?? 0) || 0;
+  if (reads) await page.waitForTimeout(reads);
   const begun = Date.now();
   await dialog.locator("form .btn.primary").click();
   await button(page, "Done").waitFor({ timeout: 900_000 });
+  log(`  ${to ? "sent" : "moved"} ${amount} from ${from}: with the node ${((Date.now() - begun) / 1000).toFixed(1)}s after the press${reads ? `, the form read for ${reads / 1000}s first` : ""}`);
   // The node has it: the window says "On its way" until a block has it, then Sent or Moved
   await page.locator(".dialog h1", { hasText: to ? "Sent" : "Moved" }).waitFor({ timeout: 120_000 });
   if (!(await page.locator(".dialog .tick:not(.coming)").isVisible())) throw new Error("done without its tick");
@@ -265,8 +273,16 @@ try {
   start("node", path.join(bin, "dahbad"), [
     "--devnet", "--utxoindex", "--enable-unsynced-mining", "--nodnsseed", "--disable-upnp", "--yes", "--nologfiles", "--ram-scale=0.3",
     "--appdir", path.join(dir, "node"), `--listen=127.0.0.1:${PORTS.p2p}`, `--rpclisten=127.0.0.1:${PORTS.grpc}`, `--rpclisten-borsh=127.0.0.1:${PORTS.borsh}`,
+    "--walletplaces",
   ]);
   await sleep(5000);
+  // Beside the node, as on the servers: the program that leaves the chain's places, which the
+  // wallets made after the first blocks begin at (Carol's and Bob's). Without it they pass over
+  // the chain of before, which is what the extension's test runs.
+  const places = path.join(dir, "node", "dahba-devnet", "wallet-places", "chain");
+  const placer = path.join(bin, "dahba-placer");
+  // PLACER_STALE: a node with no peers does not call itself level with its network, and this one is alone
+  if (existsSync(placer)) start("placer", "env", [`PLACER_NODE=${NODE}`, "PLACER_NETWORK=devnet", `PLACER_DIR=${places}`, "PLACER_STALE=1", placer]);
 
   process.env.VITE_DAHBA_NETWORK = "devnet";
   process.env.VITE_DAHBA_NODE = NODE;
@@ -280,6 +296,7 @@ try {
   const alice = await person(browser, "alice", PHONE);
   await shot(alice, "1-welcome");
   await button(alice.page, "Create a new wallet").waitFor({ timeout: 60_000 });
+  await alice.page.waitForFunction(() => document.documentElement.dataset.engine, null, { timeout: 60_000 });
   times.engine = await alice.page.evaluate(() => ({ engine: document.documentElement.dataset.engine, isolated: self.crossOriginIsolated, cores: navigator.hardwareConcurrency }));
   log("engine", times.engine);
   if (times.engine.engine !== (single ? "single" : "threads")) throw new Error(`the ${times.engine.engine} engine runs`);
@@ -294,7 +311,12 @@ try {
   log("alice was paid", (await balances(alice)).private);
   await shot(alice, "2-home-mined");
 
-  // Carol's wallet takes the mining over, so that Alice's balance holds still and blocks keep coming
+  // Carol's wallet takes the mining over, so that Alice's balance holds still and blocks keep coming.
+  // Hers begins at the chain's place, as Bob's will: the node has one to hand out by now.
+  if (existsSync(placer)) {
+    await until("the chain's first place", async () => existsSync(places) && readdirSync(places).some((file) => !file.endsWith(".part")), 120_000);
+    log("the chain's places:", readdirSync(places).length);
+  }
   const carol = await person(browser, "carol", DESKTOP);
   await create(carol);
   const carolKey = await miningKey(carol);
@@ -311,7 +333,7 @@ try {
   // The blocks found for Alice before the miner changed hands are still being read: the wallet
   // stays some blocks behind the newest while blocks come. What she had is taken once no reward
   // has come for a while, or the rewards that come after would count as money from nowhere. (Her
-  // total also goes down a little now and then: the wallet combines by itself and pays the fees.)
+  // total goes down a little now and then where combining by itself was switched on: it pays fees.)
   let most = { total: -1, at: Date.now() };
   await until("alice's last rewards", async () => {
     const now = await balances(alice);
@@ -351,8 +373,8 @@ try {
   });
   const after = await balances(alice);
   const spent = before.total - after.total;
-  // 150 sent, the fees of four payments, and with several cores the fees of the combining the
-  // wallet does by itself meanwhile (about half a coin each)
+  // 150 sent and the fees of four payments (and room for the fees of combining, about half a
+  // coin each, were it switched on)
   if (!(spent >= 150 && spent < (single ? 151 : 160))) throw new Error(`alice had ${before.total}, has ${after.total}`);
   log("alice", after);
   await place(alice, "Transactions");
@@ -382,12 +404,49 @@ try {
   await button(again.page, "Unlock").click();
   await button(again.page, "Send").waitFor({ timeout: 60_000 });
 
+  // A password that was forgotten. Going back from the steps leaves the wallet as it was ...
+  await again.page.locator(".sidebar .nav", { hasText: "Lock" }).click();
+  await button(again.page, "Forgot password?").click();
+  await button(again.page, "Restore with seed phrase").click();
+  await again.page.locator("textarea").fill(phrase);
+  await button(again.page, "Back").click();
+  await button(again.page, "Back").click();
+  await again.page.locator(".secret input").fill(PASSWORD);
+  await button(again.page, "Unlock").click();
+  await button(again.page, "Send").waitFor({ timeout: 60_000 });
+  // ... and the seed phrase under a new password takes its place, once the box says so
+  const NEW_PASSWORD = "another password";
+  await again.page.locator(".sidebar .nav", { hasText: "Lock" }).click();
+  await button(again.page, "Forgot password?").click();
+  await shot(again, "7b-forgot");
+  await button(again.page, "Restore with seed phrase").click();
+  await again.page.locator("textarea").fill(phrase);
+  for (const field of await again.page.locator(".secret input").all()) await field.fill(NEW_PASSWORD);
+  await button(again.page, "Restore wallet").click();
+  await again.page.locator(".check.missed").waitFor();
+  await again.page.locator(".check input").check();
+  await shot(again, "7c-forgot-restore");
+  await button(again.page, "Restore wallet").click();
+  await button(again.page, "Send").waitFor({ timeout: 60_000 });
+  await until("the wallet that replaced the locked one to read the chain", async () => (await balances(again)).total === (await balances(alice)).total && (await again.page.locator(".status").textContent()).trim() !== "Syncing", 600_000);
+  // The password of before opens nothing now, and a refresh keeps the new wallet open
+  await again.page.locator(".sidebar .nav", { hasText: "Lock" }).click();
+  await again.page.locator(".secret input").fill(PASSWORD);
+  await button(again.page, "Unlock").click();
+  await again.page.getByText("Wrong password.").waitFor();
+  await again.page.locator(".secret input").fill(NEW_PASSWORD);
+  await button(again.page, "Unlock").click();
+  await button(again.page, "Send").waitFor({ timeout: 60_000 });
+  log("a forgotten password: the seed phrase under a new one brought the coins back");
+
   // A host that sends none of the page's headers, which is also what a browser that will not
   // isolate a page amounts to (an app's built-in one, on some phones): the page runs on one core,
   // and a wallet is made and reads the chain
   plain = plainHost();
   const dave = await person(browser, "dave", PHONE, `http://127.0.0.1:${PORTS.plain}/web.html`);
   await button(dave.page, "Create a new wallet").waitFor({ timeout: 60_000 });
+  // The first screen stands before the engine has arrived: which engine it is, is known once it has
+  await dave.page.waitForFunction(() => document.documentElement.dataset.engine, null, { timeout: 60_000 });
   const without = await dave.page.evaluate(() => ({ engine: document.documentElement.dataset.engine, isolated: self.crossOriginIsolated }));
   if (without.engine !== "single" || without.isolated) throw new Error(`without the headers: ${JSON.stringify(without)}`);
   await create(dave);

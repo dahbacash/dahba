@@ -23,14 +23,17 @@ tauri-build = { version = "2", features = [] }
 async-channel.workspace = true
 bincode.workspace = true
 dahba-wallet.workspace = true
+kaspa-addresses.workspace = true
 kaspa-consensus-core.workspace = true
 kaspa-core.workspace = true
+kaspa-hashes.workspace = true
 kaspa-notify.workspace = true
 # The connection to the network's always-on node goes the way the node's own connections go
 kaspa-p2p-lib.workspace = true
 kaspa-pow.workspace = true
 kaspa-rpc-core.workspace = true
 kaspa-rpc-service.workspace = true
+kaspa-txscript.workspace = true
 kaspa-utils.workspace = true
 # Asks the network's always-on node on its wallet port (src/server.rs)
 kaspa-wrpc-client.workspace = true
@@ -50,6 +53,10 @@ webpki-roots = "1"
 
 # The desktop app replaces itself with a newer version; a phone gets its updates from its store
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# Mining on a graphics card. The OpenCL library is looked for when the app runs (the default,
+# `dynamic`), so the app starts on a computer without one
+opencl3 = "0.12"
+kaspa-math.workspace = true
 # Without its "zip" feature: that is for updates packed as a zip (Windows) or a compressed AppImage
 # (Linux). Ours are the installer itself on Windows and a .app.tar.gz on a Mac, which do not need
 # it, and the zip library it brings has known faults (DESIGN.md, "Libraries with known faults").
@@ -59,6 +66,11 @@ tauri-plugin-updater = { version = "2", default-features = false, features = ["r
 base64.workspace = true
 minisign-verify = "0.3"
 semver.workspace = true
+
+# Whether this user may replace the app in its folder, asked before an update is taken without a
+# press. In the build already.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # The test of a named node asks a second node, in its own process, what it holds

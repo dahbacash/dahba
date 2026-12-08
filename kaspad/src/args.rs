@@ -43,6 +43,15 @@ pub struct Args {
     pub no_mining_rpc: bool,
     #[serde(rename = "hidepeers")]
     pub hide_peers: bool,
+    /// Makes this node sign the network's fixed points. Not a command line option: the node that
+    /// signs is given the key in its environment (see `fixed_point_signing_from_env`); a program
+    /// that builds its arguments itself, as a test does, sets it here.
+    #[serde(skip)]
+    pub fixed_point_signing: Option<kaspa_consensus_core::fixed_point::FixedPointSigning>,
+    #[serde(rename = "walletplaces")]
+    pub wallet_places: bool,
+    #[serde(rename = "walletplaces-with")]
+    pub wallet_places_with: Vec<String>,
     pub wrpc_verbose: bool,
     #[serde(rename = "loglevel")]
     pub log_level: String,
@@ -96,6 +105,8 @@ pub struct Args {
     /// Reach peers through a SOCKS5 proxy, such as a Tor that runs beside the node
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub proxy: Option<ContextualNetAddress>,
+    /// With `tor`: take no connections as a Tor onion service
+    pub no_onion: bool,
     #[serde(rename = "nodnsseed")]
     pub disable_dns_seeding: bool,
     #[serde(rename = "nogrpc")]
@@ -110,6 +121,29 @@ pub struct Args {
     pub rocksdb_cache_size: Option<usize>,
 }
 
+/// The one node that signs the network's fixed points (see `kaspa_consensus_core::fixed_point`) is
+/// given the secret key in its environment, as 64 hex digits in `DAHBAD_FIXED_POINT_SECRET`: never
+/// on the command line, which every program on the machine can read. With
+/// `DAHBAD_FIXED_POINTS_OFF=1` beside it the node signs that no block is held final, which ends
+/// the fixed points on every node until it is started without. A key that cannot be read stops
+/// the node: one that was meant to sign and silently does not is worse.
+fn fixed_point_signing_from_env() -> Option<kaspa_consensus_core::fixed_point::FixedPointSigning> {
+    let hex = std::env::var("DAHBAD_FIXED_POINT_SECRET").ok()?;
+    let hex = hex.trim();
+    if hex.is_empty() {
+        return None;
+    }
+    let mut secret = [0u8; 32];
+    let digits_ok = hex.len() == 64
+        && hex.is_ascii()
+        && secret.iter_mut().enumerate().all(|(i, byte)| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map(|value| *byte = value).is_ok());
+    if !digits_ok {
+        panic!("DAHBAD_FIXED_POINT_SECRET is not 64 hex digits");
+    }
+    let off = std::env::var("DAHBAD_FIXED_POINTS_OFF").is_ok_and(|value| matches!(value.trim(), "1" | "true"));
+    Some(kaspa_consensus_core::fixed_point::FixedPointSigning { secret, off })
+}
+
 impl Default for Args {
     fn default() -> Self {
         Self {
@@ -120,6 +154,9 @@ impl Default for Args {
             unsafe_rpc: false,
             no_mining_rpc: false,
             hide_peers: false,
+            fixed_point_signing: None,
+            wallet_places: false,
+            wallet_places_with: vec![],
             async_threads: num_cpus::get(),
             utxoindex: false,
             reset_db: false,
@@ -160,6 +197,7 @@ impl Default for Args {
             disable_upnp: false,
             tor: false,
             proxy: None,
+            no_onion: false,
             disable_dns_seeding: false,
             disable_grpc: false,
             ram_scale: 1.0,
@@ -184,6 +222,8 @@ impl Args {
         config.unsafe_rpc = self.unsafe_rpc;
         config.no_mining_rpc = self.no_mining_rpc;
         config.hide_peers = self.hide_peers;
+        config.fixed_point_signing = self.fixed_point_signing.clone().or_else(fixed_point_signing_from_env);
+        config.wallet_places_with.clone_from(&self.wallet_places_with);
         config.enable_unsynced_mining = self.enable_unsynced_mining;
         config.enable_mainnet_mining = self.enable_mainnet_mining;
         config.is_archival = self.archival;
@@ -312,6 +352,20 @@ pub fn cli() -> Command {
         .arg(
             arg!(--hidepeers "Hand out no peer's address or id over RPC (getPeerAddresses is refused, getConnectedPeerInfo lists peers without them). For a node whose RPC port anybody can reach.")
                 .env("DAHBAD_HIDEPEERS"),
+        )
+        .arg(
+            arg!(--walletplaces "Keep the places wallets leave with this node (what a wallet has read of the chain, sealed by the wallet), so that a wallet restored from its seed phrase reads on from there. For a node that serves wallets.")
+                .env("DAHBAD_WALLETPLACES"),
+        )
+        .arg(
+            Arg::new("wallet_places_with")
+                .long("walletplaces-with")
+                .env("DAHBAD_WALLETPLACES_WITH")
+                .value_name("HOST:PORT")
+                .action(ArgAction::Append)
+                .value_delimiter(',')
+                .require_equals(true)
+                .help("Another node that keeps wallet places with this one, by its JSON wRPC port. A name that stands for several addresses stands for several nodes."),
         )
         .arg(
             Arg::new("connect-peers")
@@ -443,9 +497,10 @@ Setting to 0 prevents the preallocation and sets the maximum to {}, leading to 0
         )
         .arg(arg!(--"disable-upnp" "Disable upnp").env("DAHBAD_DISABLE_UPNP"))
         .arg(
-            arg!(--"tor" "Reach peers through Tor, which runs inside the node: other nodes do not see this node's address, and it takes no connections from outside. For a node that mines.")
+            arg!(--"tor" "Reach peers through Tor, which runs inside the node: other nodes do not see this node's address. It takes connections through Tor alone, as an onion service. For a node that mines.")
                 .env("DAHBAD_TOR"),
         )
+        .arg(arg!(--"no-onion" "With --tor: take no connections at all, not through Tor either").env("DAHBAD_NO_ONION"))
         .arg(
             Arg::new("proxy")
                 .long("proxy")
@@ -557,6 +612,9 @@ impl Args {
             unsafe_rpc: arg_match_unwrap_or::<bool>(&m, "unsaferpc", defaults.unsafe_rpc),
             no_mining_rpc: arg_match_unwrap_or::<bool>(&m, "nominingrpc", defaults.no_mining_rpc),
             hide_peers: arg_match_unwrap_or::<bool>(&m, "hidepeers", defaults.hide_peers),
+            fixed_point_signing: None,
+            wallet_places: arg_match_unwrap_or::<bool>(&m, "walletplaces", defaults.wallet_places),
+            wallet_places_with: arg_match_many_unwrap_or::<String>(&m, "wallet_places_with", defaults.wallet_places_with),
             wrpc_verbose: false,
             log_level: arg_match_unwrap_or::<String>(&m, "log_level", defaults.log_level),
             async_threads: arg_match_unwrap_or::<usize>(&m, "async_threads", defaults.async_threads),
@@ -588,6 +646,7 @@ impl Args {
             disable_upnp: arg_match_unwrap_or::<bool>(&m, "disable-upnp", defaults.disable_upnp),
             tor: arg_match_unwrap_or::<bool>(&m, "tor", defaults.tor),
             proxy: m.get_one::<ContextualNetAddress>("proxy").cloned().or(defaults.proxy),
+            no_onion: arg_match_unwrap_or::<bool>(&m, "no-onion", defaults.no_onion),
             disable_dns_seeding: arg_match_unwrap_or::<bool>(&m, "nodnsseed", defaults.disable_dns_seeding),
             disable_grpc: arg_match_unwrap_or::<bool>(&m, "nogrpc", defaults.disable_grpc),
             ram_scale: arg_match_unwrap_or::<f64>(&m, "ram-scale", defaults.ram_scale),
@@ -673,6 +732,8 @@ mod tests {
             assert_eq!(config.p2p_listen_address, ContextualNetAddress::loopback());
         }
         assert!(Args::parse(["dahbad", "--tor"]).unwrap().tor);
+        assert!(!Args::parse(["dahbad", "--tor"]).unwrap().no_onion);
+        assert!(Args::parse(["dahbad", "--tor", "--no-onion"]).unwrap().no_onion);
         assert!(Args::parse(["dahbad", "--proxy=not an address"]).is_err());
     }
 

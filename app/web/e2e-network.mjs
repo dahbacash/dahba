@@ -142,7 +142,7 @@ try {
   const policy = (await (await page.goto(`http://127.0.0.1:${PORTS.page}/web.html`)).allHeaders())["content-security-policy"];
   const talksTo = /connect-src ([^;]*)/.exec(policy)?.[1];
   log("the page may talk to:", talksTo);
-  if (talksTo !== `'self' ${NODES.VITE_DAHBA_NODE} ${NODES.VITE_DAHBA_TEST_NODE}`) throw new Error("the page's policy does not name the two nodes and nothing else");
+  if (talksTo !== `'self' ${NODES.VITE_DAHBA_NODE} ${NODES.VITE_DAHBA_TEST_NODE} https://dex.dahba.cash`) throw new Error("the page's policy does not name the two nodes and the desk, and nothing else");
 
   await button(page, "Create a new wallet").click({ timeout: 60_000 });
   await page.locator(".words span").first().waitFor();

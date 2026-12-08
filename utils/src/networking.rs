@@ -314,6 +314,20 @@ impl FromStr for ContextualNetAddress {
     type Err = AddrParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // A peer that is a Tor onion service is named by its onion name. Its key is noted, and it
+        // goes by the address that stands in for it (`crate::onion`).
+        let (host, port) = match s.rsplit_once(':') {
+            Some((host, port)) if host.ends_with(".onion") => (host, Some(port)),
+            _ => (s, None),
+        };
+        if let Some(key) = crate::onion::OnionKey::from_name(host) {
+            let port = match port {
+                Some(port) => Some(port.parse::<u16>().map_err(|_| SocketAddr::from_str("").unwrap_err())?),
+                None => None,
+            };
+            let stand_in = crate::onion::remember(key).ok_or_else(|| SocketAddr::from_str("").unwrap_err())?;
+            return Ok(Self::new(stand_in, port));
+        }
         match SocketAddr::from_str(s) {
             Ok(socket) => Ok(Self::new(socket.ip().into(), Some(socket.port()))),
             Err(_) => Ok(Self::new(IpAddress::from_str(s)?, None)),

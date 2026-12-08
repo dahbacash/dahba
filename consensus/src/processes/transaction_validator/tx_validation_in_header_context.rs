@@ -132,11 +132,13 @@ mod tests {
         let plain = Transaction::new(0, vec![], vec![], 0, Default::default(), 0, vec![]);
         let refused = Err(TxRuleError::SubnetworksDisabled(SUBNETWORK_ID_SHIELDED_POOLS));
 
-        // The main network: never, until a score is set in its parameters
-        assert_eq!(MAINNET_PARAMS.token_pools_activation, ForkActivation::never());
+        // The main network: from the score its parameters name, and in no block before it
+        let from = crate::params::TOKEN_POOLS_FROM;
+        assert_eq!(MAINNET_PARAMS.token_pools_activation, ForkActivation::new(from));
         let mainnet = validator(&MAINNET_PARAMS);
-        for daa_score in [0, 1, 1_000_000, u64::MAX / 2, u64::MAX - 1] {
-            assert_eq!(mainnet.validate_tx_in_header_context_with_args(&list, daa_score, 0), refused);
+        for daa_score in [0, 1, 1_000_000, from - 1, from, from + 1, u64::MAX / 2, u64::MAX - 1] {
+            let list_is = if daa_score < from { refused.clone() } else { Ok(()) };
+            assert_eq!(mainnet.validate_tx_in_header_context_with_args(&list, daa_score, 0), list_is);
             assert_eq!(mainnet.validate_tx_in_header_context_with_args(&single, daa_score, 0), Ok(()));
             assert_eq!(mainnet.validate_tx_in_header_context_with_args(&plain, daa_score, 0), Ok(()));
         }
@@ -145,6 +147,11 @@ mod tests {
         for params in [&TESTNET_PARAMS, &SIMNET_PARAMS, &DEVNET_PARAMS] {
             assert_eq!(validator(params).validate_tx_in_header_context_with_args(&list, 0, 0), Ok(()));
         }
+
+        // A network that never has them
+        let mut params = MAINNET_PARAMS.clone();
+        params.token_pools_activation = ForkActivation::never();
+        assert_eq!(validator(&params).validate_tx_in_header_context_with_args(&list, u64::MAX - 1, 0), refused);
 
         // A network that names a score: not in a block before it, in any block from it on
         let mut params = MAINNET_PARAMS.clone();

@@ -4,6 +4,7 @@ use kaspa_core::{
     time::unix_now,
 };
 use kaspa_utils::networking::{NetAddress, PeerId};
+use kaspa_utils::onion::OnionKey;
 
 /// Maximum allowed length for the user agent field in a version message `VersionMessage`.
 pub const MAX_USER_AGENT_LEN: usize = 256;
@@ -14,6 +15,9 @@ pub struct Version {
     pub services: u64,
     pub timestamp: u64,
     pub address: Option<NetAddress>,
+    /// The onion service the node takes connections on, and its port, when it hides its address
+    /// and runs one
+    pub onion: Option<(OnionKey, u16)>,
     pub id: PeerId,
     pub user_agent: String,
     pub disable_relay_tx: bool,
@@ -34,6 +38,7 @@ impl Version {
             services: 0,
             timestamp: unix_now(),
             address,
+            onion: None,
             id,
             user_agent: format!("/{}:{}/", name(), version()),
             disable_relay_tx: false,

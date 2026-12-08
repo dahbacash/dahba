@@ -1,0 +1,253 @@
+// The flow of the money, the same on every chain.
+//
+// In: dollars reach a deposit address. They are moved to the treasury (a sweep), and once that
+// is final the keeper on Dahba hands out the same amount of the token, under the sweep's name.
+// So what is credited is what the treasury got, and it is credited once: a sweep gets onto its
+// chain once or never, and the keeper hands out once for a name.
+//
+// Out: the token comes back to the keeper on Dahba with a note that says where the dollars go.
+// Once that is deep enough to stay it is written down here, and paid from the treasury, less
+// the fee of the chain it goes out on.
+//
+// Every transaction is written down whole before it is sent, and the same one is sent again
+// until its chain has it for good or can no longer take it. Every step can be run again.
+
+import type { Account, Book, Chain, Deposit, Move, Withdrawal } from "./db.ts";
+import { referenceOf } from "./db.ts";
+import { Refused, type Keeper, type MarketMove, type Request } from "./keeper.ts";
+import type { Sent, Side } from "./side.ts";
+
+export interface Settings {
+  /** The least dollars at a deposit address that are taken in, in millionths. Less waits there for more. */
+  leastDeposit: bigint;
+  /** Coins that go with an address's first deposit, in sompi */
+  gift: bigint;
+  /** How many blocks of Dahba a request is under before it is paid */
+  requestDepth: number;
+}
+
+export interface World {
+  book: Book;
+  keeper: Keeper;
+  sides: Map<Chain, Side>;
+  settings: Settings;
+  /** Seconds since 1970 */
+  now(): bigint;
+  log(line: string): void;
+}
+
+/** Chains that stopped because something happened that the program cannot explain: a person looks */
+export const stopped = new Map<Chain, string>();
+
+function stop(world: World, chain: Chain, why: string): void {
+  if (!stopped.has(chain)) {
+    world.log(`STOPPED ${chain}: ${why}`);
+  }
+  stopped.set(chain, why);
+}
+
+const sentOf = (row: { raw: string | null; expires: bigint | null }, id: string): Sent => ({ id, raw: row.raw ?? "", expires: row.expires ?? 0n });
+
+/** Whether a transaction of the treasury's is on its way on this chain */
+function treasuryIsBusy(book: Book, chain: Chain): boolean {
+  return book.deposits("sweeping", chain).length > 0 || book.withdrawals("sending", chain).length > 0;
+}
+
+/** Hands a written-down transaction to its chain, and says nothing if the chain will not have it now */
+async function hand(world: World, side: Side, sent: Sent): Promise<void> {
+  try {
+    await side.send(sent.raw);
+  } catch (why) {
+    world.log(`${side.chain} did not take ${sent.id} just now: ${(why as Error).message}`);
+  }
+}
+
+/** Settles the sweeps that are on their way: final, gone, or handed to the chain again */
+export async function settleSweeps(world: World, side: Side): Promise<void> {
+  for (const deposit of world.book.deposits("sweeping", side.chain)) {
+    const sent = sentOf(deposit, deposit.sweep_tx);
+    const standing = await side.standing(sent);
+    if (standing === "final") {
+      world.book.sweepIsFinal(deposit.id, world.settings.gift, world.now());
+      world.log(`${side.chain}: ${deposit.amount} swept from slot ${deposit.slot} in ${deposit.sweep_tx}`);
+    } else if (standing === "gone" && side.inOrder) {
+      stop(world, side.chain, `the sweep ${deposit.sweep_tx} lost its place in the treasury's order`);
+    } else if (standing === "gone") {
+      // The dollars are where they were, and the next look finds them
+      world.book.sweepIsGone(deposit.id);
+      world.log(`${side.chain}: the sweep ${deposit.sweep_tx} did not get on, and is made again`);
+    } else {
+      await hand(world, side, sent);
+    }
+  }
+}
+
+/** Looks at deposit addresses (all of them, or the ones named) and sweeps what is there */
+export async function lookForDeposits(world: World, side: Side, slots?: bigint[]): Promise<void> {
+  if (stopped.has(side.chain)) return;
+  const all = slots ? slots.map((slot) => world.book.accountAt(slot)).filter((account): account is Account => !!account) : world.book.accounts();
+  const idle = all.filter((account) => !world.book.sweeping(side.chain, account.slot));
+  if (idle.length === 0) return;
+  const balances = await side.balances(idle);
+  for (const account of idle) {
+    const amount = balances.get(account.slot) ?? 0n;
+    if (amount < world.settings.leastDeposit || amount === 0n) continue;
+    if (side.inOrder && treasuryIsBusy(world.book, side.chain)) return;
+    const sent = await side.sweep(account, amount);
+    world.book.addSweep({ chain: side.chain, slot: account.slot, amount, sweep_tx: sent.id, raw: sent.raw, expires: sent.expires, seen_at: world.now() });
+    world.log(`${side.chain}: ${amount} at slot ${account.slot}, sweeping in ${sent.id}`);
+    await hand(world, side, sent);
+  }
+}
+
+/** Has the keeper hand out the token for every deposit whose dollars the treasury has */
+export async function handOut(world: World): Promise<void> {
+  for (const deposit of world.book.deposits("swept")) {
+    const account = world.book.accountAt(deposit.slot);
+    if (!account) continue;
+    try {
+      const ask = { reference: referenceOf(deposit), address: account.dahba_address, amount: deposit.amount, coins: deposit.coins };
+      const handed = await world.keeper.handOut(ask);
+      if (handed.done && handed.token_tx) {
+        world.book.depositIsHanded(deposit.id, handed.token_tx, handed.coins_tx ?? null, world.now());
+        world.log(`handed ${deposit.amount} to ${account.dahba_address} for ${ask.reference}: ${handed.token_tx}`);
+      }
+    } catch (why) {
+      const refused = why instanceof Refused && why.status < 500;
+      world.log(`${refused ? "REFUSED" : "not yet"}: the hand-out for ${referenceOf(deposit)}: ${(why as Error).message}`);
+      // The keeper takes one at a time, in order: the rest wait behind this one
+      if (!refused) return;
+    }
+  }
+}
+
+/** Where a note says dollars go: `solana:<address>` or `base:<address>` */
+export function readNote(note: string, sides: Map<Chain, Side>): { chain: Chain; to: string } | { why: string } {
+  const at = note.indexOf(":");
+  const [chain, to] = at < 0 ? ["", ""] : [note.slice(0, at).trim().toLowerCase(), note.slice(at + 1).trim()];
+  const side = sides.get(chain as Chain);
+  if (!side) return { why: "The note names no chain dollars go out on." };
+  if (!side.isAddress(to)) return { why: `The note names no ${chain} address.` };
+  return { chain: side.chain, to };
+}
+
+/** Writes down the requests that are deep enough to stay, and tells the keeper it has them. Answers the ones that still wait. */
+export async function readRequests(world: World): Promise<Request[]> {
+  const waiting: Request[] = [];
+  for (const request of await world.keeper.requests()) {
+    if (request.blocks_since < world.settings.requestDepth) {
+      waiting.push(request);
+      continue;
+    }
+    const read = readNote(request.note, world.sides);
+    const where = "why" in read ? { chain: null, to_address: null, status: "held" as const, why: read.why } : { chain: read.chain, to_address: read.to, status: "listed" as const, why: null };
+    const fresh = world.book.sawWithdrawal({
+      dahba_tx: request.id, amount: BigInt(request.amount), note: request.note, fee: 0n, daa_score: BigInt(request.daa_score), seen_at: world.now(), ...where,
+    });
+    if (fresh) {
+      world.log(`asked out: ${request.amount} to ${request.note} in ${request.id}${where.why ? `, HELD: ${where.why}` : ""}`);
+    }
+    await world.keeper.dealtWith(request.id);
+  }
+  return waiting;
+}
+
+/** Settles the payout that is on its way on a chain, and sends the next one */
+export async function payRequests(world: World, side: Side): Promise<void> {
+  for (const withdrawal of world.book.withdrawals("sending", side.chain)) {
+    const sent = sentOf(withdrawal, withdrawal.out_tx ?? "");
+    const standing = await side.standing(sent);
+    if (standing === "final") {
+      world.book.withdrawalIsPaid(withdrawal.dahba_tx, world.now());
+      world.log(`${side.chain}: paid ${withdrawal.amount - withdrawal.fee} to ${withdrawal.to_address} in ${sent.id}`);
+    } else if (standing === "gone" && side.inOrder) {
+      stop(world, side.chain, `the payout ${sent.id} lost its place in the treasury's order`);
+    } else if (standing === "gone") {
+      world.book.withdrawalIsListedAgain(withdrawal.dahba_tx);
+      world.log(`${side.chain}: the payout ${sent.id} did not get on, and is made again`);
+    } else {
+      await hand(world, side, sent);
+    }
+  }
+  if (stopped.has(side.chain)) return;
+  // One payout at a time on a chain
+  if (world.book.withdrawals("sending", side.chain).length > 0) return;
+  if (side.inOrder && treasuryIsBusy(world.book, side.chain)) return;
+  const next: Withdrawal | undefined = world.book.withdrawals("listed", side.chain)[0];
+  if (!next || !next.to_address) return;
+  const fee = await side.payoutFee(next.to_address);
+  if (next.amount <= fee) {
+    world.book.withdrawalIsHeld(next.dahba_tx, "Less than the fee of the chain it goes out on.");
+    world.log(`HELD: ${next.dahba_tx} asks for ${next.amount}, and the fee is ${fee}`);
+    return;
+  }
+  const pays = next.amount - fee;
+  const treasury = await side.treasury();
+  if (treasury.dollars < pays) {
+    world.log(`${side.chain}: the treasury holds ${treasury.dollars}, and ${next.dahba_tx} needs ${pays}: it waits`);
+    return;
+  }
+  const sent = await side.payout(next.to_address, pays);
+  world.book.withdrawalIsSending(next.dahba_tx, sent.id, sent.raw, sent.expires, fee);
+  await hand(world, side, sent);
+}
+
+/** What a move of the market was, from the market before and after */
+export function readMove(move: MarketMove, virtualTokens: bigint, virtualCoins: bigint) {
+  const [tokensBefore, tokensAfter] = [BigInt(move.tokens_before), BigInt(move.tokens_after)];
+  const [coinsBefore, coinsAfter] = [BigInt(move.coins_before), BigInt(move.coins_after)];
+  const fees = BigInt(move.fees_after) - BigInt(move.fees_before);
+  const [tokens, coins] = [tokensAfter - tokensBefore, coinsAfter - coinsBefore];
+  // Coins leave for tokens: somebody bought coins. Coins come for tokens: somebody sold them.
+  const kind = tokens > 0n && coins < 0n ? "buy" : tokens < 0n && coins > 0n ? "sell" : tokens === 0n && coins === 0n ? "fees" : "keeper";
+  const priceAt = (tokens: bigint, coins: bigint) => {
+    const depth = Number(coins + virtualCoins) / 1e8;
+    return depth > 0 ? Number(tokens + virtualTokens) / 1e6 / depth : 0;
+  };
+  const [price, before] = [priceAt(tokensAfter, coinsAfter), priceAt(tokensBefore, coinsBefore)];
+  const abs = (n: bigint) => (n < 0n ? -n : n);
+  // What the buyer paid, fee and all; what the seller's coins fetched, before the fee came off
+  const dollars = kind === "buy" ? tokens + (fees > 0n ? fees : 0n) : abs(tokens);
+  return { id: move.id, daa_score: BigInt(move.daa_score), time: BigInt(move.time), kind, price, before, coins: abs(coins), tokens: dollars } as const;
+}
+
+/** Takes the market's moves from the keeper into the book, for the chart. Answers the ones that were new. */
+export async function readMoves(world: World, terms: { virtual_tokens: string; virtual_coins: string }): Promise<Move[]> {
+  const moves = await world.keeper.moves();
+  if (moves.length === 0) return [];
+  const [virtualTokens, virtualCoins] = [BigInt(terms.virtual_tokens), BigInt(terms.virtual_coins)];
+  const fresh: Move[] = [];
+  for (const move of moves) {
+    const read: Move = readMove(move, virtualTokens, virtualCoins);
+    if (world.book.sawMove(read)) fresh.push(read);
+  }
+  // Written down first, and only then forgotten by the keeper
+  await world.keeper.movesTaken(moves[moves.length - 1].id);
+  return fresh;
+}
+
+/**
+ * One pass over everything that is on its way. Answers the requests that are not deep enough
+ * yet, or nothing if the keeper could not be asked.
+ */
+export async function pass(world: World): Promise<Request[] | undefined> {
+  let waiting: Request[] | undefined;
+  const step = async (what: string, work: () => Promise<unknown>) => {
+    try {
+      await work();
+    } catch (why) {
+      world.log(`${what}: ${(why as Error).message}`);
+    }
+  };
+  for (const side of world.sides.values()) {
+    await step(`${side.chain} sweeps`, () => settleSweeps(world, side));
+  }
+  await step("hand-outs", () => handOut(world));
+  await step("requests", async () => (waiting = await readRequests(world)));
+  for (const side of world.sides.values()) {
+    await step(`${side.chain} payouts`, () => payRequests(world, side));
+  }
+  return waiting;
+}
+
+export type { Deposit };

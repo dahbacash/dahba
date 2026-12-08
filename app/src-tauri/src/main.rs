@@ -6,19 +6,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(desktop)]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod card;
 mod screens;
 mod server;
 
-use dahba_wallet::{Destination, Line, MAX_SPENDS, OneTimeKey, Pace, Plan, Source, State, Vault, Wallet, format_amount, new_phrase, parse_amount};
-use kaspa_consensus_core::tx::TransactionId;
+use dahba_wallet::{
+    Destination, Forecast, Line, MAX_SPENDS, Market, MarketMove, Pace, Plan, Source, State, TokenPlan, TokenStep, Vault, Wallet,
+    between_saves, format_amount, holds_the_chain_from, new_phrase, parse_amount, rest_after_combining, rest_after_refusals,
+    token::{Descriptor, PLATFORM_FEE_BPS},
+};
+use kaspa_consensus_core::tx::{Transaction, TransactionId};
 use kaspa_consensus_core::{header::Header, network::NetworkType};
 use kaspa_core::{core::Core, info, signals::Shutdown, warn};
+use kaspa_hashes::Hash;
 use kaspa_notify::{
     connection::ChannelType,
     scope::{NewBlockTemplateScope, Scope, VirtualDaaScoreChangedScope},
 };
 use kaspa_rpc_core::{api::rpc::RpcApi, notify::connection::ChannelConnection};
 use kaspa_rpc_service::service::RpcCoreService;
+use kaspa_txscript::extract_script_pub_key_address;
 use kaspa_utils::fd_budget;
 use kaspad_lib::{args::Args, daemon::create_core};
 use serde::{Deserialize, Serialize};
@@ -26,7 +34,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -57,11 +65,44 @@ const CACHE_FILE: &str = "wallet-cache-3-main.dahba";
 const TEST_CACHE_FILE: &str = "wallet-cache-3.dahba";
 const TESTNET_CACHE_FILE: &str = "wallet-cache-3-testnet.dahba";
 const OLD_CACHE_FILES: [&str; 3] = ["wallet-cache.dahba", "wallet-cache-2-main.dahba", "wallet-cache-2.dahba"];
+/// What the wallet's second wallet has read (see `Check`), beside what the wallet itself has read:
+/// on the main network, on the test network of this machine, on the public test network
+const CHECK_FILES: [&str; 3] = ["wallet-check-1-main.dahba", "wallet-check-1.dahba", "wallet-check-1-testnet.dahba"];
+/// The spends the wallet on screen keeps for its second wallet, on the same three
+const SPENDS_FILES: [&str; 3] = ["wallet-spends-1-main.dahba", "wallet-spends-1.dahba", "wallet-spends-1-testnet.dahba"];
+/// A state of the wallet from deep in the chain, written down beside what the wallet has read
+/// (see `App::save_settled_if_due`), on the same three: what a wallet that has just opened goes
+/// back to when the newest blocks it had read left the chain
+const SETTLED_FILES: [&str; 3] = ["wallet-settled-1-main.dahba", "wallet-settled-1.dahba", "wallet-settled-1-testnet.dahba"];
+/// How far under where the wallet has read to that state stands at the least: a minute of the
+/// main network's blocks. A computer that mines can have its feed of blocks stall for some
+/// seconds and go on mining on what it had: those blocks all leave the chain when the feed comes
+/// back.
+const SETTLED_UNDER: u64 = if cfg!(test) { 20 } else { 600 };
+/// The least time between two writings of it
+const SETTLED_INTERVAL: Duration = Duration::from_secs(60);
+/// A wallet this many blocks of blue score behind the newest passes over the blocks that hold
+/// rewards and nothing else, with a second wallet reading them behind it (see `Check`). Nearer
+/// than that it reads every block itself, which takes no longer than the two would.
+const PASSES_OVER_FROM: u64 = if cfg!(test) { 100 } else { 3_000 };
+/// ...and a block further for every this many notes it holds: a wallet that mined holds
+/// hundreds of thousands, half a gigabyte to copy and to write down before it passes over anything
+const PASSES_OVER_NOTES: u64 = 4;
+/// While the second wallet reads, the wallet on screen looks at the chain this often
+const LOOKS_EVERY: Duration = Duration::from_secs(2);
 /// The screen is told about changes with this event and then asks for the overview again
 const CHANGED: &str = "wallet-changed";
+/// Told to the screens when the wallet may have been opened or locked under them
+const STATUS_CHANGED: &str = "status-changed";
 const MINING_PROGRESS: &str = "mining-progress";
 /// Told once a second while mining: how fast this app hashes and what the network is doing
 const MINING_STATS: &str = "mining-stats";
+/// Told when mining has ended, with how many blocks it found (nothing if it ended on a failure).
+/// The page that started it has the answer of its call; a page loaded anew meanwhile (newer
+/// screens) has only this.
+const MINING_ENDED: &str = "mining-ended";
+/// What a start is answered while the app mines. The screens know these words.
+const ALREADY_MINING: &str = "Already mining.";
 const SEND_PROGRESS: &str = "send-progress";
 /// Told when what is known about a newer version of the app changed
 const UPDATE_CHANGED: &str = "update-changed";
@@ -74,18 +115,47 @@ const UPDATE_ANSWERS_WITHIN: Duration = Duration::from_secs(20);
 const UPDATE_ARRIVES_WITHIN: Duration = Duration::from_secs(30 * 60);
 /// How long newer screens may take to arrive: a file of a few hundred kilobytes
 const SCREENS_ARRIVE_WITHIN: Duration = Duration::from_secs(60);
-/// How often an app that stays open asks whether there is a newer version
-const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often an app that stays open asks whether there is a newer version, or newer screens for
+/// this one: two small files of the site. Often, so that what was published is in an open app
+/// within minutes and not an hour later.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The longest it waits between two asks that got no answer, or two tries to take a newer version
+/// that failed, however many in a row
+const UPDATE_WAITS_AT_MOST: Duration = Duration::from_secs(60 * 60);
+/// How long nobody must have pressed a key or a button in the window before the app takes a
+/// newer version by itself: whoever is at the window is not cut off
+const UPDATE_WAITS_FOR_QUIET: Duration = Duration::from_secs(3 * 60);
+/// How long an app that just opened gives its person to start on something
+const UPDATE_NOT_BEFORE: Duration = Duration::from_secs(10);
+/// How often the app looks whether the moment to take a newer version by itself has come
+const UPDATE_LOOKS_EVERY: Duration = Duration::from_secs(15);
+/// How soon it tries again after it could not take one. Twice as long after each try in a row
+/// that failed, never longer than `UPDATE_WAITS_AT_MOST`.
+const UPDATE_TRIES_AGAIN: Duration = Duration::from_secs(60);
+/// How many times an app puts one version in its place by itself. After that this version waits
+/// for a press: an update that does not hold must not start the app over and over.
+const UPDATE_TRIES: u32 = 2;
+/// Which version the app last put in its place by itself, and how many times (`UPDATE_TRIES`)
+const UPDATE_TRIED_FILE: &str = "update-tried";
+/// How soon it asks again when it got no answer: the line was not up yet as the app opened, or
+/// the site was away for a moment. Twice as long after each ask in a row that got none.
+const UPDATE_ASKS_AGAIN: Duration = Duration::from_secs(30);
+
+/// How long the app waits before it asks again whether there is a newer version, after `failed`
+/// asks in a row that got no answer
+fn asks_for_update_after(failed: u32) -> Duration {
+    match failed {
+        0 => UPDATE_CHECK_EVERY,
+        failed => UPDATE_ASKS_AGAIN.saturating_mul(1u32 << (failed - 1).min(16)).min(UPDATE_WAITS_AT_MOST),
+    }
+}
 /// The app's own settings, beside the wallet file
 const SETTINGS_FILE: &str = "settings.json";
-/// An open wallet's key on its way to the next run of the app, when a switch of networks starts
-/// the app again: sealed under a key made for that once, which travels in `HANDOFF_VARIABLE` and
-/// never in a file. The next run takes the file away at its start, whatever it holds.
-const HANDOFF_FILE: &str = "handoff";
-/// The one-time key `HANDOFF_FILE` is sealed under, among the variables of the run that is handed the wallet
-const HANDOFF_VARIABLE: &str = "DAHBA_HANDOFF";
-/// A handing-over is taken within this long. The next run starts within a second or two.
-const HANDOFF_GOOD_FOR: Duration = Duration::from_secs(60);
+/// Left in the data folder by an app that was mining with no end when it started again for a newer
+/// version of itself: the mining goes on in the app that opens next, and the file goes
+const MINING_GOES_ON_FILE: &str = "mining-goes-on";
+/// How long a switch of networks waits for the node it leaves to be gone from memory
+const LEAVING_WAITS: Duration = Duration::from_secs(20);
 /// How long the background combining waits for its last transaction to show up on the chain before
 /// it tries again. On the local test network a transaction waits until somebody mines.
 const COMBINE_PATIENCE: Duration = Duration::from_secs(600);
@@ -108,6 +178,15 @@ const TIP_IS_OLD_AFTER: Duration = Duration::from_secs(60);
 /// How far the node's newest block may be ahead of what the wallet last read up to before the
 /// wallet counts as behind: five seconds' worth
 const BEHIND_AFTER: u64 = 50;
+/// The same for a wallet that reads through the network's always-on node: fifteen seconds' worth.
+/// It hears of no new block there and looks every `SERVER_LOOKED_AT_EVERY`, and through Tor a
+/// look takes a second or two by itself (with five seconds' worth and a look every five seconds,
+/// a wallet that was up to date read as behind between two looks).
+const BEHIND_AFTER_THROUGH_SERVER: u64 = 150;
+/// How often a wallet that reads through the network's always-on node looks for new blocks there
+const SERVER_LOOKED_AT_EVERY: Duration = Duration::from_secs(2);
+/// After the network's node was found to be no further than this app's own, how long until it is asked again
+const SERVER_NO_BETTER_FOR: Duration = Duration::from_secs(30);
 /// How often the screen is told how many blocks a mining without an end has found
 const MINING_SAYS_EVERY: Duration = Duration::from_millis(250);
 /// How long the network's node is given to answer one question, through Tor
@@ -118,6 +197,19 @@ const SERVER_ANSWERS_WITHIN: Duration = Duration::from_secs(15);
 const SERVER_BLOCK_IS_OLD_AFTER: Duration = Duration::from_secs(2);
 /// After the network's node could not be reached or would not serve, how long until it is asked again
 const SERVER_ASKED_AGAIN_AFTER: Duration = Duration::from_secs(5);
+/// For how long the computer is kept awake when the app starts again while it mines: until the app
+/// that opens in its place mines and asks for that itself, which takes seconds (see `awake`)
+const AWAKE_OVER_A_RESTART: Duration = Duration::from_secs(300);
+/// How long the app waits for its node to stop, when it closes and before a newer version is put
+/// in its place. A node stops in seconds, unless it is working out the chain's proof for a node
+/// that joins: that work is not given up when the node is told to stop, and it can take hours on
+/// a long chain. An update that waited behind it kept an app closed, and its mining off, for all
+/// of that time. What the node has on disk is written so that a program that ends at any moment
+/// leaves it whole, so past this wait the app goes on without it.
+const NODE_STOPS_WITHIN: Duration = Duration::from_secs(60);
+/// For how long this app's node is taken to still hold the chain from its first block after it
+/// said so (see `App::own_node_is_whole`)
+const WHOLE_ASKED_AGAIN_AFTER: Duration = Duration::from_secs(60);
 /// How many blocks this app's node may be behind the network's always-on node when the app goes
 /// over to mining on it: ten seconds' worth. It hears of a block a moment after that node does.
 const OWN_NODE_MAY_BE_BEHIND: u64 = 100;
@@ -156,6 +248,21 @@ const NETWORK_RATE_WINDOW: u32 = 1000;
 const HASHES_TOLD_EVERY: u64 = 256;
 /// What the wallet read from the chain is saved this often at most, and when it locks or the app quits
 const CACHE_INTERVAL: Duration = Duration::from_secs(5);
+/// Where a wallet made on this computer is to begin reading, kept until it has begun: the network
+/// and the block (see `App::note_where_made`)
+const MADE_FILE: &str = "wallet-made.json";
+/// How long the making of a wallet waits for that, for a phrase that has not heard yet. Without
+/// the answer the wallet reads the whole chain.
+const MADE_WAIT: Duration = Duration::from_secs(8);
+/// A node that is with the network and still does not know the block a new wallet is to begin
+/// under, for this long, never will: the wallet then reads everything
+const MADE_BLOCK_UNKNOWN_FOR: Duration = Duration::from_secs(600);
+/// While the wallet has much to read, the screen is told how far it is this often
+const READING_SAYS_EVERY: Duration = Duration::from_secs(1);
+/// How long the app's closing waits for the wallet, to save what it has read. The wallet is let
+/// go between two answers of the node, so this is the time one answer takes to apply and to spare.
+/// What is not saved is read again at the next start.
+const CLOSING_WAITS: Duration = Duration::from_secs(5);
 
 const LOCKED: &str = "The wallet is locked.";
 
@@ -244,6 +351,14 @@ mod awake {
             }
         }
     }
+
+    /// Nothing on Windows so far. A PC counts its idle time anew from the moment a request like
+    /// the one above is given back, as far as Windows' own description goes, so it should not go
+    /// to sleep in the moment between this app and the one that opens in its place (see the
+    /// Mac's). Not tested on Windows.
+    pub fn over_a_restart(_seconds: u64) -> Option<u32> {
+        None
+    }
 }
 
 /// A Mac: the system's own `caffeinate`, told to keep the computer from idle sleep until this app
@@ -271,6 +386,23 @@ mod awake {
             let _ = self.0.wait();
         }
     }
+
+    /// Keeps the computer awake while the app starts again and its mining goes on: a second
+    /// `caffeinate` that is not tied to this app and ends by itself after `seconds`. The one that
+    /// is tied to the app goes with it, and the app that opens in its place asks anew two or three
+    /// seconds later. A Mac that nobody has touched for longer than its sleep time goes to sleep
+    /// in that moment, and stays asleep with the new app mining.
+    /// Returns the process's id.
+    pub fn over_a_restart(seconds: u64) -> Option<u32> {
+        std::process::Command::new("/usr/bin/caffeinate")
+            .args(["-i", "-t", &seconds.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()
+            .map(|child| child.id())
+    }
 }
 
 /// Elsewhere (Linux, a phone) nothing is asked for: no download is made for those yet, and a phone
@@ -284,6 +416,10 @@ mod awake {
             Some(Self)
         }
     }
+
+    pub fn over_a_restart(_seconds: u64) -> Option<u32> {
+        None
+    }
 }
 
 struct Node {
@@ -295,6 +431,9 @@ struct Node {
     /// node to stay with (`peer.txt`) or runs the test network of this machine mines on whatever
     /// it has.
     joins: bool,
+    /// Dropped with the node, after all of the above: whoever holds the other end then knows
+    /// that the node has let go of its files (`Running::switch`)
+    gone: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Node {
@@ -379,7 +518,7 @@ impl Node {
             .max(64);
         let (core, rpc) = create_core(args, budget);
         let workers = Mutex::new(Some(core.start()));
-        Self { core, workers, rpc, joins }
+        Self { core, workers, rpc, joins, gone: Mutex::new(None) }
     }
 
     /// Whether the node was stopped
@@ -393,6 +532,27 @@ impl Node {
             self.core.join(workers);
         }
     }
+}
+
+/// Does `work` on a thread of its own and waits for it, for `limit` at most. Whether it was done by
+/// then; work that was not goes on behind.
+fn done_within(limit: Duration, work: impl FnOnce() + Send + 'static) -> bool {
+    let (done, waits) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    waits.recv_timeout(limit).is_ok()
+}
+
+/// Stops the app's node and waits for it, for `NODE_STOPS_WITHIN` at most. Whether it stopped.
+fn node_stops(app: &Arc<App>) -> bool {
+    let stops = app.clone();
+    let stopped = done_within(NODE_STOPS_WITHIN, move || stops.node.stop());
+    if !stopped {
+        warn!("The node had not stopped after {} seconds: the app goes on without waiting for it", NODE_STOPS_WITHIN.as_secs());
+    }
+    stopped
 }
 
 /// How many threads the processor runs at once
@@ -446,11 +606,70 @@ fn start_chain_over_once(node_dir: &Path, network_folder: &str) {
     }
 }
 
-/// Tries nonces on half of the processor's cores until one makes the header's hash low enough for
-/// its difficulty, or until `stop` is set: the work on a block is given up when it is no longer
-/// worth finishing (a newer block came, or mining was stopped). `None` then. Every hash tried is
-/// added to `hashes`.
+/// Looks for a nonce that makes the header's hash low enough for its difficulty, until one is found
+/// or `stop` is set: the work on a block is given up when it is no longer worth finishing (a newer
+/// block came, or mining was stopped). `None` then. Every hash tried is added to `hashes`.
+///
+/// On the graphics card where the computer has one that is faster than its processor (`card.rs`),
+/// on the processor otherwise.
 fn find_nonce(header: &Header, stop: &AtomicBool, hashes: &AtomicU64) -> Option<u64> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(searched) = card::find_nonce(header, stop, hashes, processor_rate) {
+        return searched;
+    }
+    find_nonce_on_processor(header, stop, hashes)
+}
+
+/// The name of the graphics card that mines; `None` while the processor does
+fn mining_card() -> Option<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    return card::name();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    None
+}
+
+/// The names of this computer's graphics cards, as "Mine with" offers them
+fn mining_cards() -> Vec<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    return card::names().to_vec();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    Vec::new()
+}
+
+/// Whether "Mine with" may be set to this on this computer: the fastest, the processor, or one of its cards
+fn offered_to_mine_with(with: &str) -> bool {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    return card::offers(with);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    matches!(with, "fastest" | "processor")
+}
+
+/// Tells the search what was picked to mine with
+fn mine_with(with: &str) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    card::pick(with);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = with;
+}
+
+/// How many hashes a second the processor makes when it mines: a fifth of a second of the search
+/// itself, with a target no hash passes. Asked once, when a graphics card is compared with it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn processor_rate() -> f64 {
+    let mut header = Header::from_precomputed_hash(Default::default(), vec![]);
+    header.bits = 0x03000001;
+    let (stop, hashes) = (AtomicBool::new(false), AtomicU64::new(0));
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| find_nonce_on_processor(&header, &stop, &hashes));
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Relaxed);
+    });
+    hashes.load(Ordering::Relaxed) as f64 / began.elapsed().as_secs_f64()
+}
+
+/// The search on half of the processor's cores
+fn find_nonce_on_processor(header: &Header, stop: &AtomicBool, hashes: &AtomicU64) -> Option<u64> {
     let threads = mining_threads() as u64;
     let state = kaspa_pow::State::new(header);
     let found = AtomicU64::new(0);
@@ -490,6 +709,31 @@ fn find_nonce(header: &Header, stop: &AtomicBool, hashes: &AtomicU64) -> Option<
 }
 
 /// An unlocked wallet
+/// The node that answers for the wallet: this app's own, or the network's always-on node while
+/// the app's own is still fetching the chain (see `App::asked`)
+#[derive(Clone)]
+enum Asked {
+    Own,
+    Theirs(Arc<server::Server>),
+}
+
+/// Runs `$body` with `$rpc` as the node `$asked` names. The two are of different types (the node
+/// inside this app, and a connection to one elsewhere), and what the wallet asks takes either.
+macro_rules! asking {
+    ($app:expr, $asked:expr, |$rpc:ident| $body:expr) => {
+        match &$asked {
+            Asked::Own => {
+                let $rpc = $app.node.rpc.as_ref();
+                $body
+            }
+            Asked::Theirs(server) => {
+                let $rpc = server.rpc();
+                $body
+            }
+        }
+    };
+}
+
 struct Session {
     wallet: Wallet,
     vault: Vault,
@@ -497,75 +741,76 @@ struct Session {
     has_password: bool,
     /// When what the wallet read from the chain was last saved
     saved: Instant,
+    /// What that save cost: how long it took and how many bytes it wrote
+    save_cost: (Duration, usize),
     /// Why the wallet could not read the chain last time, if it could not
     trouble: Option<String>,
     /// The blue score of the node's newest block when the wallet last read all there was for it
     read_to: Option<u64>,
     /// How far behind the newest block the wallet reads, as the chain moves or stands still
     pace: Pace,
+    check: Option<Check>,
+    /// The settled state that was last written down (see `SETTLED_FILES`): the blue score it
+    /// stands at, when, and what the writing cost. None until this run of the app has written one.
+    settled: Option<(u64, Instant, (Duration, usize))>,
+    /// When this wallet was opened, and whether the log was told yet how long it then took to be
+    /// up to date with the network
+    opened: Instant,
+    told_up_to_date: bool,
+}
+
+/// A second wallet of the same phrase, which reads every block while the one on screen passes
+/// over the blocks that hold rewards and nothing else.
+///
+/// A wallet that is far behind (restored from its phrase, or opened after days) shows its
+/// payments within seconds that way. Which rewards are its own only its keys can tell, one reward
+/// at a time: this wallet does that behind the screen, from where the wallet stood before it
+/// passed over anything, and what it has read is taken over when it has caught up. What it has
+/// found so far shows in the balance as it goes (`Wallet::found_beside`): the wallet on screen
+/// keeps the nullifiers of the payments it applies meanwhile, so that a coin found here and
+/// spent further up the chain is not counted.
+struct Check {
+    wallet: Wallet,
+    saved: Instant,
+    /// What the last save of it cost: how long it took, and how many bytes
+    save_cost: (Duration, usize),
+}
+
+/// What is saved of the nullifiers the wallet on screen keeps for its second wallet
+#[derive(Serialize, Deserialize)]
+enum Spends {
+    Kept(Vec<[u8; 32]>),
+    /// More than a wallet keeps: nothing found shows before the second wallet has caught up
+    TooMany,
 }
 
 impl Session {
-    /// `behind` is how many blocks the wallet stays behind the newest one while blocks arrive
-    fn new(mut wallet: Wallet, vault: Vault, has_password: bool, behind: u64) -> Self {
+    /// `behind` is how many blocks the wallet stays behind the newest one while blocks arrive.
+    /// `check` is the second wallet of one that was passing over when it was last saved.
+    fn new(mut wallet: Wallet, vault: Vault, has_password: bool, behind: u64, check: Option<Wallet>) -> Self {
         wallet.stay_behind(behind);
+        // With a second wallet reading behind it, this one passes over
+        wallet.pass_over_rewards(check.is_some());
         let pace = Pace::new(behind, CHAIN_IS_STILL_AFTER);
-        Self { wallet, vault, has_password, saved: Instant::now(), trouble: None, read_to: None, pace }
+        let check = check.map(|wallet| Check { wallet, saved: Instant::now(), save_cost: Default::default() });
+        Self {
+            wallet,
+            vault,
+            has_password,
+            saved: Instant::now(),
+            save_cost: Default::default(),
+            trouble: None,
+            read_to: None,
+            pace,
+            check,
+            settled: None,
+            opened: Instant::now(),
+            told_up_to_date: false,
+        }
     }
 }
 
 /// Writes a file so that it is either the old one or the new one, never half of each
-/// Puts an open wallet's key down for the app's next run, sealed, in a file only this user reads.
-/// Returns the key it is sealed under, which goes to the next run another way.
-fn put_handoff(dir: &Path, vault: &Vault) -> std::io::Result<OneTimeKey> {
-    use std::io::Write;
-    let (sealed, once) = vault.hand_on();
-    let path = dir.join(HANDOFF_FILE);
-    let _ = std::fs::remove_file(&path);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(&sealed)?;
-    Ok(once)
-}
-
-/// What the run before handed on, if it did so a moment ago and `once` is the key it went with.
-/// The file is gone after this look, whatever it held and whether or not it was taken.
-fn take_handoff(dir: &Path, once: Option<String>) -> Option<(Vec<u8>, OneTimeKey)> {
-    let path = dir.join(HANDOFF_FILE);
-    let age = std::fs::metadata(&path).and_then(|file| file.modified()).ok().and_then(|at| at.elapsed().ok());
-    let sealed = std::fs::read(&path).ok();
-    let _ = std::fs::remove_file(&path);
-    let once = OneTimeKey::from_text(&once?)?;
-    Some((sealed.filter(|_| age.is_some_and(|age| age < HANDOFF_GOOD_FOR))?, once))
-}
-
-/// Starts the app again as `AppHandle::restart` does, with the key of a handing-over among the
-/// next run's variables: in no file and on no command line. Says whether the next run was started.
-fn start_again_with(handle: &AppHandle, once: &OneTimeKey) -> bool {
-    use std::process::{Command, Stdio};
-    let env = handle.env();
-    let Ok(binary) = tauri::process::current_binary(&env) else { return false };
-    let arguments = env.args_os.iter().skip(1);
-    let once = once.to_text();
-    // On a Mac an app in its bundle is started through LaunchServices, as the usual restart does
-    // it: the new run is then launchd's and not this one's child. It gets the variables `open` has.
-    #[cfg(target_os = "macos")]
-    if let Some(bundle) = binary.parent().filter(|at| at.ends_with("Contents/MacOS")).and_then(|at| at.parent()?.parent()) {
-        return Command::new("/usr/bin/open")
-            .args(["-n", "-g"])
-            .arg(bundle)
-            .arg("--args")
-            .args(arguments)
-            .env(HANDOFF_VARIABLE, once.as_str())
-            .stdin(Stdio::null())
-            .output()
-            .is_ok_and(|opened| opened.status.success());
-    }
-    Command::new(binary).args(arguments).env(HANDOFF_VARIABLE, once.as_str()).stdin(Stdio::null()).spawn().is_ok()
-}
-
 fn write_whole(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let draft = path.with_extension("part");
     std::fs::write(&draft, contents)?;
@@ -583,6 +828,9 @@ struct Status {
     unlocked: bool,
     /// Whether opening the wallet takes a password
     has_password: bool,
+    /// Whether a wallet can be put in the place of the one that is here (`replace_wallet`): what
+    /// the screens offer under a password that was forgotten. A program before 0.2.25 does not say.
+    replaces: bool,
 }
 
 #[derive(Serialize)]
@@ -667,6 +915,29 @@ struct Overview {
     /// How much of the chain the wallet has read, from 0 to 1. Not there while the node still
     /// fetches the chain: how long that chain is, is not known here.
     read_part: Option<f64>,
+    /// While block rewards are still being looked for behind the wallet (see `Check`): how much
+    /// of the chain that has covered, from 0 to 1
+    checking_part: Option<f64>,
+}
+
+/// A payment proven before its form is sent (see `App::prove_ahead`)
+struct Ahead {
+    /// What the form said: from where, to whom, how much
+    key: String,
+    plans: Vec<Plan>,
+    /// The transactions proven so far, in the order of the plans
+    sealed: Mutex<Vec<Transaction>>,
+    /// False once another payment took its place: no more of it is proven
+    wanted: AtomicBool,
+    /// No more comes: all of it is proven, or it was given up
+    ended: AtomicBool,
+}
+
+/// How many transactions one question about what the node holds is of, at most
+const MOST_ASKED_OF: usize = 20;
+
+fn ahead_key(from: &str, to: Option<&str>, amount: &str) -> String {
+    format!("{from}\n{}\n{amount}", to.unwrap_or_default().trim())
 }
 
 fn total_of(plans: &[Plan]) -> (u64, u64) {
@@ -675,6 +946,12 @@ fn total_of(plans: &[Plan]) -> (u64, u64) {
 
 #[derive(Serialize, Deserialize)]
 struct Settings {
+    /// Whether the wallet combines pieces by itself. On until it is switched off: a payment out
+    /// of one piece is the quickest there is, and what combining writes is kept out of the list
+    /// of transactions unless asked for. (In 0.2.17 and 0.2.18 it was off at first.) Up to
+    /// version 0.2.15 it was kept as `auto_combine`; a file of then says nothing the user chose,
+    /// so that word is not read.
+    #[serde(default = "on", rename = "combine_by_itself")]
     auto_combine: bool,
     /// Whether the app asks by itself if there is a newer version. A file written before this
     /// setting existed does not have it, and it is on then
@@ -684,16 +961,25 @@ struct Settings {
     /// this setting existed does not have it, and it is the main network then
     #[serde(default)]
     test_network: bool,
+    /// What mines: the fastest of what the computer has, its processor, or a graphics card by its
+    /// name. A file written before this setting existed does not have it, and it is the fastest then
+    #[serde(default = "fastest")]
+    mine_with: String,
 }
 
 fn on() -> bool {
     true
 }
 
+/// What mines when nothing else was picked: a graphics card where there is one faster than the processor
+fn fastest() -> String {
+    "fastest".to_string()
+}
+
 impl Settings {
     fn load(dir: &Path) -> Self {
         let saved = std::fs::read(dir.join(SETTINGS_FILE)).ok().and_then(|file| serde_json::from_slice(&file).ok());
-        saved.unwrap_or(Self { auto_combine: true, check_updates: true, test_network: false })
+        saved.unwrap_or(Self { auto_combine: true, check_updates: true, test_network: false, mine_with: fastest() })
     }
 
     fn save(&self, dir: &Path) {
@@ -730,6 +1016,143 @@ struct Quote {
     to_private: bool,
 }
 
+/// One token that trades in a market, and what the wallet holds of it. The browser wallet answers
+/// the same.
+#[derive(Serialize)]
+struct TokenRow {
+    id: String,
+    name: String,
+    ticker: String,
+    decimals: u8,
+    /// In whole tokens, as text, like every amount of the token here
+    supply: String,
+    /// The address that launched it, where the wallet knows it
+    creator: Option<String>,
+    /// Whether this wallet launched it
+    mine: bool,
+    /// What a trade leaves in the market for the creator and for the platform, in percent
+    creator_fee: f64,
+    platform_fee: f64,
+    /// Coins for one whole token
+    price: f64,
+    /// The price of the whole supply, in coins
+    market_cap: f64,
+    /// The coins that trade in the market, the fees it owes, the tokens in it
+    coins: String,
+    fees: String,
+    in_market: String,
+    /// What the wallet holds of it in public
+    held: String,
+    /// The hash of more to know about the token; zeros for nothing
+    extra: String,
+}
+
+impl TokenRow {
+    fn of(wallet: &Wallet, id: Hash, descriptor: &Descriptor, market: &Market, held: u64, network: NetworkType) -> Self {
+        let price = market.price(descriptor.decimals);
+        let supply = descriptor.supply as f64 / 10f64.powi(i32::from(descriptor.decimals));
+        let creator = wallet.creator_script(id).and_then(|script| extract_script_pub_key_address(&script, network.into()).ok());
+        let percent = |bps: u16| f64::from(bps) / 100.0;
+        Self {
+            id: id.to_string(),
+            name: descriptor.name.clone(),
+            ticker: descriptor.ticker.clone(),
+            decimals: descriptor.decimals,
+            supply: descriptor.format(descriptor.supply),
+            creator: creator.map(|address| address.to_string()),
+            mine: wallet.is_own(&descriptor.creator),
+            creator_fee: percent(descriptor.creator_fee_bps),
+            platform_fee: percent(PLATFORM_FEE_BPS),
+            price,
+            market_cap: price * supply,
+            coins: format_amount(market.reserve()),
+            fees: format_amount(market.fees),
+            in_market: descriptor.format(market.tokens),
+            held: descriptor.format(held),
+            extra: descriptor.extra.iter().map(|byte| format!("{byte:02x}")).collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TokensAnswer {
+    /// Whether this network has tokens, and the wallet has read enough of the chain to show them
+    on: bool,
+    /// The network the wallet is on, as the wallet's own screens name it
+    network: &'static str,
+    /// The coins the wallet can trade with right now: its public balance
+    coins: String,
+    /// The wallet's first public address: every app that holds the phrase names the same one
+    /// where an address has to stay the same, as for what is paid in from other networks
+    first_address: String,
+    tokens: Vec<TokenRow>,
+}
+
+/// A swap as the screens show it: a trade, with everything the wallet does before it by itself
+#[derive(Serialize)]
+struct SwapQuote {
+    side: &'static str,
+    ticker: String,
+    /// Tokens got (a buy) or given (a sale)
+    tokens: String,
+    /// Coins paid (a buy) or got (a sale)
+    coins: String,
+    /// The fee the trade leaves in the market, and whether that is tokens and not coins
+    market_fee: String,
+    fee_in_tokens: bool,
+    /// The network fees of every transaction it takes, and how many those are
+    network_fee: String,
+    transactions: usize,
+    /// Coins that go under the holding it makes; with a minus, coins that come back from under
+    /// the holdings it ends
+    under: String,
+    /// Coins for one whole token: in the market now, in this trade, and in the market after it
+    price_now: f64,
+    price: f64,
+    price_after: f64,
+}
+
+#[derive(Serialize)]
+struct Traded {
+    id: String,
+    tokens: String,
+    coins: String,
+}
+
+/// A payment of a token as the screens show it
+#[derive(Serialize)]
+struct TokenQuote {
+    ticker: String,
+    network_fee: String,
+    transactions: usize,
+    /// Coins that go with the payment, under the holding it makes
+    under: String,
+}
+
+/// What the wallet was asked to do with a token, from the first transaction of it to the last
+enum Intent {
+    Trade { token: Hash, buy: bool, amount: u64 },
+    Pay { token: Hash, to: kaspa_addresses::Address, amount: u64, note: Vec<u8> },
+}
+
+/// How many times a trade is worked out again on a newer market when the one it was built on is
+/// gone by the time the node hears of it
+const TRADE_TRIES: usize = 4;
+/// How long a swap or a payment of a token waits for one of its transactions to be in a block
+/// before it gives up on the ones after it
+const STEP_PATIENCE: Duration = Duration::from_secs(180);
+/// How often it looks whether the wallet has read that block
+const STEP_LOOKS_EVERY: Duration = Duration::from_millis(250);
+
+fn token_id(text: &str) -> CommandResult<Hash> {
+    text.parse().map_err(|_| "That is not a token.".to_string())
+}
+
+/// An amount of coins that may be less than nothing, as text
+fn signed_amount(sompi: i64) -> String {
+    format!("{}{}", if sompi < 0 { "-" } else { "" }, format_amount(sompi.unsigned_abs()))
+}
+
 /// What the screens are told about newer versions of the app
 #[derive(Clone, Serialize)]
 struct UpdateStatus {
@@ -738,8 +1161,59 @@ struct UpdateStatus {
     /// Whether newer screens for this version can be taken: fetched in seconds and shown without
     /// a restart. Never together with `available`, whose program brings its own screens.
     small: bool,
-    /// Whether the app asks by itself if there is one
+    /// Whether the app asks by itself if there is one, and takes it by itself
     automatic: bool,
+    /// Whether one is being fetched and put in place just now, pressed for or not
+    installing: bool,
+}
+
+/// What the app looks at before it takes a newer version by itself (`takes_by_itself`)
+struct Moment {
+    /// The setting "Update automatically"
+    automatic: bool,
+    /// How long this run of the app has been open
+    open_for: Duration,
+    /// How long ago a key or a button was last pressed in the window, if ever in this run
+    quiet_for: Option<Duration>,
+    has_wallet: bool,
+    /// A payment is on its way out
+    sending: bool,
+}
+
+/// Whether this is a moment at which the app may replace itself without a press: nobody is at
+/// the window, and nothing that is going on would be cut off. Mining is not: it goes on in the
+/// app that opens next (`mining_goes_on_after_restart`). A window without a wallet that was
+/// touched is somebody on the way to one.
+fn takes_by_itself(moment: &Moment) -> bool {
+    moment.automatic
+        && moment.open_for >= UPDATE_NOT_BEFORE
+        && !moment.sending
+        && match moment.quiet_for {
+            None => true,
+            Some(quiet) => moment.has_wallet && quiet >= UPDATE_WAITS_FOR_QUIET,
+        }
+}
+
+/// How long the app waits after `failed` tries in a row to take a newer version by itself
+fn tries_update_again_after(failed: u32) -> Duration {
+    UPDATE_TRIES_AGAIN.saturating_mul(1u32 << failed.saturating_sub(1).min(16)).min(UPDATE_WAITS_AT_MOST)
+}
+
+/// When a key or a button was last pressed in the window; never yet, in an app that just opened
+static TOUCHED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How many times this app put `version` in its place by itself
+fn tried_by_itself(dir: &Path, version: &str) -> u32 {
+    let Ok(noted) = std::fs::read_to_string(dir.join(UPDATE_TRIED_FILE)) else { return 0 };
+    match noted.split_once(' ') {
+        Some((of, times)) if of == version => times.trim().parse().unwrap_or(UPDATE_TRIES),
+        _ => 0,
+    }
+}
+
+/// Notes one more such try
+fn tries_by_itself(dir: &Path, version: &str) {
+    let _ = std::fs::write(dir.join(UPDATE_TRIED_FILE), format!("{version} {}", tried_by_itself(dir, version).saturating_add(1)));
 }
 
 #[derive(Clone, Serialize)]
@@ -810,6 +1284,12 @@ impl Fetching {
 /// What mines in this app, and what the network is doing right now: asked when the mining figures are opened
 #[derive(Clone, Serialize)]
 struct Miner {
+    /// What was picked to mine with: "fastest", "processor" or the name of a graphics card
+    with: String,
+    /// The graphics cards of this computer, by their names
+    cards: Vec<String>,
+    /// The graphics card that mines, by its name; none while the processor does
+    card: Option<String>,
     /// The processor's name, or empty when the system does not say
     processor: &'static str,
     /// How many of the processor's threads mine, and how many it has
@@ -819,6 +1299,11 @@ struct Miner {
     /// As in `MiningStats`, which brings newer ones while mining
     network_hashrate: Option<u64>,
     difficulty: Option<f64>,
+    /// Whether the app is mining right now: a page loaded anew under it starts from this
+    mining: bool,
+    /// Whether mining with no end was going on when the app started again for a newer version:
+    /// the window then starts it again, once, as a press on "Start mining" would
+    resumes: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -828,6 +1313,88 @@ struct MiningStats {
     /// Hashes a second of all miners together, going by the newest blocks. Not known on a chain too short to tell.
     network_hashrate: Option<u64>,
     difficulty: Option<f64>,
+    /// The graphics card that mines, by its name; none while the processor does. A card that was
+    /// picked takes over some seconds into a mining, and this says when.
+    card: Option<String>,
+}
+
+/// Whether the app that ran in this data folder before was mining with no end when it started
+/// again for a newer version of itself. The note it left goes with the asking.
+fn mining_was_going_on(dir: &Path) -> bool {
+    std::fs::remove_file(dir.join(MINING_GOES_ON_FILE)).is_ok()
+}
+
+/// As `mining_was_going_on`, with the reward addresses the note holds: those a wallet with a
+/// password made for the app that opens next (`Carried`). None for a wallet that opens by itself,
+/// and none of another network or another kind than a wallet's private ones.
+fn mining_that_was_going_on(dir: &Path, network: NetworkType) -> (bool, Option<Arc<Carried>>) {
+    let noted = std::fs::read_to_string(dir.join(MINING_GOES_ON_FILE)).unwrap_or_default();
+    let addresses: Vec<kaspa_addresses::Address> = noted
+        .lines()
+        .filter_map(|line| kaspa_addresses::Address::try_from(line).ok())
+        .filter(|address| address.prefix == kaspa_addresses::Prefix::from(network) && address.version == kaspa_addresses::Version::Shielded)
+        .collect();
+    let carried = (!addresses.is_empty()).then(|| Arc::new(Carried { addresses, next: AtomicUsize::new(0), wallet: OnceLock::new() }));
+    (mining_was_going_on(dir), carried)
+}
+
+/// How many reward addresses a wallet with a password makes for the app that opens next. One is
+/// named by each block that app finds, so this many blocks are found before an address is named
+/// a second time, which would tell that the two blocks are one miner's.
+const REWARD_ADDRESSES_CARRIED: usize = 100_000;
+
+/// Reward addresses a wallet with a password made before the app started again for a newer
+/// version of itself. That app comes up with the wallet shut, and making an address takes a key
+/// that is behind the password. The key itself does not cross the restart: whoever reads it sees
+/// what the wallet receives. An address shows nobody anything.
+struct Carried {
+    addresses: Vec<kaspa_addresses::Address>,
+    /// How many blocks named one of them: the next block names the next, and after the last the first again
+    next: AtomicUsize,
+    /// The wallet's own maker of addresses, from the moment its password is typed
+    wallet: OnceLock<dahba_wallet::RewardAddresses>,
+}
+
+/// Where the rewards of a mining go
+enum Rewards {
+    /// To the wallet that was open when it began: a new private address with every block
+    Wallet(dahba_wallet::RewardAddresses),
+    /// To a wallet nobody has opened since the app started again
+    Carried(Arc<Carried>),
+}
+
+impl Rewards {
+    /// The address the next block names
+    fn next(&self) -> kaspa_addresses::Address {
+        match self {
+            Self::Wallet(wallet) => wallet.next(),
+            Self::Carried(carried) => match carried.wallet.get() {
+                Some(wallet) => wallet.next(),
+                None => carried.addresses[carried.next.load(Ordering::Relaxed) % carried.addresses.len()].clone(),
+            },
+        }
+    }
+
+    /// A block was found: it named the address `next` gave
+    fn found(&self) {
+        if let Self::Carried(carried) = self {
+            carried.next.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Addresses for the app that opens next, none of them named by a block yet where that can be
+    fn to_carry(&self) -> Vec<kaspa_addresses::Address> {
+        match self {
+            Self::Wallet(wallet) => wallet.many(REWARD_ADDRESSES_CARRIED),
+            Self::Carried(carried) => match carried.wallet.get() {
+                Some(wallet) => wallet.many(REWARD_ADDRESSES_CARRIED),
+                None => {
+                    let from = carried.next.load(Ordering::Relaxed) % carried.addresses.len();
+                    carried.addresses[from..].iter().chain(&carried.addresses[..from]).cloned().collect()
+                }
+            },
+        }
+    }
 }
 
 /// Everything the window can ask for. The commands below only pass requests on to these methods.
@@ -841,6 +1408,15 @@ struct App {
     /// worth on the main network, none where blocks only come when asked for
     behind: u64,
     mining: AtomicBool,
+    /// Whether the mining that is going on has no end, as a press on "Start mining" asks for
+    mines_on: AtomicBool,
+    /// Whether such a mining was going on when the app last started again for a newer version of
+    /// itself, and was not started again since (see `MINING_GOES_ON_FILE`)
+    resumes: AtomicBool,
+    /// The reward addresses that app left for a wallet with a password, until the password is typed
+    carried: Mutex<Option<Arc<Carried>>>,
+    /// Where the rewards of the mining that is going on go
+    rewards: Mutex<Option<Arc<Rewards>>>,
     /// Set to stop the mining that is going on, and what wakes it up to see that
     stop_mining: Arc<AtomicBool>,
     stopped_mining: Notify,
@@ -853,6 +1429,16 @@ struct App {
     server: Arc<AsyncMutex<Option<Arc<server::Server>>>>,
     /// When it last could not be reached or would not serve
     server_failed: Mutex<Option<Instant>>,
+    /// Set while the wallet reads and pays through the network's node, because this app's own
+    /// node is still fetching the chain (see `asked`)
+    through_server: AtomicBool,
+    /// When the network's node was last found to be no further than this app's own
+    server_no_better: Mutex<Option<Instant>>,
+    /// Whether this app's node holds the chain from its first block, and when it said so (see
+    /// `own_node_is_whole`). That it does not is kept for as long as the app runs.
+    whole: Mutex<Option<(bool, Instant)>>,
+    /// The blue score of the network's newest block, as that node named it when the wallet last read through it
+    server_newest: AtomicU64,
     /// Set while the network's node, itself with the network, does not know a block that was this
     /// app's newest seconds ago: this app's node has gone on apart from the others
     apart: Arc<AtomicBool>,
@@ -866,20 +1452,33 @@ struct App {
     combining: AtomicBool,
     /// The last background combining that was sent, and when: the next one waits for it to land
     last_combine: Mutex<Option<(Plan, Instant)>>,
+    /// The payment the open form is of, proven while the form is still read (see [`Ahead`])
+    ahead: Mutex<Option<Arc<Ahead>>>,
+    /// A payment is being sent: nothing is proven ahead meanwhile, least of all that payment again
+    sending: AtomicBool,
+    /// Until when the background combining rests, and how many of its transactions in a row the
+    /// node turned down (see `rest_after_combining` and `rest_after_refusals`)
+    combine_rests: Mutex<(Option<Instant>, u32)>,
+    /// Set when the app is closing or starting again: the wallet stops reading the chain
+    closing: AtomicBool,
+    /// The seed phrases made in this run, each with the network's newest block when it was made,
+    /// once that is known: a wallet made from one has nothing to read of before (`Wallet::made_new`)
+    made: Mutex<Vec<(String, Option<kaspa_rpc_core::RpcHash>)>>,
+    /// Since when this node, being with the network, has not known the block a new wallet is to begin under
+    made_unknown_since: Mutex<Option<Instant>>,
+    /// For the tests: wallets look for no tokens, as on the main network (`Wallet::without_tokens`)
+    #[cfg(test)]
+    no_tokens: AtomicBool,
     /// Set once the wallet file is known to need a password, so that opening it without one is tried only once
     asks_password: AtomicBool,
     /// Told when a wallet was just opened, so that it is brought up to date at once
     opened: Notify,
-    /// The open wallet the run before handed to this one at a switch of networks, until the window
-    /// first asks whether there is a wallet: it is open then, without the password
-    handed: Mutex<Option<(Vec<u8>, OneTimeKey)>>,
-    /// The key of the handing-over this run made for the next one, from the press on the switch
-    /// until the app ends
-    handing: Mutex<Option<OneTimeKey>>,
     /// Whether the app asks by itself if there is a newer version (a setting, on at first)
     check_updates: AtomicBool,
-    /// Whether the app runs the public test network the next time it starts (a setting, off at
-    /// first). `network` is what it runs now.
+    /// What was picked to mine with: "fastest", "processor" or the name of a graphics card
+    mine_with: Mutex<String>,
+    /// Whether the app runs the public test network (a setting, off at first), also the next
+    /// time it starts. `network` is what this one runs.
     test_network: AtomicBool,
     /// The newer version that was found, if any
     update: Mutex<Option<String>>,
@@ -894,11 +1493,17 @@ impl App {
     }
 
     fn with_node(dir: PathBuf, network: NetworkType, node: Node) -> Self {
+        // Read once: an app that is closed before it mined again does not mine at the start after
+        let (resumes, carried) = mining_that_was_going_on(&dir, network);
         Self {
             network,
             behind: if matches!(network, NetworkType::Mainnet | NetworkType::Testnet) { MAIN_NETWORK_STAYS_BEHIND } else { 0 },
             session: AsyncMutex::new(None),
             mining: AtomicBool::new(false),
+            mines_on: AtomicBool::new(false),
+            resumes: AtomicBool::new(resumes),
+            carried: Mutex::new(carried),
+            rewards: Mutex::new(None),
             stop_mining: Arc::new(AtomicBool::new(false)),
             stopped_mining: Notify::new(),
             gave_up_for_newer: AtomicU64::new(0),
@@ -915,32 +1520,126 @@ impl App {
             },
             server: Arc::new(AsyncMutex::new(None)),
             server_failed: Mutex::new(None),
+            through_server: AtomicBool::new(false),
+            server_no_better: Mutex::new(None),
+            whole: Mutex::new(None),
+            server_newest: AtomicU64::new(0),
             apart: Arc::new(AtomicBool::new(false)),
             asking_of_our_blocks: Arc::new(AtomicBool::new(false)),
             hashes: Arc::new(AtomicU64::new(0)),
             auto_combine: AtomicBool::new(Settings::load(&dir).auto_combine),
             combining: AtomicBool::new(false),
             last_combine: Mutex::new(None),
+            ahead: Mutex::new(None),
+            sending: AtomicBool::new(false),
             asks_password: AtomicBool::new(false),
             opened: Notify::new(),
-            handed: Mutex::new(take_handoff(&dir, std::env::var(HANDOFF_VARIABLE).ok())),
-            handing: Mutex::new(None),
             check_updates: AtomicBool::new(Settings::load(&dir).check_updates),
+            mine_with: Mutex::new({
+                let picked = Settings::load(&dir).mine_with;
+                mine_with(&picked);
+                picked
+            }),
             test_network: AtomicBool::new(Settings::load(&dir).test_network),
             update: Mutex::new(None),
             updating: AtomicBool::new(false),
+            combine_rests: Mutex::new((None, 0)),
+            closing: AtomicBool::new(false),
+            made: Mutex::new(Vec::new()),
+            made_unknown_since: Mutex::new(None),
+            #[cfg(test)]
+            no_tokens: AtomicBool::new(false),
             node,
             dir,
         }
     }
 
-    async fn open(&self, wallet: Wallet, vault: Vault, has_password: bool) {
-        *self.session.lock().await = Some(Session::new(wallet, vault, has_password, self.behind));
+    async fn open(&self, mut wallet: Wallet, vault: Vault, has_password: bool) {
+        // A mining that went on with addresses made before the app started again has the
+        // wallet's own from here on
+        if let Some(carried) = self.carried.lock().unwrap().take() {
+            let _ = carried.wallet.set(wallet.reward_addresses());
+        }
+        self.goes_back_to_settled(&mut wallet, &vault);
+        let check = self.second_of(&mut wallet, &vault);
+        *self.session.lock().await = Some(Session::new(wallet, vault, has_password, self.behind, check));
         self.opened.notify_one();
     }
 
     fn wallet_path(&self) -> PathBuf {
         self.dir.join(WALLET_FILE)
+    }
+
+    /// The wallet of a seed phrase on this app's network
+    fn wallet_of(&self, phrase: &str, state: State) -> Result<Wallet, dahba_wallet::Error> {
+        #[cfg(test)]
+        if self.no_tokens.load(Ordering::SeqCst) {
+            return Wallet::new_without_tokens(phrase, self.network, state);
+        }
+        Wallet::new(phrase, self.network, state)
+    }
+
+    fn made_path(&self) -> PathBuf {
+        self.dir.join(MADE_FILE)
+    }
+
+    /// The block a wallet made on this computer is to begin under on this network, if it was
+    /// noted and the wallet has not begun yet
+    fn read_made(&self) -> Option<kaspa_rpc_core::RpcHash> {
+        let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(self.made_path()).ok()?).ok()?;
+        (kept.get("network")?.as_str()? == self.network.to_string()).then_some(())?;
+        kept.get("block")?.as_str()?.parse().ok()
+    }
+
+    /// The network's newest block, as far as this app can tell: its own node's when that is with
+    /// the network, else the one the network's always-on node names, else its own node's all the
+    /// same (older, and as good a place to begin: it was there before whatever asks).
+    async fn newest_of_network(&self) -> Option<kaspa_rpc_core::RpcHash> {
+        let own = || async { self.node.rpc.get_sink().await.ok().map(|sink| sink.sink) };
+        if !self.tip_is_old().await {
+            return own().await;
+        }
+        let theirs = async {
+            let address = self.server_address.as_ref()?;
+            let server = {
+                let mut held = self.server.lock().await;
+                if held.is_none() {
+                    *held = server::Server::connect(address, self.network).await.ok().map(Arc::new);
+                }
+                held.clone()?
+            };
+            let rpc = server.rpc();
+            // Whether that node is itself with the network does not matter: a block it names
+            // was there before the phrase, and that is all this takes
+            match tokio::time::timeout(SERVER_ANSWERS_WITHIN, rpc.get_sink()).await {
+                Ok(Ok(sink)) => Some(sink.sink),
+                _ => None,
+            }
+        };
+        match theirs.await {
+            Some(newest) => Some(newest),
+            None => own().await,
+        }
+    }
+
+    /// A new seed phrase. The network's newest block of about this moment is to be noted with it
+    /// (`note_where_made`, which whoever calls this starts): a wallet made from the phrase has
+    /// nothing to read of before, and begins there (`create_wallet`).
+    fn new_seed_phrase(&self, words: usize) -> CommandResult<String> {
+        let phrase = new_phrase(words).map_err(text)?;
+        self.made.lock().unwrap().push((phrase.clone(), None));
+        Ok(phrase)
+    }
+
+    /// Notes the network's newest block for the phrases made here that have none yet
+    async fn note_where_made(&self) {
+        if self.made.lock().unwrap().iter().all(|made| made.1.is_some()) {
+            return;
+        }
+        let Some(newest) = self.newest_of_network().await else { return };
+        for made in self.made.lock().unwrap().iter_mut() {
+            made.1.get_or_insert(newest);
+        }
     }
 
     fn cache_path(&self) -> PathBuf {
@@ -951,9 +1650,171 @@ impl App {
         })
     }
 
-    fn save_cache(&self, session: &Session) {
-        if let Ok(bytes) = bincode::serialize(&session.wallet.state) {
-            let _ = write_whole(&self.cache_path(), &session.vault.seal(&bytes));
+    /// One of three files, by this app's network (as `cache_path`)
+    fn file_of(&self, files: [&str; 3]) -> PathBuf {
+        self.dir.join(match self.network {
+            NetworkType::Simnet => files[1],
+            NetworkType::Testnet => files[2],
+            _ => files[0],
+        })
+    }
+
+    /// Saves what the wallet has read. Returns what that cost: how long it took, and how many bytes.
+    fn save_cache(&self, session: &Session) -> (Duration, usize) {
+        let started = Instant::now();
+        // The spends first: what is saved of them has to cover every block the saved wallet has read
+        if session.check.is_some() {
+            self.save_spends(session);
+        }
+        let Ok(bytes) = bincode::serialize(&session.wallet.state) else { return Default::default() };
+        let _ = write_whole(&self.cache_path(), &session.vault.seal(&bytes));
+        (started.elapsed(), bytes.len())
+    }
+
+    /// Saves what the wallet has read and what its second wallet has: as the wallet locks, the
+    /// app closes or goes over to another network
+    fn save_all(&self, session: &Session) {
+        // A settled state that is of no use any more does not outlast this run, nor stand
+        // beside what is saved now
+        let path = self.file_of(SETTLED_FILES);
+        if session.wallet.saved_is_stale() {
+            let _ = std::fs::remove_file(&path);
+        }
+        self.save_cache(session);
+        if let Some(check) = &session.check {
+            let _ = self.save_check(&session.vault, &check.wallet);
+        }
+        // The settled state as well, where there is a newer one than was written, however
+        // lately that was: the next start then goes back a minute and not twenty
+        if let Some((blue_score, bytes)) = session.wallet.settled(SETTLED_UNDER)
+            && session.settled.is_none_or(|(written, ..)| blue_score > written)
+        {
+            let _ = write_whole(&path, &session.vault.seal(bytes));
+        }
+    }
+
+    /// Saves what the second wallet has read (see `Check`). Returns what that cost, as `save_cache` does.
+    fn save_check(&self, vault: &Vault, check: &Wallet) -> std::io::Result<(Duration, usize)> {
+        let started = Instant::now();
+        let bytes = bincode::serialize(&check.state).map_err(std::io::Error::other)?;
+        write_whole(&self.file_of(CHECK_FILES), &vault.seal(&bytes))?;
+        Ok((started.elapsed(), bytes.len()))
+    }
+
+    /// Saves the nullifiers the wallet on screen keeps while its second wallet reads
+    fn save_spends(&self, session: &Session) {
+        let spends = match session.wallet.spends() {
+            Some(spends) => Spends::Kept(spends.iter().copied().collect()),
+            None => Spends::TooMany,
+        };
+        if let Ok(bytes) = bincode::serialize(&spends) {
+            let _ = write_whole(&self.file_of(SPENDS_FILES), &session.vault.seal(&bytes));
+        }
+    }
+
+    /// The second wallet of a wallet that was passing over when it was last saved, with the
+    /// wallet on screen told again what it keeps for it. A file of the second wallet that is
+    /// there and cannot be read still says that rewards were passed over: they are then looked
+    /// for from the first block. Without the spends that go with it, the wallet on screen reads
+    /// again what it passed over, a matter of seconds, and keeps them this time.
+    fn second_of(&self, wallet: &mut Wallet, vault: &Vault) -> Option<Wallet> {
+        let file = std::fs::read(self.file_of(CHECK_FILES)).ok()?;
+        let state: State = vault.unseal(&file).ok().and_then(|bytes| bincode::deserialize(&bytes).ok()).unwrap_or_default();
+        let spends = std::fs::read(self.file_of(SPENDS_FILES)).ok();
+        match spends.and_then(|file| vault.unseal(&file).ok()).and_then(|bytes| bincode::deserialize(&bytes).ok()) {
+            Some(Spends::Kept(spends)) => wallet.keep_spends(Some(spends.into_iter().collect())),
+            Some(Spends::TooMany) => {}
+            None => {
+                wallet.read_again();
+                wallet.keep_spends(Some(Default::default()));
+            }
+        }
+        Some(wallet.beside(state))
+    }
+
+    /// The same for a wallet that follows the chain, which saves no more often than a save's cost
+    /// allows (see `between_saves`)
+    fn save_if_due(&self, session: &mut Session) {
+        // Before anything is saved: a settled state of another reading never stands beside
+        // what this one saves
+        self.drop_stale_settled(session);
+        let (took, bytes) = session.save_cost;
+        // Twice the bytes: the settled state is written beside it, as much again, and the two
+        // share what the disk is given
+        if session.saved.elapsed() >= between_saves(CACHE_INTERVAL, took, bytes.saturating_mul(2)) {
+            session.save_cost = self.save_cache(session);
+            session.saved = Instant::now();
+        }
+        self.save_settled_if_due(session);
+    }
+
+    /// Tells the wallet where to read back the settled state of an earlier run of the app (see
+    /// `SETTLED_FILES`), for when it has to go back and has nothing put aside. A wallet that
+    /// has read nothing has no use for one: what is there was read another way.
+    fn goes_back_to_settled(&self, wallet: &mut Wallet, vault: &Vault) {
+        let path = self.file_of(SETTLED_FILES);
+        if wallet.state.cursor.is_none() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let vault = vault.clone();
+        wallet.go_back_to_saved(Box::new(move || std::fs::read(&path).ok().and_then(|file| vault.unseal(&file).ok())));
+    }
+
+    /// Throws away the settled state that was written down when the wallet says it is of no
+    /// use any more (`Wallet::saved_is_stale`), and says in the log why the wallet stepped back
+    /// in what it had read, whenever it did
+    fn drop_stale_settled(&self, session: &mut Session) {
+        for step in session.wallet.stepped_back() {
+            match step.to {
+                0 if session.wallet.begins_where_made() || session.wallet.passes_to_where_made() => {
+                    info!("The wallet is taken to where it was made once more, it had read to {}: {}", step.from, step.why)
+                }
+                0 => warn!("The wallet reads the whole chain again, it had read to {}: {}", step.from, step.why),
+                to => info!("The wallet stepped back from {} to {to}: {}", step.from, step.why),
+            }
+        }
+        if session.wallet.saved_is_stale() {
+            let _ = std::fs::remove_file(self.file_of(SETTLED_FILES));
+            session.wallet.forget_saved();
+            session.settled = None;
+        }
+    }
+
+    /// Writes down a state of the wallet from deep in the chain (`Wallet::settled`) when there
+    /// is a newer one, no more often than its cost allows
+    fn save_settled_if_due(&self, session: &mut Session) {
+        let path = self.file_of(SETTLED_FILES);
+        let Session { wallet, vault, settled, .. } = session;
+        let Some((blue_score, bytes)) = wallet.settled(SETTLED_UNDER) else { return };
+        let due = settled.is_none_or(|(written, at, (took, bytes))| {
+            blue_score > written && at.elapsed() >= between_saves(SETTLED_INTERVAL, took, bytes.saturating_mul(2))
+        });
+        if due {
+            let started = Instant::now();
+            if write_whole(&path, &vault.seal(bytes)).is_ok() {
+                *settled = Some((blue_score, Instant::now(), (started.elapsed(), bytes.len())));
+            }
+        }
+    }
+
+    /// Saves what the wallet has read as the app closes, if the wallet is free within
+    /// `CLOSING_WAITS`. Never waits longer: an app that is closing must close. For the thread the
+    /// app's windows run on, which cannot wait the way a command does.
+    fn save_at_closing(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        loop {
+            if let Ok(session) = self.session.try_lock() {
+                if let Some(session) = session.as_ref() {
+                    self.save_all(session);
+                }
+                return;
+            }
+            if started.elapsed() >= CLOSING_WAITS {
+                warn!("The wallet was busy as the app closed: what it read since its last save is read again next time");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -972,23 +1833,20 @@ impl App {
     async fn status(&self) -> Status {
         // The first thing the window asks, so this line in the log tells that the window is up
         info!("The window asked whether there is a wallet");
+        self.wallet_status().await
+    }
+
+    /// Whether there is a wallet and whether it is open. One without a password is opened here.
+    async fn wallet_status(&self) -> Status {
         let has_wallet = self.wallet_path().exists();
         let mut session = self.session.lock().await;
-        // The run before had the wallet open and started the app again on the other network: it
-        // is open here too. With halves that do not fit, it asks for its password as ever.
-        if let Some((sealed, once)) = self.handed.lock().unwrap().take()
-            && session.is_none()
-            && let Ok((wallet, vault)) = self.read_wallet_handed(&sealed, &once)
-        {
-            self.asks_password.store(true, Ordering::SeqCst);
-            *session = Some(Session::new(wallet, vault, true, self.behind));
-            self.opened.notify_one();
-        }
         // A wallet without a password opens by itself. Whether it has one is found by trying.
         if session.is_none() && has_wallet && !self.asks_password.load(Ordering::SeqCst) {
             match self.read_wallet("") {
-                Ok((wallet, vault)) => {
-                    *session = Some(Session::new(wallet, vault, false, self.behind));
+                Ok((mut wallet, vault)) => {
+                    self.goes_back_to_settled(&mut wallet, &vault);
+                    let check = self.second_of(&mut wallet, &vault);
+                    *session = Some(Session::new(wallet, vault, false, self.behind, check));
                     self.opened.notify_one();
                 }
                 Err(_) => self.asks_password.store(true, Ordering::SeqCst),
@@ -998,6 +1856,7 @@ impl App {
             has_wallet,
             unlocked: session.is_some(),
             has_password: session.as_ref().map_or(has_wallet, |session| session.has_password),
+            replaces: true,
         }
     }
 
@@ -1007,16 +1866,63 @@ impl App {
         if self.wallet_path().exists() {
             return Err("This computer already has a wallet.".into());
         }
+        self.make_wallet(phrase, password).await
+    }
+
+    /// The same, in the place of the wallet that is here: for a password that was forgotten, which
+    /// nothing can bring back. The wallet that was here is gone from this computer, and only its
+    /// seed phrase reaches its coins again. Nothing of it is touched before the new one is known
+    /// to be good: a phrase or a password that is turned down leaves it as it was.
+    async fn replace_wallet(&self, phrase: String, password: String) -> CommandResult<()> {
+        self.make_wallet(phrase, password).await
+    }
+
+    async fn make_wallet(&self, phrase: String, password: String) -> CommandResult<()> {
         if !password.is_empty() && password.chars().count() < 8 {
             return Err("Use a password of at least 8 characters, or none.".into());
         }
-        let wallet = Wallet::new(&phrase, self.network, State::default()).map_err(text)?;
+        let mut wallet = self.wallet_of(&phrase, State::default()).map_err(text)?;
+        // A phrase this app made itself: the wallet begins where the chain was then. Any other
+        // phrase is one being restored, and reads everything. A phrase that has not heard yet
+        // where the chain is waits for it now, while the wallet does not exist and has shown its
+        // addresses to nobody.
+        let made_here = || self.made.lock().unwrap().iter().find(|(made, _)| made.split_whitespace().eq(phrase.split_whitespace())).map(|made| made.1);
+        if made_here() == Some(None) {
+            let _ = tokio::time::timeout(MADE_WAIT, self.note_where_made()).await;
+        }
+        let made = made_here().flatten();
+        if let Some(newest) = made {
+            wallet.made_new(newest);
+        }
         let vault = Vault::create(&password);
         let file = serde_json::to_vec(&WalletFile { phrase }).map_err(text)?;
+        // A wallet that was here until now has no more part in this app: what mined for it stops
+        // (and does not start again by itself), a payment of its that was being proven is
+        // dropped, and what it read is not saved
+        self.resumes.store(false, Ordering::SeqCst);
+        self.carried.lock().unwrap().take();
+        if self.mining.load(Ordering::SeqCst) {
+            self.stop_mining();
+        }
+        self.drop_ahead();
+        *self.last_combine.lock().unwrap() = None;
+        self.session.lock().await.take();
         write_whole(&self.wallet_path(), &vault.seal(&file)).map_err(text)?;
-        for cache in [CACHE_FILE, TEST_CACHE_FILE] {
+        for cache in [CACHE_FILE, TEST_CACHE_FILE, TESTNET_CACHE_FILE] {
             let _ = std::fs::remove_file(self.dir.join(cache));
         }
+        // On every network: a second wallet's file that is there says that rewards were passed over
+        for kept in CHECK_FILES.into_iter().chain(SPENDS_FILES).chain(SETTLED_FILES) {
+            let _ = std::fs::remove_file(self.dir.join(kept));
+        }
+        // Kept beside the wallet until it has begun: this app's node may take long to fetch the
+        // chain, and the app may be closed meanwhile
+        let _ = std::fs::remove_file(self.made_path());
+        if let Some(newest) = made.filter(|_| wallet.begins_where_made()) {
+            let kept = serde_json::json!({ "network": self.network.to_string(), "block": newest.to_string() });
+            let _ = write_whole(&self.made_path(), kept.to_string().as_bytes());
+        }
+        self.made.lock().unwrap().clear();
         self.asks_password.store(!password.is_empty(), Ordering::SeqCst);
         self.open(wallet, vault, !password.is_empty()).await;
         Ok(())
@@ -1031,31 +1937,30 @@ impl App {
     }
 
     /// The wallet in the wallet file, with what it already read from the chain
+    /// A wallet that was made on this computer and has read nothing yet is still to begin where
+    /// the chain was then
+    fn made_as_noted(&self, mut wallet: Wallet) -> Wallet {
+        if wallet.state.cursor.is_none()
+            && let Some(newest) = self.read_made()
+        {
+            wallet.made_new(newest);
+        }
+        wallet
+    }
+
     fn read_wallet(&self, password: &str) -> CommandResult<(Wallet, Vault)> {
         let (vault, phrase) = self.read_phrase(password)?;
-        let wallet = Wallet::new(&phrase, self.network, self.load_cache(&vault)).map_err(text)?;
+        let wallet = self.made_as_noted(self.wallet_of(&phrase, self.load_cache(&vault)).map_err(text)?);
         Ok((wallet, vault))
     }
 
-    /// The wallet in the wallet file, opened with what the run before handed on in place of the password
-    fn read_wallet_handed(&self, sealed: &[u8], once: &OneTimeKey) -> CommandResult<(Wallet, Vault)> {
+    /// The wallet in the wallet file on this app's network, opened with the key of a wallet that
+    /// is open already: at a switch of networks, which asks for no password
+    fn read_wallet_open(&self, vault: Vault) -> CommandResult<(Wallet, Vault)> {
         let file = std::fs::read(self.wallet_path()).map_err(text)?;
-        let (vault, contents) = Vault::handed_on(sealed, once, &file).map_err(text)?;
-        let WalletFile { phrase } = serde_json::from_slice(&contents).map_err(text)?;
-        let wallet = Wallet::new(&phrase, self.network, self.load_cache(&vault)).map_err(text)?;
+        let WalletFile { phrase } = serde_json::from_slice(&vault.unseal(&file).map_err(text)?).map_err(text)?;
+        let wallet = self.made_as_noted(self.wallet_of(&phrase, self.load_cache(&vault)).map_err(text)?);
         Ok((wallet, vault))
-    }
-
-    /// Before the app starts again on the other network: a wallet that is open with its password
-    /// is handed to the next run, so that the switch does not ask for the password. One that is
-    /// locked stays locked, and one without a password opens by itself anyway.
-    async fn hand_on(&self) {
-        let session = self.session.lock().await;
-        if let Some(session) = session.as_ref().filter(|session| session.has_password)
-            && let Ok(once) = put_handoff(&self.dir, &session.vault)
-        {
-            *self.handing.lock().unwrap() = Some(once);
-        }
     }
 
     async fn unlock(&self, password: String) -> CommandResult<()> {
@@ -1066,30 +1971,48 @@ impl App {
 
     /// Locks the wallet. One without a password has nothing to lock it with, so it stays open.
     async fn lock(&self) {
+        self.drop_ahead();
         let mut session = self.session.lock().await;
         if session.as_ref().is_some_and(|session| session.has_password)
             && let Some(session) = session.take()
         {
-            self.save_cache(&session);
+            self.save_all(&session);
         }
+    }
+
+    /// What the second wallet has found so far that the wallet on screen does not hold (see
+    /// `Check`): mined coins, which show in the balance as they are counted. Not before the
+    /// wallet on screen has read up to the newest block, which is what makes the number exact.
+    fn found(session: &Session) -> u64 {
+        let found = session.check.as_ref().filter(|_| session.read_to.is_some()).and_then(|check| session.wallet.found_beside(&check.wallet));
+        found.unwrap_or(0)
     }
 
     async fn overview(&self) -> CommandResult<Overview> {
         let info = self.node.rpc.get_block_dag_info().await.map_err(text)?;
         let peers = self.node.rpc.get_connected_peer_info().await.map(|peers| peers.peer_info.len()).unwrap_or(0);
-        let newest = self.node.rpc.get_sink_blue_score().await.map_err(text)?;
+        let own_newest = self.node.rpc.get_sink_blue_score().await.map_err(text)?;
+        // A wallet that reads through the network's node is as far as the network is, whatever
+        // this app's own node has fetched so far
+        let through = self.through_server.load(Ordering::SeqCst);
+        let newest = if through { self.server_newest.load(Ordering::SeqCst).max(own_newest) } else { own_newest };
         // A node that joins the others first fetches the chain from them. Until it has it, the
         // wallet has read what is here and not what is there: its figures are not yet the wallet's.
-        let fetching = self.node.joins && !self.has_the_chain().await;
+        let fetching = self.node.joins && !through && !self.has_the_chain().await;
         let session = self.session.lock().await;
         let session = session.as_ref().ok_or(LOCKED)?;
         let wallet = &session.wallet;
-        let balance = wallet.balance();
+        let mut balance = wallet.balance();
+        // The mined coins counted so far behind the screen are the wallet's too
+        balance.private = balance.private.saturating_add(Self::found(session));
         // The wallet is up to date when it has read the node's newest block. Where it stays behind
         // on purpose, it is while it has lately read all there was for it to read.
         let up_to_date = match self.behind {
-            0 => wallet.state.cursor == Some(info.sink),
-            _ => session.read_to.is_some_and(|read_to| newest.saturating_sub(read_to) <= BEHIND_AFTER),
+            0 if !through => wallet.state.cursor == Some(info.sink),
+            _ => {
+                let behind_after = if through { BEHIND_AFTER_THROUGH_SERVER } else { BEHIND_AFTER };
+                session.read_to.is_some_and(|read_to| newest.saturating_sub(read_to) <= behind_after)
+            }
         };
         Ok(Overview {
             total: format_amount(balance.public.saturating_add(balance.private)),
@@ -1120,6 +2043,7 @@ impl App {
             // A network of this computer alone has nothing to read before its first block is made
             up_to_date: !fetching && (up_to_date || (info.block_count == 0 && !self.node.joins)),
             read_part: (!fetching && newest > 0).then(|| (wallet.state.blue_score as f64 / newest as f64).min(1.0)),
+            checking_part: session.check.as_ref().filter(|_| !fetching && newest > 0).map(|check| (check.wallet.state.blue_score as f64 / newest as f64).min(1.0)),
         })
     }
 
@@ -1157,7 +2081,7 @@ impl App {
             None => wallet.own_destination(source),
         };
         let amount = parse_amount(amount).ok_or("Enter an amount, with at most 8 decimals.")?;
-        let feerate = self.node.rpc.get_fee_estimate().await.map_err(text)?.priority_bucket.feerate;
+        let feerate = self.feerate().await?;
         wallet.plan_all(source, destination, amount, feerate).map_err(text)
     }
 
@@ -1188,7 +2112,7 @@ impl App {
             unsealed
         };
         let sent = match tokio::task::spawn_blocking(move || unsealed.seal(threads)).await {
-            Ok(Ok(transaction)) => self.node.rpc.submit_transaction((&transaction).into(), false).await.map_err(text),
+            Ok(Ok(transaction)) => self.submit(&transaction).await,
             Ok(Err(err)) => Err(text(err)),
             Err(err) => Err(text(err)),
         };
@@ -1200,10 +2124,126 @@ impl App {
         sent
     }
 
+    /// Of these transactions, the ones the node holds for a block to take. One it does not hold is
+    /// in a block already, or it is gone: the node was started anew, or dropped it. The screens ask
+    /// for payments that show in no block long after they were sent, to say of the gone ones that
+    /// they were not sent.
+    async fn waits(&self, ids: Vec<String>) -> CommandResult<Vec<String>> {
+        // A node that cannot be asked says nothing of any of them
+        let asked = self.pays_through().await?;
+        asking!(self, asked, |rpc| {
+            rpc.get_sink_blue_score().await.map_err(text)?;
+            let mut waiting = vec![];
+            for id in ids.into_iter().take(MOST_ASKED_OF) {
+                let Ok(transaction) = id.parse::<TransactionId>() else { continue };
+                if rpc.get_mempool_entry(transaction, true, false).await.is_ok() {
+                    waiting.push(id);
+                }
+            }
+            Ok(waiting)
+        })
+    }
+
+    /// Nothing is sent while the app's node is still fetching the chain from the others: such a
+    /// node passes nothing on, and what it was given is gone when the app is closed.
+    async fn can_send(&self) -> CommandResult<()> {
+        // A wallet that reads through the network's node pays through it too: that node is with the network
+        match self.node.joins && !self.through_server.load(Ordering::SeqCst) && !self.has_the_chain().await {
+            true => Err("The app is still catching up with the network. Send again in a moment.".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// What was proven ahead is let go: nothing waits for it any more
+    fn drop_ahead(&self) {
+        if let Some(ahead) = self.ahead.lock().unwrap().take() {
+            ahead.wanted.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Proves the payment a form is of while the form is still being read, so that the press only
+    /// has to send it. The proof is most of what a private payment waits for, and it is the same
+    /// whenever it is made: it leaves this computer at the press, and not before. Asked again for
+    /// another payment, the one before is dropped. Nothing is held back for it: what the wallet
+    /// can spend reads as before, and a proof that the chain has moved past is made anew at the press.
+    async fn prove_ahead(&self, from: String, to: Option<String>, amount: String) -> CommandResult<()> {
+        let key = ahead_key(&from, to.as_deref(), &amount);
+        if self.sending.load(Ordering::Relaxed) || self.ahead.lock().unwrap().as_ref().is_some_and(|ahead| ahead.key == key) {
+            return Ok(());
+        }
+        let plans = {
+            let session = self.session.lock().await;
+            self.plan(&session.as_ref().ok_or(LOCKED)?.wallet, &from, to.as_deref(), &amount).await?
+        };
+        let ahead = Arc::new(Ahead { key, plans, sealed: Mutex::new(vec![]), wanted: AtomicBool::new(true), ended: AtomicBool::new(false) });
+        if let Some(before) = self.ahead.lock().unwrap().replace(ahead.clone()) {
+            before.wanted.store(false, Ordering::Relaxed);
+        }
+        for plan in &ahead.plans {
+            if !ahead.wanted.load(Ordering::Relaxed) {
+                break;
+            }
+            let unsealed = match self.session.lock().await.as_ref() {
+                Some(session) => session.wallet.prepare(plan).ok(),
+                None => None,
+            };
+            let sealed = match unsealed {
+                Some(unsealed) => tokio::task::spawn_blocking(move || unsealed.seal(None)).await.ok().and_then(Result::ok),
+                None => None,
+            };
+            let Some(transaction) = sealed else { break };
+            ahead.sealed.lock().unwrap().push(transaction);
+        }
+        ahead.ended.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Sends the transaction of a payment that was proven ahead, once it is proven. Where it was
+    /// not, or the node does not take it (it is of a moment ago: an older root of the tree, or a
+    /// piece that was spent since), the transaction is built and proven now, as without all this.
+    async fn send_ahead(&self, ahead: &Ahead, index: usize, plan: &Plan) -> CommandResult<TransactionId> {
+        let transaction = loop {
+            if let Some(transaction) = ahead.sealed.lock().unwrap().get(index) {
+                break Some(transaction.clone());
+            }
+            if ahead.ended.load(Ordering::Relaxed) {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        let Some(transaction) = transaction else { return self.send_plan(plan, None).await };
+        match self.session.lock().await.as_mut() {
+            Some(session) => session.wallet.reserve(plan),
+            None => return Err(LOCKED.into()),
+        }
+        if let Ok(id) = self.submit(&transaction).await {
+            return Ok(id);
+        }
+        if let Some(session) = self.session.lock().await.as_mut() {
+            session.wallet.release(plan);
+        }
+        self.send_plan(plan, None).await
+    }
+
     /// Sends a payment and returns the id of its first transaction. `fee` is the fee the screen
     /// showed: the payment is not sent if it would now cost more. A payment out of many pieces of
     /// private funds goes as several transactions, and `progress` is told after each.
     async fn send(
+        &self,
+        from: String,
+        to: Option<String>,
+        amount: String,
+        fee: String,
+        progress: impl Fn(SendProgress),
+    ) -> CommandResult<String> {
+        self.can_send().await?;
+        self.sending.store(true, Ordering::Relaxed);
+        let sent = self.send_now(from, to, amount, fee, progress).await;
+        self.sending.store(false, Ordering::Relaxed);
+        sent
+    }
+
+    async fn send_now(
         &self,
         from: String,
         to: Option<String>,
@@ -1218,9 +2258,23 @@ impl App {
         if parse_amount(&fee).is_none_or(|shown| total_of(&plans).0 > shown) {
             return Err("The network fee went up. Check the new fee and send again.".into());
         }
+        // What was proven ahead is used where it is of this very payment, out of the very same pieces
+        let ahead = self.ahead.lock().unwrap().take().filter(|ahead| {
+            let same = ahead.key == ahead_key(&from, to.as_deref(), &amount)
+                && ahead.plans.len() == plans.len()
+                && ahead.plans.iter().zip(&plans).all(|(one, other)| one.same_as(other));
+            if !same {
+                ahead.wanted.store(false, Ordering::Relaxed);
+            }
+            same
+        });
         let mut first = None;
         for (done, plan) in plans.iter().enumerate() {
-            let id = self.send_plan(plan, None).await.map_err(|err| match done {
+            let sent = match &ahead {
+                Some(ahead) => self.send_ahead(ahead, done, plan).await,
+                None => self.send_plan(plan, None).await,
+            };
+            let id = sent.map_err(|err| match done {
                 0 => err,
                 done => format!("{done} of {} transactions were sent, then: {err}", plans.len()),
             })?;
@@ -1238,8 +2292,252 @@ impl App {
         Ok(Combined { id: id.to_string(), amount: format_amount(plan.amount), fee: format_amount(plan.fee) })
     }
 
+    /// Every token that trades, and what the wallet holds of each
+    async fn tokens(&self) -> CommandResult<TokensAnswer> {
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let balances = wallet.token_balances();
+        let held = |id: Hash| balances.iter().find(|balance| balance.id == id).map_or(0, |balance| balance.public);
+        let markets = wallet.markets();
+        let tokens =
+            markets.iter().map(|(id, descriptor, market)| TokenRow::of(wallet, *id, descriptor, market, held(*id), self.network));
+        let network = if self.network == NetworkType::Mainnet { "Mainnet" } else { "Testnet" };
+        let coins = format_amount(wallet.balance().public_spendable);
+        let first_address = wallet.first_public_address().to_string();
+        Ok(TokensAnswer { on: wallet.tokens_on(), network, coins, first_address, tokens: tokens.collect() })
+    }
+
+    async fn feerate(&self) -> CommandResult<f64> {
+        let asked = self.pays_through().await?;
+        Ok(asking!(self, asked, |rpc| rpc.get_fee_estimate().await).map_err(text)?.priority_bucket.feerate)
+    }
+
+    /// What a swap is of: which side, and how much, in sompi for a buy and in the token's smallest
+    /// unit for a sale
+    async fn trade_of(&self, token: Hash, side: &str, amount: &str) -> CommandResult<Intent> {
+        let amount = match side {
+            "buy" => parse_amount(amount).ok_or("Enter an amount, with at most 8 decimals.")?,
+            "sell" => {
+                let session = self.session.lock().await;
+                let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+                wallet.token(token).and_then(|descriptor| descriptor.parse(amount)).ok_or("Enter an amount of the token.")?
+            }
+            _ => return Err("Choose to buy or to sell.".into()),
+        };
+        Ok(Intent::Trade { token, buy: side == "buy", amount })
+    }
+
+    /// What a payment of a token is of. It is paid to a public address, out of the public holdings.
+    async fn payment_of(&self, token: Hash, to: &str, amount: &str, note: Option<&str>) -> CommandResult<Intent> {
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let amount = wallet.token(token).and_then(|descriptor| descriptor.parse(amount)).ok_or("Enter an amount of the token.")?;
+        let Destination::Public(to) = wallet.parse_destination(to.trim()).map_err(text)? else {
+            return Err("Pay it to a public address.".into());
+        };
+        Ok(Intent::Pay { token, to, amount, note: note.unwrap_or_default().trim().as_bytes().to_vec() })
+    }
+
+    /// What all of it comes to, on the market as the node has it this moment
+    async fn forecast(&self, intent: &Intent) -> CommandResult<Forecast> {
+        let feerate = self.feerate().await?;
+        let asked = self.pays_through().await?;
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        match intent {
+            Intent::Trade { token, buy, amount } => {
+                let newest = asking!(self, asked, |rpc| wallet.newest_market(rpc, *token).await).map_err(text)?;
+                wallet.forecast_trade(*token, *buy, *amount, newest.as_ref(), feerate)
+            }
+            Intent::Pay { token, to, amount, note } => wallet.forecast_token_payment(*token, to, *amount, note, feerate),
+        }
+        .map_err(text)
+    }
+
+    /// The transaction to send next on the way there
+    async fn next_step(&self, intent: &Intent) -> CommandResult<TokenStep> {
+        let feerate = self.feerate().await?;
+        let asked = self.pays_through().await?;
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        match intent {
+            Intent::Trade { token, buy, amount } => {
+                let newest = asking!(self, asked, |rpc| wallet.newest_market(rpc, *token).await).map_err(text)?;
+                wallet.next_trade_step(*token, *buy, *amount, newest.as_ref(), feerate)
+            }
+            Intent::Pay { token, to, amount, note } => wallet.next_token_payment_step(*token, to, *amount, note, feerate),
+        }
+        .map_err(text)
+    }
+
+    /// Builds a token's transaction and hands it to the node
+    async fn send_token_plan(&self, plan: &TokenPlan) -> CommandResult<TransactionId> {
+        let unsealed = {
+            let mut session = self.session.lock().await;
+            let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
+            let unsealed = wallet.prepare_token(plan).map_err(text)?;
+            wallet.reserve_token(plan);
+            unsealed
+        };
+        let sent = match tokio::task::spawn_blocking(move || unsealed.seal(None)).await {
+            Ok(Ok(transaction)) => self.submit(&transaction).await,
+            Ok(Err(err)) => Err(text(err)),
+            Err(err) => Err(text(err)),
+        };
+        if sent.is_err()
+            && let Some(session) = self.session.lock().await.as_mut()
+        {
+            session.wallet.release_token(plan);
+        }
+        sent
+    }
+
+    /// Waits until the wallet has read the block a transaction it sent is in
+    async fn landed(&self, has_landed: impl Fn(&Wallet) -> bool) -> CommandResult<()> {
+        let sent = Instant::now();
+        loop {
+            if has_landed(&self.session.lock().await.as_ref().ok_or(LOCKED)?.wallet) {
+                return Ok(());
+            }
+            if sent.elapsed() > STEP_PATIENCE {
+                return Err("the network is slow. Try again in a moment: what was sent is not lost.".into());
+            }
+            tokio::time::sleep(STEP_LOOKS_EVERY).await;
+        }
+    }
+
+    /// Sends everything a trade or a payment of a token takes, one transaction after the other,
+    /// each once the one before it is in a block. `transactions` is how many were forecast, and
+    /// `progress` is told after each. A trade goes out for as long as it brings at least `least`
+    /// (tokens for a buy, coins for a sale), and one the node refuses is worked out again on the
+    /// market as it is then. Returns the last transaction, which is the trade or the payment.
+    async fn carry_out(
+        &self,
+        intent: &Intent,
+        transactions: usize,
+        least: Option<u64>,
+        progress: impl Fn(SendProgress),
+    ) -> CommandResult<(TransactionId, TokenPlan)> {
+        let (mut done, mut refused) = (0usize, 0usize);
+        let total = |done: usize| transactions.max(done.saturating_add(1));
+        let after = |done: usize, err: String| match done {
+            0 => err,
+            done => format!("{done} of {} transactions were sent, then: {err}", total(done)),
+        };
+        loop {
+            match self.next_step(intent).await.map_err(|err| after(done, err))? {
+                TokenStep::Coins(plan) => {
+                    self.send_plan(&plan, None).await.map_err(|err| after(done, err))?;
+                    done = done.saturating_add(1);
+                    progress(SendProgress { done, total: total(done) });
+                    self.landed(|wallet| wallet.has_landed(&plan)).await.map_err(|err| after(done, err))?;
+                }
+                TokenStep::Gather(plan) => {
+                    self.send_token_plan(&plan).await.map_err(|err| after(done, err))?;
+                    done = done.saturating_add(1);
+                    progress(SendProgress { done, total: total(done) });
+                    self.landed(|wallet| wallet.has_landed_token(&plan)).await.map_err(|err| after(done, err))?;
+                }
+                TokenStep::Last(plan) => {
+                    let trade = match plan.market {
+                        Some(MarketMove::Buy(trade)) => Some(trade.tokens),
+                        Some(MarketMove::Sell(trade)) => Some(trade.coins),
+                        _ => None,
+                    };
+                    if trade.zip(least).is_some_and(|(brings, least)| brings < least) {
+                        return Err(after(done, "The price moved past your limit. Nothing was traded.".into()));
+                    }
+                    match self.send_token_plan(&plan).await {
+                        Ok(id) => {
+                            progress(SendProgress { done: total(done), total: total(done) });
+                            return Ok((id, plan));
+                        }
+                        // Another trade took the market first
+                        Err(_) if trade.is_some() && refused.saturating_add(1) < TRADE_TRIES => refused = refused.saturating_add(1),
+                        Err(err) => return Err(after(done, err)),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn swap_quote(&self, token: Hash, side: &str, amount: &str) -> CommandResult<SwapQuote> {
+        let intent = self.trade_of(token, side, amount).await?;
+        let forecast = self.forecast(&intent).await?;
+        let trade = forecast.trade.ok_or("That is no trade.")?;
+        let decimals = forecast.descriptor.decimals;
+        let whole = trade.tokens as f64 / 10f64.powi(i32::from(decimals));
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let market = wallet.market(token).map(|(_, _, market)| market);
+        let in_tokens = trade.next.fees_in_tokens();
+        Ok(SwapQuote {
+            side: if side == "buy" { "buy" } else { "sell" },
+            ticker: forecast.descriptor.ticker.clone(),
+            tokens: forecast.descriptor.format(trade.tokens),
+            coins: format_amount(trade.coins),
+            market_fee: if in_tokens { forecast.descriptor.format(trade.fee) } else { format_amount(trade.fee) },
+            fee_in_tokens: in_tokens,
+            network_fee: format_amount(forecast.fee),
+            transactions: forecast.transactions,
+            under: signed_amount(forecast.under),
+            price_now: market.map_or(0.0, |market| market.price(decimals)),
+            price: if whole > 0.0 { trade.coins as f64 / 100_000_000.0 / whole } else { 0.0 },
+            price_after: trade.next.price(decimals),
+        })
+    }
+
+    /// Swaps coins for a token (a buy, `amount` in coins) or a token for coins (a sale, `amount`
+    /// in tokens), with everything that takes first
+    async fn swap(
+        &self,
+        token: Hash,
+        side: &str,
+        amount: &str,
+        least: Option<&str>,
+        progress: impl Fn(SendProgress),
+    ) -> CommandResult<Traded> {
+        self.can_send().await?;
+        let intent = self.trade_of(token, side, amount).await?;
+        let forecast = self.forecast(&intent).await?;
+        let least = match (least, side) {
+            (None, _) => None,
+            (Some(least), "buy") => Some(forecast.descriptor.parse(least).ok_or("Enter an amount of the token.")?),
+            (Some(least), _) => Some(parse_amount(least).ok_or("Enter an amount, with at most 8 decimals.")?),
+        };
+        let (id, plan) = self.carry_out(&intent, forecast.transactions, least, progress).await?;
+        let Some(MarketMove::Buy(trade) | MarketMove::Sell(trade)) = plan.market else { return Err("That is no trade.".into()) };
+        Ok(Traded { id: id.to_string(), tokens: plan.descriptor.format(trade.tokens), coins: format_amount(trade.coins) })
+    }
+
+    async fn token_quote(&self, token: Hash, to: &str, amount: &str, note: Option<&str>) -> CommandResult<TokenQuote> {
+        let intent = self.payment_of(token, to, amount, note).await?;
+        let forecast = self.forecast(&intent).await?;
+        Ok(TokenQuote {
+            ticker: forecast.descriptor.ticker.clone(),
+            network_fee: format_amount(forecast.fee),
+            transactions: forecast.transactions,
+            under: signed_amount(forecast.under),
+        })
+    }
+
+    /// Pays a token to a public address, with a note where there is one. Returns the payment's id.
+    async fn token_send(
+        &self,
+        token: Hash,
+        to: &str,
+        amount: &str,
+        note: Option<&str>,
+        progress: impl Fn(SendProgress),
+    ) -> CommandResult<String> {
+        self.can_send().await?;
+        let intent = self.payment_of(token, to, amount, note).await?;
+        let transactions = self.forecast(&intent).await?.transactions;
+        Ok(self.carry_out(&intent, transactions, None, progress).await?.0.to_string())
+    }
+
     async fn plan_combine(&self) -> CommandResult<Plan> {
-        let feerate = self.node.rpc.get_fee_estimate().await.map_err(text)?.priority_bucket.feerate;
+        let feerate = self.feerate().await?;
         self.session.lock().await.as_ref().ok_or(LOCKED)?.wallet.plan_combine(feerate).map_err(text)
     }
 
@@ -1254,11 +2552,25 @@ impl App {
             auto_combine: self.auto_combine.load(Ordering::Relaxed),
             check_updates: self.check_updates.load(Ordering::Relaxed),
             test_network: self.test_network.load(Ordering::Relaxed),
+            mine_with: self.mine_with.lock().unwrap().clone(),
         }
         .save(&self.dir);
     }
 
-    /// Which network the app runs the next time it starts. Whoever asked starts it again.
+    /// Takes what the person picked to mine with, and remembers it. A mining that is going on
+    /// goes over to it at its next block.
+    fn set_mine_with(&self, with: String) -> CommandResult<()> {
+        if !offered_to_mine_with(&with) {
+            return Err("This computer has no such graphics card.".into());
+        }
+        mine_with(&with);
+        *self.mine_with.lock().unwrap() = with;
+        self.save_settings();
+        Ok(())
+    }
+
+    /// Which network the app is to run, now and the next time it starts. Whoever asked takes
+    /// the app over to it (`Running::switch`).
     fn set_test_network(&self, on: bool) -> CommandResult<()> {
         if !matches!(self.network, NetworkType::Mainnet | NetworkType::Testnet) {
             return Err("This copy of the app was started on a network of its own.".into());
@@ -1279,6 +2591,18 @@ impl App {
             available: self.update.lock().unwrap().clone(),
             small: false,
             automatic: self.check_updates.load(Ordering::Relaxed),
+            installing: self.updating.load(Ordering::Relaxed),
+        }
+    }
+
+    /// What `takes_by_itself` goes by, as it is now
+    async fn moment(&self) -> Moment {
+        Moment {
+            automatic: self.check_updates.load(Ordering::Relaxed),
+            open_for: app_started().elapsed(),
+            quiet_for: TOUCHED.lock().unwrap().map(|at| at.elapsed()),
+            has_wallet: self.wallet_path().exists(),
+            sending: self.sending.load(Ordering::SeqCst),
         }
     }
 
@@ -1293,9 +2617,14 @@ impl App {
     /// One step of combining in the background: if the wallet's private funds are in more pieces
     /// than one payment can use, turns the smallest of them into one. It does nothing while mining,
     /// and nothing until its last transaction is on the chain, so it never works on what is already
-    /// on its way. Returns whether a transaction was sent.
+    /// on its way. After every proof it rests, so that the computer does not run hot for as long
+    /// as the wallet is open, and longer when the node turned the transaction down. Returns
+    /// whether a transaction was sent.
     async fn combine_step(&self) -> bool {
         if !self.auto_combine.load(Ordering::Relaxed) || self.mining.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.combine_rests.lock().unwrap().0.is_some_and(|until| Instant::now() < until) {
             return false;
         }
         {
@@ -1313,12 +2642,20 @@ impl App {
         }
         let Ok(plan) = self.plan_combine().await else { return false };
         // A quarter of the processor, so that the computer stays free for its user
-        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get() / 4).max(1);
+        let cores = processor_threads();
+        let threads = (cores / 4).max(1);
         self.combining.store(true, Ordering::Relaxed);
+        let started = Instant::now();
         let sent = self.send_plan(&plan, Some(threads)).await;
         self.combining.store(false, Ordering::Relaxed);
-        if let Err(err) = &sent {
-            warn!("Combining in the background did not go through: {err}");
+        {
+            let mut rests = self.combine_rests.lock().unwrap();
+            rests.1 = if sent.is_ok() { 0 } else { rests.1.saturating_add(1) };
+            let rest = rest_after_combining(started.elapsed(), threads, cores).max(rest_after_refusals(rests.1));
+            rests.0 = Some(Instant::now() + rest);
+            if let Err(err) = &sent {
+                warn!("Combining in the background did not go through, the next try is in {}s: {err}", rest.as_secs());
+            }
         }
         // Sent or not, the next try waits: a transaction the node turned down would be turned down again
         *self.last_combine.lock().unwrap() = Some((plan, Instant::now()));
@@ -1355,19 +2692,64 @@ impl App {
     async fn miner(&self) -> Miner {
         let (network_hashrate, difficulty) = self.network_work().await;
         Miner {
+            with: self.mine_with.lock().unwrap().clone(),
+            cards: mining_cards(),
+            card: mining_card(),
             processor: processor_name(),
             threads: mining_threads(),
             of_threads: processor_threads(),
             algorithm: "DahbaHeavyHash",
             network_hashrate,
             difficulty,
+            mining: self.mining.load(Ordering::SeqCst),
+            resumes: self.resumes.load(Ordering::SeqCst) && !self.mining.load(Ordering::SeqCst),
         }
+    }
+
+    /// For an app that is about to start again by itself: a mining with no end goes on in the app
+    /// that opens next. Whoever pressed "Start mining" did not ask for it to end at an update.
+    ///
+    /// A wallet without a password opens by itself in that app. One with a password stays shut
+    /// until the password is typed, so its mining is given reward addresses made now (`Carried`).
+    async fn mining_goes_on_after_restart(&self) {
+        // Also a mining that still waits to go on: the app can start again twice before its
+        // wallet is opened
+        if !self.mines_on.load(Ordering::SeqCst) && !self.resumes.load(Ordering::SeqCst) {
+            return;
+        }
+        // The computer stays awake from this app to the one that opens in its place
+        awake::over_a_restart(AWAKE_OVER_A_RESTART.as_secs());
+        let source = {
+            let session = self.session.lock().await;
+            match session.as_ref() {
+                Some(session) if !session.has_password => None,
+                // What the mining that is going on pays, else the open wallet, else what was carried here
+                session => (self.rewards.lock().unwrap().clone())
+                    .or_else(|| session.map(|session| Arc::new(Rewards::Wallet(session.wallet.reward_addresses()))))
+                    .or_else(|| self.carried.lock().unwrap().clone().map(|carried| Arc::new(Rewards::Carried(carried)))),
+            }
+        };
+        let note = match source {
+            // So many addresses take a moment to make
+            Some(rewards) => tokio::task::spawn_blocking(move || rewards.to_carry())
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|address| address.to_string() + "\n")
+                .collect::<String>(),
+            None => String::new(),
+        };
+        let _ = std::fs::write(self.dir.join(MINING_GOES_ON_FILE), note);
     }
 
     /// As `mine`, and `stats` is told once a second how fast the app hashes and what the network is doing
     async fn mine_telling(&self, blocks: u32, progress: impl Fn(MiningProgress), stats: impl Fn(MiningStats)) -> CommandResult<u32> {
         if self.mining.swap(true, Ordering::SeqCst) {
-            return Err("Already mining.".into());
+            return Err(ALREADY_MINING.into());
+        }
+        self.mines_on.store(blocks == 0, Ordering::SeqCst);
+        if self.resumes.swap(false, Ordering::SeqCst) {
+            info!("Mining goes on: it was going on when the app started again for a newer version");
         }
         self.stop_mining.store(false, Ordering::SeqCst);
         // A computer left to mine is one nobody touches, and such a computer goes to sleep
@@ -1393,14 +2775,23 @@ impl App {
                             (network_hashrate, difficulty) = self.network_work().await;
                         }
                         told += 1;
-                        stats(MiningStats { hashrate, network_hashrate, difficulty });
+                        stats(MiningStats { hashrate, network_hashrate, difficulty, card: mining_card() });
                     }
                 }
             }
         };
         drop(awake);
-        *self.server.lock().await = None;
+        // Kept while the wallet reads through it
+        if !self.through_server.load(Ordering::SeqCst) {
+            *self.server.lock().await = None;
+        }
+        self.mines_on.store(false, Ordering::SeqCst);
         self.mining.store(false, Ordering::SeqCst);
+        // Only the Mining page shows why a mining ended, and only while it is open
+        match &result {
+            Ok(()) => info!("Mining ended after {found} blocks"),
+            Err(err) => warn!("Mining ended after {found} blocks: {err}"),
+        }
         result.map(|()| found)
     }
 
@@ -1413,13 +2804,24 @@ impl App {
 
     /// Stops the mining that is going on, if any. The work on its current block is given up.
     fn stop_mining(&self) {
+        // A press on Stop is also the answer to a mining that was to start again
+        self.resumes.store(false, Ordering::SeqCst);
         self.stop_mining.store(true, Ordering::SeqCst);
         self.stopped_mining.notify_one();
     }
 
     async fn mine_blocks(&self, blocks: u32, found: &mut u32, progress: impl Fn(MiningProgress)) -> CommandResult<()> {
-        // Every block names a new private address of the wallet
-        let rewards = self.session.lock().await.as_ref().ok_or(LOCKED)?.wallet.reward_addresses();
+        // Every block names a new private address of the wallet. A wallet that is shut since the
+        // app started again for a newer version has the addresses it made before
+        let rewards = match self.session.lock().await.as_ref() {
+            Some(session) => Rewards::Wallet(session.wallet.reward_addresses()),
+            None => Rewards::Carried(self.carried.lock().unwrap().clone().ok_or(LOCKED)?),
+        };
+        if let Rewards::Carried(carried) = &rewards {
+            info!("Mining for a wallet that waits for its password, with {} addresses it made before", carried.addresses.len());
+        }
+        let rewards = Arc::new(rewards);
+        *self.rewards.lock().unwrap() = Some(rewards.clone());
         let rpc = &self.node.rpc;
         // The node says when there is a newer block to build on. Work on an older one is then given
         // up: among other miners it would mostly end as a block beside theirs.
@@ -1428,6 +2830,7 @@ impl App {
         let told = rpc.start_notify(listener, Scope::NewBlockTemplate(NewBlockTemplateScope {})).await.is_ok();
         let result = self.mine_with_news(blocks, found, &rewards, told.then_some(&news), progress).await;
         let _ = rpc.unregister_listener(listener).await;
+        *self.rewards.lock().unwrap() = None;
         result
     }
 
@@ -1435,7 +2838,7 @@ impl App {
         &self,
         blocks: u32,
         found: &mut u32,
-        rewards: &dahba_wallet::RewardAddresses,
+        rewards: &Rewards,
         news: Option<&async_channel::Receiver<kaspa_rpc_core::Notification>>,
         progress: impl Fn(MiningProgress),
     ) -> CommandResult<()> {
@@ -1483,7 +2886,16 @@ impl App {
             // last blocks are in but not yet put in their order; "recent" is ten minutes to the node.
             // So where the network's node has said how far the chain goes, this app's node is taken
             // to have it only once it is that far too.
-            let template = if !self.node.joins || (!apart && self.has_the_chain().await) {
+            //
+            // A node that is given one node to stay with builds on what it has, however old: it
+            // has nobody to wait for. Not while it is taking a longer chain from that
+            // node, though (after the computer slept, or the connection was gone for a while): a
+            // block built on the old end meanwhile is dropped as soon as the rest is in.
+            let own = match self.node.joins {
+                true => !apart && self.has_the_chain().await,
+                false => !self.takes_a_longer_chain().await,
+            };
+            let template = if own {
                 Some(rpc.get_block_template(rewards.next(), vec![]).await.map_err(text)?).filter(|template| {
                     !self.node.joins
                         || (template.is_synced
@@ -1566,6 +2978,7 @@ impl App {
             last_parents = Some(parents);
             found_at = Some(Instant::now());
             *found += 1;
+            rewards.found();
             // A set number of blocks is mined one on another, so wait until the node has taken this one in
             if blocks != 0 {
                 let mut waited = 0;
@@ -1654,7 +3067,7 @@ impl App {
     /// says the chain goes (the count every node agrees on, which the difficulty goes by). Returns
     /// whether there was work to do: not when there is no such node, when it cannot be reached or
     /// does not serve miners, or when it is behind itself.
-    async fn mine_through_server(&self, rewards: &dahba_wallet::RewardAddresses, found: &mut u32, newest: &mut Option<u64>) -> bool {
+    async fn mine_through_server(&self, rewards: &Rewards, found: &mut u32, newest: &mut Option<u64>) -> bool {
         if self.server_failed.lock().unwrap().is_some_and(|at| at.elapsed() < SERVER_ASKED_AGAIN_AFTER) {
             return false;
         }
@@ -1710,7 +3123,10 @@ impl App {
         header.finalize();
         block.header.nonce = nonce;
         match tokio::time::timeout(SERVER_ANSWERS_WITHIN, rpc.submit_block(block, false)).await {
-            Ok(Ok(answer)) if answer.report.is_success() => *found += 1,
+            Ok(Ok(answer)) if answer.report.is_success() => {
+                *found += 1;
+                rewards.found();
+            }
             // Among other miners a block can come too late to be taken
             Ok(Ok(_)) => {}
             _ => failed(),
@@ -1722,6 +3138,155 @@ impl App {
     /// Between two stretches of fetching, and until the last blocks that came are put in their
     /// order, the node fetches from nobody and is still not there: it then knows of blocks (their
     /// headers) that are not yet part of its chain.
+    /// The node the wallet reads the chain from right now.
+    ///
+    /// Its own node, wherever that is with the network, and always on a network with no always-on
+    /// node to ask. But a node that was away (a computer that slept, an app that was closed for a
+    /// day, a first start) fetches what it missed before it is with the network again, minutes
+    /// for a day away, and a wallet that waited for it would show old figures all that while. So
+    /// while this app's node fetches, the wallet reads through the network's always-on node, as
+    /// a wallet in a browser does, over the connection the app mines through meanwhile (through
+    /// Tor wherever this app's node hides its address). It goes back to its own node once that
+    /// has the chain and is as far as the wallet has read.
+    ///
+    /// And it never reads from a node of its own that does not hold the chain from the first
+    /// block (`own_node_is_whole`): there it stays with the network's node for good.
+    ///
+    /// None: the wallet has read through the network's node, which cannot be reached this
+    /// moment, and this app's node is not as far yet or does not hold the whole chain. Nothing is
+    /// asked then: to its own node the wallet's newest blocks would be unknown, as blocks that
+    /// left the chain are, or its oldest ones gone.
+    async fn asked(&self) -> Option<Asked> {
+        if self.server_address.is_none() {
+            return Some(Asked::Own);
+        }
+        if !self.through_server.load(Ordering::SeqCst) {
+            // By the newest block's age alone, not by `has_the_chain`: a node that has just found
+            // its first peer and not begun to fetch reads for a moment as one that has the chain
+            // (a new app's wallet would read its own empty node first)
+            if !self.tip_is_old().await {
+                return self.own_if_whole().await;
+            }
+            // The network's node was no further a moment ago (a network on which nothing is
+            // mined just now): not asked again at every look
+            if self.server_no_better.lock().unwrap().is_some_and(|at| at.elapsed() < SERVER_NO_BETTER_FOR) {
+                return self.own_if_whole().await;
+            }
+            let Some(server) = self.wallet_server().await else { return self.own_if_whole().await };
+            // Only a node that is itself with the network is better than this app's own
+            if !matches!(tokio::time::timeout(SERVER_ANSWERS_WITHIN, Self::tip_age(server.rpc())).await, Ok(Some(age)) if age < TIP_IS_OLD_AFTER) {
+                *self.server_no_better.lock().unwrap() = Some(Instant::now());
+                return self.own_if_whole().await;
+            }
+            self.through_server.store(true, Ordering::SeqCst);
+            // What this app's node holds by the time the wallet comes back is asked then
+            self.whole.lock().unwrap().take_if(|(whole, _)| *whole);
+            info!("The wallet reads through the network's node while this app's node fetches the chain");
+            return Some(Asked::Theirs(server));
+        }
+        let read_to = self.session.lock().await.as_ref().map_or(0, |session| session.wallet.state.blue_score);
+        if self.has_the_chain().await
+            && self.node.rpc.get_sink_blue_score().await.is_ok_and(|newest| newest >= read_to)
+            && self.own_node_is_whole().await == Some(true)
+        {
+            self.through_server.store(false, Ordering::SeqCst);
+            info!("This app's node has the chain: the wallet reads from it again");
+            return Some(Asked::Own);
+        }
+        self.wallet_server().await.map(Asked::Theirs)
+    }
+
+    /// This app's own node for the wallet to read from, where it holds the whole chain. Where it
+    /// does not, the network's node, for good. None where neither can be asked right now.
+    async fn own_if_whole(&self) -> Option<Asked> {
+        match self.own_node_is_whole().await {
+            Some(true) => Some(Asked::Own),
+            Some(false) => {
+                self.through_server.store(true, Ordering::SeqCst);
+                self.wallet_server().await.map(Asked::Theirs)
+            }
+            None => None,
+        }
+    }
+
+    /// Whether this app's own node holds the chain from its first block. None: it does not say
+    /// right now (asked again at the next look).
+    ///
+    /// A node that began on an empty folder after the chain's first blocks were dropped by the
+    /// others joins through a later block of the chain and has nothing of before it: a new app,
+    /// or one whose stored chain was deleted (`other_rules::left_behind`). It is as good as any
+    /// to mine on. But a wallet restored from its phrase on it would begin at the node's oldest
+    /// block and show less than it holds (`Wallet::start_late`), and a wallet that has to go far
+    /// back would fare the same. So on such a node the wallet reads and pays through the
+    /// network's always-on node, which keeps every block.
+    ///
+    /// That a node does not hold the first blocks stays so, and is not asked again. That it does
+    /// is asked again after a while and whenever the wallet comes back from the network's node:
+    /// a node that has only its first block holds the chain from there, until it joins.
+    async fn own_node_is_whole(&self) -> Option<bool> {
+        if let Some((whole, at)) = *self.whole.lock().unwrap() {
+            if !whole || at.elapsed() < WHOLE_ASKED_AGAIN_AFTER {
+                return Some(whole);
+            }
+        }
+        // With no wallet open nothing is read: its own node is as good an answer as any
+        let Some(first) = self.session.lock().await.as_ref().map(|session| session.wallet.first_block()) else { return Some(true) };
+        let whole = holds_the_chain_from(self.node.rpc.as_ref(), first).await?;
+        if !whole {
+            info!("This app's node does not hold the chain's first blocks: the wallet reads and pays through the network's node");
+        }
+        // A node that is still fetching may yet come to join through a later block: its word
+        // that it holds everything is kept only once it has the chain
+        if !whole || self.has_the_chain().await {
+            *self.whole.lock().unwrap() = Some((whole, Instant::now()));
+        }
+        Some(whole)
+    }
+
+    /// The node a payment goes through, and that is asked what a payment costs: the one the
+    /// wallet reads from
+    async fn pays_through(&self) -> CommandResult<Asked> {
+        if !self.through_server.load(Ordering::SeqCst) {
+            return Ok(Asked::Own);
+        }
+        self.wallet_server().await.map(Asked::Theirs).ok_or_else(|| "The network cannot be reached right now. Try again in a moment.".into())
+    }
+
+    /// Hands a finished transaction to the node the wallet pays through
+    async fn submit(&self, transaction: &kaspa_consensus_core::tx::Transaction) -> CommandResult<TransactionId> {
+        let asked = self.pays_through().await?;
+        asking!(self, asked, |rpc| rpc.submit_transaction(transaction.into(), false).await).map_err(text)
+    }
+
+    /// The connection to the network's node, made if there is none. None where there is no such
+    /// node, or it could not be reached just now.
+    async fn wallet_server(&self) -> Option<Arc<server::Server>> {
+        let address = self.server_address.as_ref()?;
+        let mut held = self.server.lock().await;
+        if held.is_none() {
+            if self.server_failed.lock().unwrap().is_some_and(|at| at.elapsed() < SERVER_ASKED_AGAIN_AFTER) {
+                return None;
+            }
+            match server::Server::connect(address, self.network).await {
+                Ok(server) => *held = Some(Arc::new(server)),
+                Err(err) => {
+                    warn!("The network's node could not be reached for the wallet: {err}");
+                    *self.server_failed.lock().unwrap() = Some(Instant::now());
+                }
+            }
+        }
+        held.clone()
+    }
+
+    /// How long ago a node's newest block was made, going by the time written in it. None where
+    /// the node does not say.
+    async fn tip_age(rpc: &impl RpcApi) -> Option<Duration> {
+        let sink = rpc.get_sink().await.ok()?;
+        let block = rpc.get_block(sink.sink, false).await.ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_millis() as u64);
+        Some(Duration::from_millis(now.saturating_sub(block.header.timestamp)))
+    }
+
     async fn has_the_chain(&self) -> bool {
         let rpc = &self.node.rpc;
         let Ok(peers) = rpc.get_connected_peer_info().await else { return false };
@@ -1731,51 +3296,306 @@ impl App {
         rpc.get_block_count().await.is_ok_and(|chain| chain.header_count <= chain.block_count + HEADERS_AHEAD_AT_MOST)
     }
 
+    /// Whether the node is fetching blocks it lacks from one of its peers right now. A node with
+    /// no peer, or with peers that have nothing it lacks, is not.
+    async fn takes_a_longer_chain(&self) -> bool {
+        let Ok(peers) = self.node.rpc.get_connected_peer_info().await else { return false };
+        peers.peer_info.iter().any(|peer| peer.is_ibd_peer)
+    }
+
     /// Whether the node's newest block was made long ago, going by the time written in it
     async fn tip_is_old(&self) -> bool {
-        let rpc = &self.node.rpc;
-        let Ok(sink) = rpc.get_sink().await else { return false };
-        let Ok(block) = rpc.get_block(sink.sink, false).await else { return false };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_millis() as u64);
-        now.saturating_sub(block.header.timestamp) >= TIP_IS_OLD_AFTER.as_millis() as u64
+        Self::tip_is_old_of(self.node.rpc.as_ref()).await
+    }
+
+    async fn tip_is_old_of(rpc: &impl RpcApi) -> bool {
+        Self::tip_age(rpc).await.is_some_and(|age| age >= TIP_IS_OLD_AFTER)
     }
 
     /// Brings the unlocked wallet up to date with the chain. Returns whether anything changed.
     /// While blocks arrive the wallet stays a little behind the newest one; once the chain has
     /// stood still for a moment it reads up to it.
-    async fn sync(&self) -> bool {
-        let mut session = self.session.lock().await;
-        let Some(session) = session.as_mut() else { return false };
-        let newest = self.node.rpc.get_sink_blue_score().await.ok();
+    ///
+    /// The wallet is held only to put a question together and to apply the node's answer to it,
+    /// never while the node is asked and never from one answer to the next. A wallet with much to
+    /// read (restored from its phrase, or gone back after blocks left the chain) takes minutes,
+    /// and the screens, a payment and the closing of the app all need the wallet meanwhile.
+    /// `reading` is called now and then during such a read, for the screen to show how far it is.
+    async fn sync(&self, reading: &impl Fn()) -> bool {
+        match self.asked().await {
+            Some(Asked::Own) => self.sync_from(self.node.rpc.as_ref(), true, reading).await,
+            Some(Asked::Theirs(server)) => self.sync_from(server.rpc(), false, reading).await,
+            None => false,
+        }
+    }
+
+    /// `sync`, from the node the wallet reads from now. `own`: that is this app's own node.
+    async fn sync_from(&self, rpc: &impl RpcApi, own: bool, reading: &impl Fn()) -> bool {
+        let newest = rpc.get_sink_blue_score().await.ok();
         if let Some(newest) = newest {
-            if session.pace.is_new() && self.tip_is_old().await {
-                session.pace.found_still(newest);
+            if !own {
+                self.server_newest.store(newest, Ordering::SeqCst);
             }
-            session.wallet.stay_behind(session.pace.at(newest, Instant::now()));
+            self.begin_check(rpc, own, newest).await;
         }
-        let changed = match session.wallet.sync(self.node.rpc.as_ref()).await {
-            Ok(changed) => {
-                session.trouble = None;
-                session.read_to = newest.or(session.read_to);
-                changed
+        let mut changed = false;
+        let mut paced = false;
+        let mut said = Instant::now();
+        // When it was last asked whether the wallet passes over. None: it is asked now.
+        let mut looked = Some(Instant::now());
+        loop {
+            if self.closing.load(Ordering::Relaxed) {
+                return changed;
             }
-            // The wallet may have started over before it failed, so the screen is told. Trouble that
-            // lasts is said once.
-            Err(err) => {
-                let trouble = Some(err.to_string());
-                let new_trouble = session.trouble != trouble;
-                if new_trouble {
-                    warn!("The wallet could not read the chain: {err}");
-                    session.trouble = trouble;
+            // A node that was still making its tree when this reading began may have it by now
+            if let Some(newest) = newest.filter(|_| looked.is_none_or(|looked| looked.elapsed() >= LOOKS_EVERY)) {
+                self.begin_check(rpc, own, newest).await;
+                looked = Some(Instant::now());
+            }
+            let question = {
+                let mut session = self.session.lock().await;
+                let Some(session) = session.as_mut() else { return changed };
+                if !paced {
+                    if let Some(newest) = newest {
+                        if session.pace.is_new() && Self::tip_is_old_of(rpc).await {
+                            session.pace.found_still(newest);
+                        }
+                        session.wallet.stay_behind(session.pace.at(newest, Instant::now()));
+                    }
+                    paced = true;
                 }
-                new_trouble
+                // A wallet made new first finds where it begins, which is questions of its own
+                if let Some(block) = session.wallet.made_at() {
+                    let with_the_network = !Self::tip_is_old_of(rpc).await;
+                    // This node is not there yet: it is still fetching the chain, and nothing of
+                    // before the block is this wallet's. The wallet waits for it. Having the block
+                    // is not enough: a node that fetches a chain has blocks long before it has
+                    // followed the chain up to them, and a wallet that began now would begin
+                    // wherever the node is, with all the blocks from there on to read.
+                    let there = match rpc.get_block(block, false).await {
+                        Ok(noted) => rpc.get_sink_blue_score().await.is_ok_and(|newest| newest >= noted.header.blue_score),
+                        Err(_) => false,
+                    };
+                    if !there {
+                        let mut since = self.made_unknown_since.lock().unwrap();
+                        if !with_the_network {
+                            *since = None;
+                            return changed;
+                        }
+                        if since.get_or_insert_with(Instant::now).elapsed() < MADE_BLOCK_UNKNOWN_FOR {
+                            return changed;
+                        }
+                        warn!("The block this wallet was to begin under never came: it reads the whole chain");
+                        session.wallet.read_everything();
+                        let _ = std::fs::remove_file(self.made_path());
+                        continue;
+                    }
+                    // A node that is fetching the chain may not be able to say yet: asked again later
+                    let began = match with_the_network {
+                        true => session.wallet.begin_where_made(rpc).await,
+                        false => session.wallet.try_begin_where_made(rpc).await,
+                    };
+                    if !session.wallet.begins_where_made() {
+                        // Saved at once: the next start goes on from here, and needs the note no more
+                        session.save_cost = self.save_cache(session);
+                        session.saved = Instant::now();
+                        let _ = std::fs::remove_file(self.made_path());
+                    }
+                    match began {
+                        Ok(()) => {
+                            changed = true;
+                            continue;
+                        }
+                        Err(_) if !with_the_network => return changed,
+                        Err(err) => return changed | Self::trouble(session, &err),
+                    }
+                }
+                session.wallet.sync_question()
+            };
+            let answer = Wallet::sync_ask(rpc, &question).await;
+            let mut session = self.session.lock().await;
+            let Some(session) = session.as_mut() else { return changed };
+            // Locked and opened again meanwhile: the answer is to a question this wallet does not ask
+            if !session.wallet.asks(&question) {
+                paced = false;
+                continue;
             }
-        };
-        if changed && session.saved.elapsed() >= CACHE_INTERVAL {
-            self.save_cache(session);
-            session.saved = Instant::now();
+            let more = match session.wallet.sync_apply(rpc, answer).await {
+                Ok((read, more)) => {
+                    changed |= read;
+                    session.trouble = None;
+                    more
+                }
+                // The wallet may have gone back before it failed, so the screen is told
+                Err(err) => return changed | Self::trouble(session, &err),
+            };
+            if !more {
+                session.read_to = newest.or(session.read_to);
+                // Once for a wallet that was opened: how long a start takes is read from the log
+                if !session.told_up_to_date && !Self::tip_is_old_of(rpc).await {
+                    session.told_up_to_date = true;
+                    info!(
+                        "The wallet is up to date {:.1} s after it was opened, {:.1} s after the app started{}{}",
+                        session.opened.elapsed().as_secs_f64(),
+                        app_started().elapsed().as_secs_f64(),
+                        if own { "" } else { ", read through the network's node" },
+                        if session.check.is_some() { ", and mined coins are still being counted" } else { "" }
+                    );
+                }
+            }
+            // A wallet that reads the chain anew is as far behind as a wallet gets: whether it
+            // passes over is asked before it reads a block
+            if session.wallet.state.cursor.is_none() {
+                looked = None;
+            }
+            if changed {
+                self.save_if_due(session);
+            }
+            if !more {
+                return changed;
+            }
+            if said.elapsed() >= READING_SAYS_EVERY {
+                reading();
+                said = Instant::now();
+            }
         }
-        changed
+    }
+
+    /// Whether this app's node can tell a wallet right now which blocks to pass over. It keeps a
+    /// tree for that, which it begins to make at the first question of this kind it ever gets (a
+    /// minute or two for a long chain) and keeps level from then on: until it is, the answer is no.
+    async fn node_passes_over(&self) -> bool {
+        Self::passes_over(self.node.rpc.as_ref()).await
+    }
+
+    async fn passes_over(rpc: &impl RpcApi) -> bool {
+        let Ok(sink) = rpc.get_sink().await else { return false };
+        rpc.get_wallet_skip_short(sink.sink, None).await.is_ok()
+    }
+
+    /// Has a wallet that is far behind pass over the blocks that hold rewards and nothing else,
+    /// with a second wallet of its phrase reading them behind it (see `Check`). Not while this
+    /// node still fetches the chain: how far behind the wallet is, is not known then.
+    async fn begin_check(&self, rpc: &impl RpcApi, own: bool, newest: u64) {
+        let wanted = |session: &Session| {
+            let wallet = &session.wallet;
+            // The second wallet begins as a copy of all this one holds, written down at once:
+            // the more notes, the further behind a wallet has to be for that to be the faster way
+            let from = PASSES_OVER_FROM.max(wallet.state.notes.len() as u64 / PASSES_OVER_NOTES);
+            let far = newest.saturating_sub(wallet.state.blue_score) >= from;
+            session.check.is_none() && far && !wallet.begins_where_made() && !wallet.passes_to_where_made()
+        };
+        if !self.session.lock().await.as_ref().is_some_and(wanted) {
+            return;
+        }
+        // Asked with the wallet let go. Until the node's tree is level the wallet reads block by
+        // block, as it did before there was this way.
+        if (own && self.node.joins && !self.has_the_chain().await) || !Self::passes_over(rpc).await {
+            return;
+        }
+        let mut held = self.session.lock().await;
+        let Some(session) = held.as_mut().filter(|session| wanted(session)) else { return };
+        let check = session.wallet.beside(session.wallet.state.clone());
+        // Saved before the wallet passes over anything: from then on that file is what says so
+        let Ok(save_cost) = self.save_check(&session.vault, &check) else { return };
+        session.wallet.pass_over_rewards(true);
+        // From here on the wallet on screen keeps what it sees spent, for what the second one finds
+        session.wallet.keep_spends(Some(Default::default()));
+        session.check = Some(Check { wallet: check, saved: Instant::now(), save_cost });
+        self.save_spends(session);
+    }
+
+    /// Ends the reading of the second wallet: its file goes last, after what the wallet on
+    /// screen holds was saved
+    fn end_check(&self, session: &mut Session) {
+        session.check = None;
+        session.wallet.pass_over_rewards(false);
+        session.wallet.keep_spends(None);
+        // First of all the settled state of the wallet that passed over: it holds no reward,
+        // and must not be there beside what is saved now
+        self.drop_stale_settled(session);
+        session.save_cost = self.save_cache(session);
+        session.saved = Instant::now();
+        let _ = std::fs::remove_file(self.file_of(CHECK_FILES));
+        let _ = std::fs::remove_file(self.file_of(SPENDS_FILES));
+    }
+
+    /// Reads on with the second wallet (see `Check`) until it has caught up with the one on
+    /// screen, which then takes over what it has read. The wallet on screen keeps following the
+    /// chain meanwhile. Returns whether anything changed.
+    async fn check_rewards(&self, reading: &impl Fn()) -> bool {
+        match self.asked().await {
+            Some(Asked::Own) => self.check_rewards_from(self.node.rpc.as_ref(), reading).await,
+            Some(Asked::Theirs(server)) => self.check_rewards_from(server.rpc(), reading).await,
+            None => false,
+        }
+    }
+
+    async fn check_rewards_from(&self, rpc: &impl RpcApi, reading: &impl Fn()) -> bool {
+        let mut changed = false;
+        let mut looked = Instant::now();
+        loop {
+            if self.closing.load(Ordering::Relaxed) {
+                return changed;
+            }
+            let question = {
+                let mut held = self.session.lock().await;
+                let Some(session) = held.as_mut() else { return changed };
+                let Session { wallet, check, .. } = session;
+                let Some(check) = check.as_mut() else { return changed };
+                // The wallet on screen read something that did not hold and reads every block
+                // again itself: nothing is left for a second one to find
+                if !wallet.passes_over_rewards() {
+                    self.end_check(session);
+                    return true;
+                }
+                check.wallet.keep_up_with(wallet);
+                check.wallet.sync_question()
+            };
+            let answer = Wallet::sync_ask(rpc, &question).await;
+            let mut held = self.session.lock().await;
+            let Some(session) = held.as_mut() else { return changed };
+            let Some(check) = session.check.as_mut().filter(|check| check.wallet.asks(&question)) else { continue };
+            let Ok((_, more)) = check.wallet.sync_apply(rpc, answer).await else { return changed };
+            if !more {
+                // Caught up. Taken over once it is not behind the wallet on screen, so that
+                // nothing shown goes away for a moment: at the next look if not now.
+                if check.wallet.state.blue_score < session.wallet.state.blue_score {
+                    return changed;
+                }
+                let check = session.check.take().expect("it was there a line ago");
+                session.wallet.take_from(check.wallet);
+                self.end_check(session);
+                return true;
+            }
+            // No more often than a save's cost allows: it is the whole of what was found, every time
+            let (took, bytes) = check.save_cost;
+            if check.saved.elapsed() >= between_saves(CACHE_INTERVAL, took, bytes) {
+                if let Ok(cost) = self.save_check(&session.vault, &check.wallet) {
+                    check.save_cost = cost;
+                }
+                check.saved = Instant::now();
+            }
+            drop(held);
+            if looked.elapsed() >= LOOKS_EVERY {
+                changed |= self.sync(reading).await;
+                // How far the second wallet is shows on the screen
+                reading();
+                looked = Instant::now();
+            }
+        }
+    }
+
+    /// Notes why the wallet could not read the chain. Trouble that lasts is said once: returns
+    /// whether this is news.
+    fn trouble(session: &mut Session, err: &dahba_wallet::Error) -> bool {
+        let trouble = Some(err.to_string());
+        let news = session.trouble != trouble;
+        if news {
+            warn!("The wallet could not read the chain: {err}");
+            session.trouble = trouble;
+        }
+        news
     }
 
     /// Keeps the unlocked wallet in step with the chain for as long as the node runs, and calls
@@ -1787,7 +3607,16 @@ impl App {
         if let Err(err) = rpc.start_notify(listener, Scope::VirtualDaaScoreChanged(VirtualDaaScoreChangedScope {})).await {
             warn!("The node does not tell of new blocks ({err}), so the wallet looks for them every {FALLBACK:?}");
         }
+        // The node's tree for wallets is begun as soon as the node has the chain, whether or not a
+        // wallet needs it yet: the day one is far behind, the tree is level
+        let mut tree = (false, Instant::now());
         loop {
+            if self.closing.load(Ordering::Relaxed) {
+                return;
+            }
+            if !tree.0 && tree.1.elapsed() >= LOOKS_EVERY && !(self.node.joins && !self.has_the_chain().await) {
+                tree = (self.node_passes_over().await, Instant::now());
+            }
             let new_block = tokio::select! {
                 block = blocks.recv() => match block {
                     Ok(_) => true,
@@ -1795,10 +3624,14 @@ impl App {
                     Err(_) => return,
                 },
                 _ = self.opened.notified() => false,
-                _ = tokio::time::sleep(FALLBACK) => false,
+                // This app's node tells of the blocks it fetches, not of the network's newest
+                _ = tokio::time::sleep(if self.through_server.load(Ordering::SeqCst) { SERVER_LOOKED_AT_EVERY } else { FALLBACK }) => false,
             };
             while blocks.try_recv().is_ok() {}
-            if self.sync().await || new_block {
+            if self.sync(&changed).await || new_block {
+                changed();
+            }
+            if self.check_rewards(&changed).await {
                 changed();
             }
             tokio::time::sleep(SETTLE).await;
@@ -1806,75 +3639,221 @@ impl App {
     }
 }
 
+/// The app as it runs now. It is on one network at a time, with that network's node and the
+/// wallet's reading of that network's chain, and a switch of networks puts another `App` in its
+/// place while the window stays open.
+struct Running {
+    /// The app, and what follows the chain for it. None for the moment of a switch in which the
+    /// node of one network has stopped and the other's has not started.
+    now: Mutex<Option<(Arc<App>, [tauri::async_runtime::JoinHandle<()>; 2])>>,
+    /// Held for as long as a switch takes. Whatever the screens ask meanwhile waits for it.
+    switching: AsyncMutex<()>,
+    /// Where the app keeps its files, on whichever network
+    dir: PathBuf,
+}
+
+impl Running {
+    fn start(app: Arc<App>, handle: &AppHandle) -> Self {
+        let dir = app.dir.clone();
+        let following = follow(&app, handle);
+        Self { now: Mutex::new(Some((app, following))), switching: AsyncMutex::new(()), dir }
+    }
+
+    /// The app on the network it runs at this moment, if it is not between two
+    fn now(&self) -> Option<Arc<App>> {
+        self.now.lock().unwrap().as_ref().map(|(app, _)| app.clone())
+    }
+
+    /// The app once no switch of networks is under way
+    async fn settled(&self) -> Arc<App> {
+        let _settled = self.switching.lock().await;
+        self.now().expect("an app runs whenever no switch is under way")
+    }
+
+    /// Takes the app to the public test network, or back to the main one, without closing it:
+    /// the choice is saved, the node of the network that is left is stopped and the other one's
+    /// started, and a wallet that was open is open on the other network too, with no password
+    /// asked. Mining ends, as it would at a closing of the app.
+    async fn switch(&self, on: bool, handle: &AppHandle) -> CommandResult<()> {
+        let _switching = self.switching.lock().await;
+        let old = self.now().expect("an app runs whenever no switch is under way");
+        if old.updating.load(Ordering::Relaxed) {
+            return Err("The update is on its way.".into());
+        }
+        old.set_test_network(on)?;
+        let network = if on { NetworkType::Testnet } else { NetworkType::Mainnet };
+        if network == old.network {
+            return Ok(());
+        }
+        let started = Instant::now();
+        // As at a closing: mining ends, the wallet stops reading the chain and is saved once
+        // whatever holds it (a payment being made, a save) has let go
+        old.stop_mining();
+        old.closing.store(true, Ordering::SeqCst);
+        let session = old.session.lock().await.take();
+        if let Some(session) = session.as_ref() {
+            old.save_all(session);
+        }
+        let (dir, update) = (old.dir.clone(), old.update.lock().unwrap().clone());
+        // The node that is left has to be gone from memory before the other starts: the two
+        // share what the system lets one program open, and a later switch back starts a node on
+        // the files of this one. It is gone when nothing holds its app any more.
+        let following = self.now.lock().unwrap().take().map(|(_, following)| following);
+        for following in following.into_iter().flatten() {
+            following.abort();
+            let _ = following.await;
+        }
+        let (gone, is_gone) = tokio::sync::oneshot::channel();
+        *old.node.gone.lock().unwrap() = Some(gone);
+        let _ = tauri::async_runtime::spawn_blocking(move || old.node.stop()).await;
+        // What may still hold it is a command on its last steps, such as the mining that was just
+        // told to end. Should something keep it, the app starts again on the picked network,
+        // which is saved: the window closes and comes back, and the wallet asks for its password.
+        if tokio::time::timeout(LEAVING_WAITS, is_gone).await.is_err() {
+            warn!("The node that was left was still held after {LEAVING_WAITS:?}: the app starts again");
+            handle.restart();
+        }
+        let stopped = started.elapsed();
+        let app = tauri::async_runtime::spawn_blocking(move || Arc::new(App::start(dir, network))).await.map_err(text)?;
+        *app.update.lock().unwrap() = update;
+        if let Some(Session { vault, has_password, .. }) = session {
+            app.asks_password.store(has_password, Ordering::SeqCst);
+            match app.read_wallet_open(vault) {
+                Ok((wallet, vault)) => app.open(wallet, vault, has_password).await,
+                Err(err) => warn!("The wallet did not open on {network} without its password: {err}"),
+            }
+        }
+        let following = follow(&app, handle);
+        *self.now.lock().unwrap() = Some((app, following));
+        info!("The app went over to {network} in {:?}, of which {stopped:?} for the node it left to stop", started.elapsed());
+        let _ = handle.emit(STATUS_CHANGED, ());
+        let _ = handle.emit(CHANGED, ());
+        Ok(())
+    }
+}
+
+/// The app as it runs now, for what is not a command of the screens
+async fn settled(handle: &AppHandle) -> Arc<App> {
+    handle.state::<Running>().settled().await
+}
+
+/// Keeps an app's wallet in step with its chain and combines for it in the background, for as
+/// long as its node runs. The screens are told whenever there is something new to show.
+fn follow(app: &Arc<App>, handle: &AppHandle) -> [tauri::async_runtime::JoinHandle<()>; 2] {
+    let told = |handle: &AppHandle| {
+        let handle = handle.clone();
+        move || {
+            let _ = handle.emit(CHANGED, ());
+        }
+    };
+    let (chain, changed) = (app.clone(), told(handle));
+    let (combining, combined) = (app.clone(), told(handle));
+    [
+        tauri::async_runtime::spawn(async move { chain.follow_chain(changed).await }),
+        tauri::async_runtime::spawn(async move { combining.combine_in_background(combined).await }),
+    ]
+}
+
 #[tauri::command]
-async fn status(app: tauri::State<'_, App>) -> CommandResult<Status> {
+async fn status(apps: tauri::State<'_, Running>) -> CommandResult<Status> {
+    let app = apps.settled().await;
     Ok(app.status().await)
 }
 
 #[tauri::command]
-fn new_seed_phrase(words: usize) -> CommandResult<String> {
-    new_phrase(words).map_err(text)
+async fn new_seed_phrase(apps: tauri::State<'_, Running>, words: usize) -> CommandResult<String> {
+    let app = apps.settled().await;
+    let phrase = app.new_seed_phrase(words)?;
+    // Asked beside the screen that shows the words: the network's node is a connection through
+    // Tor away while this app's own node fetches the chain, and the words take longer to write down
+    tauri::async_runtime::spawn(async move { app.note_where_made().await });
+    Ok(phrase)
 }
 
 #[tauri::command]
-async fn create_wallet(app: tauri::State<'_, App>, phrase: String, password: String) -> CommandResult<()> {
-    app.create_wallet(phrase, password).await
+async fn create_wallet(apps: tauri::State<'_, Running>, phrase: String, password: String, replace: Option<bool>) -> CommandResult<()> {
+    let app = apps.settled().await;
+    match replace {
+        Some(true) => app.replace_wallet(phrase, password).await,
+        _ => app.create_wallet(phrase, password).await,
+    }
 }
 
 #[tauri::command]
-async fn unlock(app: tauri::State<'_, App>, password: String) -> CommandResult<()> {
+async fn unlock(apps: tauri::State<'_, Running>, password: String) -> CommandResult<()> {
+    let app = apps.settled().await;
     app.unlock(password).await
 }
 
 #[tauri::command]
-async fn lock(app: tauri::State<'_, App>) -> CommandResult<()> {
+async fn lock(apps: tauri::State<'_, Running>) -> CommandResult<()> {
+    let app = apps.settled().await;
     app.lock().await;
     Ok(())
 }
 
 #[tauri::command]
-async fn seed_phrase(app: tauri::State<'_, App>, password: String) -> CommandResult<String> {
+async fn seed_phrase(apps: tauri::State<'_, Running>, password: String) -> CommandResult<String> {
+    let app = apps.settled().await;
     Ok(app.read_phrase(&password)?.1)
 }
 
 #[tauri::command]
-async fn transactions(app: tauri::State<'_, App>, kinds: Vec<String>, limit: usize) -> CommandResult<Transactions> {
+async fn transactions(apps: tauri::State<'_, Running>, kinds: Vec<String>, limit: usize) -> CommandResult<Transactions> {
+    let app = apps.settled().await;
     app.transactions(kinds, limit).await
 }
 
 #[tauri::command]
-async fn overview(app: tauri::State<'_, App>) -> CommandResult<Overview> {
+async fn overview(apps: tauri::State<'_, Running>) -> CommandResult<Overview> {
+    let app = apps.settled().await;
     app.overview().await
 }
 
 #[tauri::command]
-async fn new_public_address(app: tauri::State<'_, App>, handle: AppHandle) -> CommandResult<String> {
+async fn new_public_address(apps: tauri::State<'_, Running>, handle: AppHandle) -> CommandResult<String> {
+    let app = apps.settled().await;
     let address = app.new_public_address().await?;
     let _ = handle.emit(CHANGED, ());
     Ok(address)
 }
 
 #[tauri::command]
-async fn new_private_address(app: tauri::State<'_, App>, handle: AppHandle) -> CommandResult<String> {
+async fn new_private_address(apps: tauri::State<'_, Running>, handle: AppHandle) -> CommandResult<String> {
+    let app = apps.settled().await;
     let address = app.new_private_address().await?;
     let _ = handle.emit(CHANGED, ());
     Ok(address)
 }
 
 #[tauri::command]
-async fn quote(app: tauri::State<'_, App>, from: String, to: Option<String>, amount: String) -> CommandResult<Quote> {
+async fn quote(apps: tauri::State<'_, Running>, from: String, to: Option<String>, amount: String) -> CommandResult<Quote> {
+    let app = apps.settled().await;
     app.quote(from, to, amount).await
 }
 
 #[tauri::command]
+async fn waits(apps: tauri::State<'_, Running>, ids: Vec<String>) -> CommandResult<Vec<String>> {
+    let app = apps.settled().await;
+    app.waits(ids).await
+}
+
+#[tauri::command]
+async fn prove_ahead(apps: tauri::State<'_, Running>, from: String, to: Option<String>, amount: String) -> CommandResult<()> {
+    let app = apps.settled().await;
+    app.prove_ahead(from, to, amount).await
+}
+
+#[tauri::command]
 async fn send(
-    app: tauri::State<'_, App>,
+    apps: tauri::State<'_, Running>,
     handle: AppHandle,
     from: String,
     to: Option<String>,
     amount: String,
     fee: String,
 ) -> CommandResult<String> {
+    let app = apps.settled().await;
     let id = app
         .send(from, to, amount, fee, |progress| {
             let _ = handle.emit(SEND_PROGRESS, progress);
@@ -1886,47 +3865,146 @@ async fn send(
 }
 
 #[tauri::command]
-async fn combine(app: tauri::State<'_, App>, handle: AppHandle) -> CommandResult<Combined> {
+async fn tokens(apps: tauri::State<'_, Running>) -> CommandResult<TokensAnswer> {
+    let app = apps.settled().await;
+    app.tokens().await
+}
+
+#[tauri::command]
+async fn swap_quote(apps: tauri::State<'_, Running>, token: String, side: String, amount: String) -> CommandResult<SwapQuote> {
+    let app = apps.settled().await;
+    app.swap_quote(token_id(&token)?, &side, &amount).await
+}
+
+#[tauri::command]
+async fn swap(
+    apps: tauri::State<'_, Running>,
+    handle: AppHandle,
+    token: String,
+    side: String,
+    amount: String,
+    least: Option<String>,
+) -> CommandResult<Traded> {
+    let app = apps.settled().await;
+    let told = |progress| {
+        let _ = handle.emit(SEND_PROGRESS, progress);
+        let _ = handle.emit(CHANGED, ());
+    };
+    let traded = app.swap(token_id(&token)?, &side, &amount, least.as_deref(), told).await;
+    let _ = handle.emit(CHANGED, ());
+    traded
+}
+
+#[tauri::command]
+async fn token_quote(
+    apps: tauri::State<'_, Running>,
+    token: String,
+    to: String,
+    amount: String,
+    note: Option<String>,
+) -> CommandResult<TokenQuote> {
+    let app = apps.settled().await;
+    app.token_quote(token_id(&token)?, &to, &amount, note.as_deref()).await
+}
+
+#[tauri::command]
+async fn token_send(
+    apps: tauri::State<'_, Running>,
+    handle: AppHandle,
+    token: String,
+    to: String,
+    amount: String,
+    note: Option<String>,
+) -> CommandResult<String> {
+    let app = apps.settled().await;
+    let told = |progress| {
+        let _ = handle.emit(SEND_PROGRESS, progress);
+        let _ = handle.emit(CHANGED, ());
+    };
+    let sent = app.token_send(token_id(&token)?, &to, &amount, note.as_deref(), told).await;
+    let _ = handle.emit(CHANGED, ());
+    sent
+}
+
+#[tauri::command]
+async fn combine(apps: tauri::State<'_, Running>, handle: AppHandle) -> CommandResult<Combined> {
+    let app = apps.settled().await;
     let combined = app.combine().await?;
     let _ = handle.emit(CHANGED, ());
     Ok(combined)
 }
 
 #[tauri::command]
-async fn set_auto_combine(app: tauri::State<'_, App>, handle: AppHandle, on: bool) -> CommandResult<()> {
+async fn set_auto_combine(apps: tauri::State<'_, Running>, handle: AppHandle, on: bool) -> CommandResult<()> {
+    let app = apps.settled().await;
     app.set_auto_combine(on);
     let _ = handle.emit(CHANGED, ());
     Ok(())
 }
 
 #[tauri::command]
-async fn mining_key(app: tauri::State<'_, App>) -> CommandResult<String> {
+async fn mining_key(apps: tauri::State<'_, Running>) -> CommandResult<String> {
+    let app = apps.settled().await;
     app.mining_key().await
 }
 
 #[tauri::command]
-async fn mine(app: tauri::State<'_, App>, handle: AppHandle, blocks: u32) -> CommandResult<u32> {
-    app.mine_telling(
-        blocks,
-        |progress| {
-            let _ = handle.emit(MINING_PROGRESS, progress);
-        },
-        |stats| {
-            let _ = handle.emit(MINING_STATS, stats);
-        },
-    )
-    .await
+async fn mine(apps: tauri::State<'_, Running>, handle: AppHandle, blocks: u32) -> CommandResult<u32> {
+    let app = apps.settled().await;
+    mines(&app, &handle, blocks).await
+}
+
+/// Mines and tells the screens how it goes and when it ended, whoever started it
+async fn mines(app: &App, handle: &AppHandle, blocks: u32) -> CommandResult<u32> {
+    let result = app
+        .mine_telling(
+            blocks,
+            |progress| {
+                let _ = handle.emit(MINING_PROGRESS, progress);
+            },
+            |stats| {
+                let _ = handle.emit(MINING_STATS, stats);
+            },
+        )
+        .await;
+    // A start refused because the app mines already has ended nothing
+    if result.as_ref().err().map(String::as_str) != Some(ALREADY_MINING) {
+        let _ = handle.emit(MINING_ENDED, result.as_ref().ok());
+    }
+    result
 }
 
 #[tauri::command]
-async fn miner(app: tauri::State<'_, App>) -> CommandResult<Miner> {
+async fn set_mine_with(apps: tauri::State<'_, Running>, with: String) -> CommandResult<()> {
+    let app = apps.settled().await;
+    app.set_mine_with(with)
+}
+
+#[tauri::command]
+async fn miner(apps: tauri::State<'_, Running>) -> CommandResult<Miner> {
+    let app = apps.settled().await;
     Ok(app.miner().await)
 }
 
 #[tauri::command]
-async fn stop_mining(app: tauri::State<'_, App>) -> CommandResult<()> {
+async fn stop_mining(apps: tauri::State<'_, Running>) -> CommandResult<()> {
+    let app = apps.settled().await;
     app.stop_mining();
     Ok(())
+}
+
+/// A mining that was going on when the app started again for a newer version of itself goes on
+/// without waiting for the window: a computer left to mine may have its screen locked or asleep,
+/// and a window that does not draw starts nothing. A wallet with a password is not opened by
+/// that: its mining goes on with the addresses it made before the restart (`Carried`), or,
+/// where an app from before those left none, once the window has its password (`Miner::resumes`).
+fn mining_goes_on(handle: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let app = settled(&handle).await;
+        if app.resumes.load(Ordering::SeqCst) && (app.wallet_status().await.unlocked || app.carried.lock().unwrap().is_some()) {
+            let _ = mines(&app, &handle, 0).await;
+        }
+    });
 }
 
 /// Asks the address in `tauri.conf.json` for a newer version of the app. What it answers is taken
@@ -1954,22 +4032,22 @@ async fn look_for_update(handle: &AppHandle) -> CommandResult<UpdateStatus> {
         Some(_) => None,
         None => newer_screens(handle).await.and_then(|offer| offered_screens(handle, &offer)),
     };
-    let news = handle.state::<App>().found_update(found) | handle.state::<Arc<screens::Screens>>().found(pack);
+    let news = settled(handle).await.found_update(found) | handle.state::<Arc<screens::Screens>>().found(pack);
     if news {
         let _ = handle.emit(UPDATE_CHANGED, ());
     }
-    Ok(update_status_of(handle))
+    Ok(update_status_of(handle).await)
 }
 
 #[cfg(not(desktop))]
 async fn look_for_update(handle: &AppHandle) -> CommandResult<UpdateStatus> {
-    Ok(update_status_of(handle))
+    Ok(update_status_of(handle).await)
 }
 
 /// What the screens are told about updates: a whole new version, or newer screens for this one
-fn update_status_of(handle: &AppHandle) -> UpdateStatus {
+async fn update_status_of(handle: &AppHandle) -> UpdateStatus {
     #[cfg_attr(not(desktop), allow(unused_mut))]
-    let mut status = handle.state::<App>().update_status();
+    let mut status = settled(handle).await.update_status();
     #[cfg(desktop)]
     {
         status.small = status.available.is_none() && handle.state::<Arc<screens::Screens>>().offered() > 0;
@@ -2026,7 +4104,7 @@ async fn newer_screens(handle: &AppHandle) -> Option<tauri_plugin_updater::Updat
     use tauri_plugin_updater::UpdaterExt;
     let address = screens_address(handle.config())?;
     let shown = handle.state::<Arc<screens::Screens>>().number();
-    let never = screens::dropped(&handle.state::<App>().dir, &handle.package_info().version.to_string());
+    let never = screens::dropped(&handle.state::<Running>().dir, &handle.package_info().version.to_string());
     let newer = move |program: semver::Version, offer: tauri_plugin_updater::RemoteRelease| {
         screens::offered_number(&program, &offer.version).is_some_and(|number| number > shown && !never.contains(&number))
     };
@@ -2074,7 +4152,7 @@ async fn show_newer_screens(handle: &AppHandle) -> CommandResult<()> {
         return Err(refused(format!("offered as {}, the file says {number}", offer.version)));
     }
     let shown = handle.state::<Arc<screens::Screens>>();
-    shown.take(&handle.state::<App>().dir, &file, &offer.signature, &key, &version).map_err(refused)?;
+    shown.take(&handle.state::<Running>().dir, &file, &offer.signature, &key, &version).map_err(refused)?;
     info!("Screens {number} for version {version} are shown");
     let _ = handle.emit(UPDATE_CHANGED, ());
     reload_windows(handle);
@@ -2108,7 +4186,7 @@ fn watch_screens(handle: AppHandle) {
                 return;
             }
         }
-        if shown.drop_pack(&handle.state::<App>().dir, &handle.package_info().version.to_string()) {
+        if shown.drop_pack(&handle.state::<Running>().dir, &handle.package_info().version.to_string()) {
             warn!("Screens {number} did not come up: back to the ones this version was built with");
             reload_windows(&handle);
         }
@@ -2118,7 +4196,7 @@ fn watch_screens(handle: AppHandle) {
 /// Fetches the newer version, puts it in this one's place and opens it. The file is checked against
 /// the update key before anything is replaced; nothing of the wallet's data is touched.
 #[cfg(desktop)]
-async fn replace_with_newer(handle: &AppHandle) -> CommandResult<()> {
+async fn replace_with_newer(handle: &AppHandle, by_itself: bool) -> CommandResult<()> {
     let Some(mut update) = newer_version(handle).await? else {
         // No new program: newer screens, if there are any, are the update
         return show_newer_screens(handle).await;
@@ -2136,18 +4214,31 @@ async fn replace_with_newer(handle: &AppHandle) -> CommandResult<()> {
         )
         .await
         .map_err(|err| format!("The update was not taken: {err}"))?;
+    if by_itself {
+        // The file took its time to arrive: somebody may be at the window by now
+        let app = settled(handle).await;
+        if !takes_by_itself(&app.moment().await) {
+            return Err("The app is in use: the update waits.".into());
+        }
+        tries_by_itself(&app.dir, &update.version);
+    }
     // On Windows the installer is started and this process ends right there, so the wallet's state
     // is saved and the node stopped first. On a Mac the new app is put in place beside the running
     // one, and the restart below ends this one the usual way (`RunEvent::Exit`).
     #[cfg(windows)]
     {
-        let app = handle.state::<App>();
+        let app = settled(handle).await;
+        // Before the mining is told to end: what was going on is what goes on after
+        app.mining_goes_on_after_restart().await;
         app.stop_mining();
+        // The wallet stops reading the chain, so that it is free to be saved
+        app.closing.store(true, Ordering::SeqCst);
         if let Some(session) = app.session.lock().await.as_ref() {
-            app.save_cache(session);
+            app.save_all(session);
         }
-        let stops = handle.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || stops.state::<App>().node.stop()).await;
+        // Not for ever: the installer ends this process, stopped node or not (`NODE_STOPS_WITHIN`)
+        let stops = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || node_stops(&stops)).await;
     }
     if let Err(err) = update.install(file) {
         // With the node stopped this copy is of no use: open it again as it was
@@ -2156,17 +4247,21 @@ async fn replace_with_newer(handle: &AppHandle) -> CommandResult<()> {
         #[cfg(not(windows))]
         return Err(format!("The update could not be put in place: {err}"));
     }
+    let app = settled(handle).await;
+    app.mining_goes_on_after_restart().await;
+    // The wallet stops reading the chain, so that this run can end at once
+    app.closing.store(true, Ordering::SeqCst);
     handle.restart();
 }
 
 #[cfg(not(desktop))]
-async fn replace_with_newer(_: &AppHandle) -> CommandResult<()> {
+async fn replace_with_newer(_: &AppHandle, _: bool) -> CommandResult<()> {
     Err("This device gets its updates from its app store.".into())
 }
 
 #[tauri::command]
 async fn update_status(handle: AppHandle) -> CommandResult<UpdateStatus> {
-    Ok(update_status_of(&handle))
+    Ok(update_status_of(&handle).await)
 }
 
 /// The page on screen says it came up (src/screens.rs)
@@ -2195,11 +4290,31 @@ fn explorer_page(id: &str) -> CommandResult<String> {
 /// follows no link by itself. The explorer knows the main network alone: on any other the screens
 /// show no link, and nothing is opened.
 #[tauri::command]
-async fn explorer(app: tauri::State<'_, App>, id: String) -> CommandResult<()> {
+async fn explorer(apps: tauri::State<'_, Running>, id: String) -> CommandResult<()> {
+    let app = apps.settled().await;
     if app.network != NetworkType::Mainnet {
         return Err("The explorer shows mainnet only.".into());
     }
-    let page = explorer_page(&id)?;
+    open_in_browser(explorer_page(&id)?)
+}
+
+/// The chart of the coin against the dollar, on Dahba's own site
+const CHART: &str = "https://dahba.cash/chart";
+
+/// Opens the chart in the computer's own browser. The address is this one and no other: the
+/// page in the window hands nothing over. The chart is of the main network alone.
+#[tauri::command]
+async fn chart(apps: tauri::State<'_, Running>) -> CommandResult<()> {
+    let app = apps.settled().await;
+    if app.network != NetworkType::Mainnet {
+        return Err("The chart shows mainnet only.".into());
+    }
+    open_in_browser(CHART.to_string())
+}
+
+/// Hands a page to the computer's own browser. Only ever a page whose address was put together
+/// here (`explorer_page`, `CHART`).
+fn open_in_browser(page: String) -> CommandResult<()> {
     // A test build opens nothing on the computer it runs on
     #[cfg(all(desktop, not(feature = "e2e")))]
     {
@@ -2229,19 +4344,12 @@ async fn check_for_update(handle: AppHandle) -> CommandResult<UpdateStatus> {
     look_for_update(&handle).await
 }
 
-/// Goes to the public test network, or back to the main one: the choice is saved and the app
-/// starts again on it, with the same wallet, and open if it was open. The restart ends this run
-/// the usual way (`RunEvent::Exit`), which saves what the wallet has read, stops the node and
-/// starts the next run with the open wallet handed to it.
+/// Goes to the public test network, or back to the main one, in the open window: the choice is
+/// saved, and the app is on the other network when this returns, with the same wallet, open if it
+/// was open (`Running::switch`).
 #[tauri::command]
-async fn set_test_network(app: tauri::State<'_, App>, handle: AppHandle, on: bool) -> CommandResult<()> {
-    app.set_test_network(on)?;
-    if on != (app.network == NetworkType::Testnet) {
-        app.stop_mining();
-        app.hand_on().await;
-        handle.restart();
-    }
-    Ok(())
+async fn set_test_network(apps: tauri::State<'_, Running>, handle: AppHandle, on: bool) -> CommandResult<()> {
+    apps.switch(on, &handle).await
 }
 
 /// The network a start of the app runs: the one named from outside, else the one of its settings
@@ -2254,20 +4362,99 @@ fn network_to_run(named: Option<&str>, dir: &Path) -> NetworkType {
 }
 
 #[tauri::command]
-async fn set_check_updates(app: tauri::State<'_, App>, handle: AppHandle, on: bool) -> CommandResult<()> {
+async fn set_check_updates(apps: tauri::State<'_, Running>, handle: AppHandle, on: bool) -> CommandResult<()> {
+    let app = apps.settled().await;
     app.set_check_updates(on);
     let _ = handle.emit(UPDATE_CHANGED, ());
     Ok(())
 }
 
 #[tauri::command]
-async fn install_update(app: tauri::State<'_, App>, handle: AppHandle) -> CommandResult<()> {
+async fn install_update(apps: tauri::State<'_, Running>, handle: AppHandle) -> CommandResult<()> {
+    let app = apps.settled().await;
+    take_update(&app, &handle, false).await
+}
+
+/// Fetches what is newer and puts it in place, for a press or by itself, one at a time. The
+/// screens are told when it begins and when it came back without a new app.
+async fn take_update(app: &App, handle: &AppHandle, by_itself: bool) -> CommandResult<()> {
     if app.updating.swap(true, Ordering::Relaxed) {
         return Err("The update is on its way.".into());
     }
-    let result = replace_with_newer(&handle).await;
+    let _ = handle.emit(UPDATE_CHANGED, ());
+    let result = replace_with_newer(handle, by_itself).await;
     app.updating.store(false, Ordering::Relaxed);
+    let _ = handle.emit(UPDATE_CHANGED, ());
     result
+}
+
+/// The window says that a key or a button was pressed in it. An app that takes a newer version
+/// by itself waits until that has not happened for a while.
+#[tauri::command]
+fn touched() {
+    *TOUCHED.lock().unwrap() = Some(Instant::now());
+}
+
+/// Whether this user can put another app in this one's place without being asked for an
+/// administrator's password. On a Mac the app may have been put in Applications by another user
+/// of the computer: the update then asks for that password, which is for a press and not for a
+/// box that comes up by itself.
+#[cfg(desktop)]
+fn replaces_itself_unasked() -> bool {
+    #[cfg(target_os = "macos")]
+    return {
+        use std::os::unix::ffi::OsStrExt;
+        let writable = |path: &Path| {
+            std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
+        };
+        // .../Dahba.app/Contents/MacOS/dahba
+        std::env::current_exe()
+            .ok()
+            .and_then(|program| program.ancestors().nth(3).map(Path::to_path_buf))
+            .is_some_and(|bundle| bundle.parent().is_some_and(writable) && writable(&bundle))
+    };
+    #[cfg(not(target_os = "macos"))]
+    return true;
+}
+
+/// Takes a newer version, or newer screens, without a press, once one was found and the moment is
+/// right (`takes_by_itself`). "Update now" stays on screen all along, for whoever does not want
+/// to wait for that moment, and is all there is for a version this app could not put in place.
+#[cfg(desktop)]
+fn updates_by_itself(handle: AppHandle) {
+    // A test build drives its window by a script and is updated by it, unless the test is of this
+    if cfg!(feature = "e2e") && std::env::var_os("DAHBA_E2E_UPDATES_ITSELF").is_none() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let (mut failed, mut rests) = (0u32, Duration::ZERO);
+        loop {
+            tokio::time::sleep(UPDATE_LOOKS_EVERY.max(std::mem::take(&mut rests))).await;
+            let status = update_status_of(&handle).await;
+            if status.installing || (status.available.is_none() && !status.small) {
+                continue;
+            }
+            let app = settled(&handle).await;
+            if !takes_by_itself(&app.moment().await) {
+                continue;
+            }
+            if let Some(version) = &status.available {
+                if tried_by_itself(&app.dir, version) >= UPDATE_TRIES || !replaces_itself_unasked() {
+                    continue;
+                }
+            }
+            info!("Nobody is at the window: taking the update without a press");
+            // A whole new version does not come back from this: the app starts again
+            match take_update(&app, &handle, true).await {
+                Ok(()) => failed = 0,
+                Err(err) => {
+                    failed = failed.saturating_add(1);
+                    rests = tries_update_again_after(failed);
+                    warn!("The update was not taken by itself, next try in {} s: {err}", rests.as_secs());
+                }
+            }
+        }
+    });
 }
 
 /// The updater is a part of the desktop app only
@@ -2319,7 +4506,14 @@ fn driven(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     builder
 }
 
+/// When this run of the app began
+fn app_started() -> Instant {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    *STARTED.get_or_init(Instant::now)
+}
+
 fn main() {
+    app_started();
     #[cfg_attr(not(desktop), allow(unused_mut))]
     let mut context = tauri::generate_context!();
     // Newer screens that were taken before stand in front of the built-in ones (src/screens.rs)
@@ -2344,31 +4538,22 @@ fn main() {
                 watch_screens(app.handle().clone());
             }
             let network = network_to_run(std::env::var(NETWORK_VARIABLE).ok().as_deref(), &dir);
-            app.manage(App::start(dir, network));
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let changed = || {
-                    let _ = handle.emit(CHANGED, ());
-                };
-                handle.state::<App>().follow_chain(changed).await;
-            });
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let changed = || {
-                    let _ = handle.emit(CHANGED, ());
-                };
-                handle.state::<App>().combine_in_background(changed).await;
-            });
+            app.manage(Running::start(Arc::new(App::start(dir, network)), app.handle()));
             // Asks for a newer version when the app opens and now and then while it stays open
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let mut failed = 0u32;
                 loop {
-                    if handle.state::<App>().check_updates.load(Ordering::Relaxed) {
-                        let _ = look_for_update(&handle).await;
-                    }
-                    tokio::time::sleep(UPDATE_CHECK_EVERY).await;
+                    failed = match settled(&handle).await.check_updates.load(Ordering::Relaxed) {
+                        true if look_for_update(&handle).await.is_err() => failed.saturating_add(1),
+                        _ => 0,
+                    };
+                    tokio::time::sleep(asks_for_update_after(failed)).await;
                 }
             });
+            #[cfg(desktop)]
+            updates_by_itself(app.handle().clone());
+            mining_goes_on(app.handle().clone());
             // Have the proving key ready before the first private payment
             std::thread::spawn(dahba_wallet::warm_up);
             Ok(())
@@ -2385,12 +4570,20 @@ fn main() {
             new_public_address,
             new_private_address,
             quote,
+            waits,
+            prove_ahead,
             send,
+            tokens,
+            swap_quote,
+            swap,
+            token_quote,
+            token_send,
             combine,
             set_auto_combine,
             mining_key,
             mine,
             miner,
+            set_mine_with,
             stop_mining,
             update_status,
             screens_ready,
@@ -2398,25 +4591,26 @@ fn main() {
             set_check_updates,
             set_test_network,
             install_update,
-            explorer
+            touched,
+            explorer,
+            chart
         ])
         .build(context)
         .expect("the app starts")
         .run(|handle, event| {
             if let RunEvent::Exit = event {
-                let app = handle.state::<App>();
-                if let Some(session) = app.session.blocking_lock().as_ref() {
-                    app.save_cache(session);
-                }
-                app.node.stop();
-                // A switch of networks with the wallet open: the next run is started here, with the
-                // key of the handing-over. Should that fail, the usual restart follows this, and
-                // the wallet asks for its password.
-                if let Some(once) = app.handing.lock().unwrap().take()
-                    && start_again_with(handle, &once)
-                {
-                    handle.cleanup_before_exit();
-                    std::process::exit(0);
+                // Between two networks there is nothing to save or stop: the wallet was saved as
+                // the first was left
+                if let Some(app) = handle.state::<Running>().now() {
+                    app.save_at_closing();
+                    if !node_stops(&app) {
+                        // The node still works on its files: this process ends here, without the
+                        // steps of an ordinary end, which would take those files from under it
+                        #[cfg(target_os = "macos")]
+                        unsafe {
+                            libc::_exit(0)
+                        }
+                    }
                 }
             }
         });
@@ -2426,6 +4620,25 @@ fn main() {
 mod tests {
     use super::*;
     use std::{collections::HashSet, sync::atomic::AtomicU32};
+
+    /// Work that is done in time is waited for; work that is not is left behind after the limit
+    #[test]
+    fn work_is_waited_for_no_longer_than_the_limit() {
+        assert!(done_within(Duration::from_secs(5), || ()));
+
+        let (ends, ended) = std::sync::mpsc::channel::<()>();
+        let (went_on, has_gone_on) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        let done = done_within(Duration::from_millis(200), move || {
+            let _ = ended.recv();
+            let _ = went_on.send(());
+        });
+        assert!(!done, "work that had not ended was called done");
+        assert!(start.elapsed() < Duration::from_secs(5), "the wait went past its limit: {:?}", start.elapsed());
+        // It was not stopped: it ends in its own time
+        drop(ends);
+        has_gone_on.recv_timeout(Duration::from_secs(5)).expect("the work that was left behind goes on");
+    }
 
     /// The overview once the wallet has read the chain up to the node's latest block. It does so by
     /// itself, on the node's signal: the wait here is shorter than the fallback timer.
@@ -2452,10 +4665,10 @@ mod tests {
         assert_eq!(network_to_run(None, &dir), NetworkType::Mainnet);
         std::fs::write(dir.join(SETTINGS_FILE), br#"{"auto_combine":true,"check_updates":true}"#).unwrap();
         assert_eq!(network_to_run(None, &dir), NetworkType::Mainnet);
-        Settings { auto_combine: true, check_updates: true, test_network: true }.save(&dir);
+        Settings { auto_combine: true, check_updates: true, test_network: true, mine_with: fastest() }.save(&dir);
         assert_eq!(network_to_run(None, &dir), NetworkType::Testnet);
         assert_eq!(network_to_run(Some("test"), &dir), NetworkType::Simnet);
-        Settings { auto_combine: true, check_updates: true, test_network: false }.save(&dir);
+        Settings { auto_combine: true, check_updates: true, test_network: false, mine_with: fastest() }.save(&dir);
         assert_eq!(network_to_run(None, &dir), NetworkType::Mainnet);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2476,54 +4689,38 @@ mod tests {
         assert_eq!(beside_the_offer(asked[0]).unwrap().as_str(), "https://dahba.cash/downloads/screens.json");
     }
 
-    /// An open wallet goes to the app's next run in two halves: a sealed file, and the key it
-    /// is sealed under. The file is there for one look, and only a fresh one with its own key
-    /// is taken.
-    #[test]
-    fn an_open_wallet_is_handed_to_the_next_run() {
-        let dir = std::env::temp_dir().join(format!("dahba-handoff-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let handoff = dir.join(HANDOFF_FILE);
-        let vault = Vault::create("correct horse battery");
-        let wallet_file = vault.seal(b"the wallet");
-
-        let once = put_handoff(&dir, &vault).unwrap();
-        #[cfg(unix)]
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&handoff).unwrap().permissions()) & 0o777, 0o600);
-        let (sealed, key) = take_handoff(&dir, Some(once.to_text().to_string())).expect("both halves are there");
-        assert!(!handoff.exists(), "the file is gone once it was taken");
-        assert_eq!(Vault::handed_on(&sealed, &key, &wallet_file).unwrap().1, b"the wallet");
-
-        // A run that was started without the key takes nothing, and the file is gone all the same
-        put_handoff(&dir, &vault).unwrap();
-        assert!(take_handoff(&dir, None).is_none());
-        assert!(!handoff.exists());
-        // The key alone, with no file, is nothing
-        assert!(take_handoff(&dir, Some(once.to_text().to_string())).is_none());
-        // A file that has lain there is not taken
-        let once = put_handoff(&dir, &vault).unwrap();
-        std::fs::File::options().write(true).open(&handoff).unwrap().set_modified(SystemTime::now() - 2 * HANDOFF_GOOD_FOR).unwrap();
-        assert!(take_handoff(&dir, Some(once.to_text().to_string())).is_none());
-        assert!(!handoff.exists());
-        // The key of another handing-over opens nothing
-        let stale = put_handoff(&dir, &vault).unwrap();
-        put_handoff(&dir, &vault).unwrap();
-        let (sealed, key) = take_handoff(&dir, Some(stale.to_text().to_string())).unwrap();
-        assert!(Vault::handed_on(&sealed, &key, &wallet_file).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     /// A settings file written before the app could update itself has no word on it
     #[test]
     fn settings_from_before_updates_ask_for_them() {
         let dir = std::env::temp_dir().join(format!("dahba-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(SETTINGS_FILE), br#"{"auto_combine":false}"#).unwrap();
+        std::fs::write(dir.join(SETTINGS_FILE), br#"{"auto_combine":true}"#).unwrap();
         let old = Settings::load(&dir);
-        assert!(!old.auto_combine && old.check_updates);
-        Settings { auto_combine: true, check_updates: false, test_network: false }.save(&dir);
+        // What a file of then says of combining is not read: it is on, as for a file that says nothing
+        assert!(old.auto_combine && old.check_updates);
+        std::fs::write(dir.join(SETTINGS_FILE), br#"{"auto_combine":false}"#).unwrap();
+        assert!(Settings::load(&dir).auto_combine);
+        // Switched off since, it stays off
+        std::fs::write(dir.join(SETTINGS_FILE), br#"{"combine_by_itself":false}"#).unwrap();
+        assert!(!Settings::load(&dir).auto_combine);
+        Settings { auto_combine: true, check_updates: false, test_network: false, mine_with: fastest() }.save(&dir);
         let new = Settings::load(&dir);
         assert!(new.auto_combine && !new.check_updates);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What mines is a setting that is kept: a file from before the setting is the fastest, a pick
+    /// is there at the next start, and a card the computer does not have is not taken
+    #[test]
+    fn what_mines_is_a_setting_that_is_kept() {
+        let dir = std::env::temp_dir().join(format!("dahba-mine-with-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SETTINGS_FILE), br#"{"auto_combine":true}"#).unwrap();
+        assert_eq!(Settings::load(&dir).mine_with, "fastest");
+        Settings { mine_with: "processor".into(), ..Settings::load(&dir) }.save(&dir);
+        assert_eq!(Settings::load(&dir).mine_with, "processor");
+        assert!(offered_to_mine_with("fastest") && offered_to_mine_with("processor"));
+        assert!(!offered_to_mine_with("a card this computer does not have"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2594,6 +4791,24 @@ mod tests {
             .any(|line| line.contains(&format!("pid {id}(caffeinate)")) && line.contains("PreventUserIdleSystemSleep"))
     }
 
+    /// What keeps a Mac awake while the app starts again is not this app's: the system lists it
+    /// among those that hold off idle sleep, it is not tied to this process, and it ends by itself
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_is_kept_awake_over_a_restart() {
+        let id = awake::over_a_restart(20).expect("caffeinate starts");
+        std::thread::sleep(Duration::from_millis(500));
+        let listed = std::process::Command::new("/usr/bin/pmset").args(["-g", "assertions"]).output().unwrap();
+        let held = String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .any(|line| line.contains(&format!("pid {id}(caffeinate)")) && line.contains("PreventUserIdleSystemSleep"));
+        let command = std::process::Command::new("/bin/ps").args(["-o", "command=", "-p", &id.to_string()]).output().unwrap();
+        let command = String::from_utf8_lossy(&command.stdout).trim().to_owned();
+        let _ = std::process::Command::new("/bin/kill").arg(id.to_string()).status();
+        assert!(held, "the computer is free to go to sleep while the app starts again");
+        assert_eq!(command, "/usr/bin/caffeinate -i -t 20", "it waits for this process, or never ends");
+    }
+
     /// Mining until it is stopped, with real proof of work, among blocks that come from elsewhere:
     /// the app mines on, gives up the block it works on when another one arrives, and stops when
     /// told. A test process holds one node, so it is run by itself:
@@ -2609,7 +4824,7 @@ mod tests {
             let app = app.clone();
             async move { app.follow_chain(|| ()).await }
         });
-        app.create_wallet(new_seed_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
         let rpc = app.node.rpc.clone();
         let said = Arc::new(Mutex::new(Vec::new()));
         let figures = Arc::new(Mutex::new(Vec::new()));
@@ -2633,14 +4848,31 @@ mod tests {
             assert!(!mining.is_finished(), "mining ended by itself");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(app.mine(0, |_| ()).await.err().as_deref(), Some("Already mining."));
+        assert_eq!(app.mine(0, |_| ()).await.err().as_deref(), Some(ALREADY_MINING));
+        // An app that starts again for a newer version while it mines like this leaves a note,
+        // and the app that opens next says once that the mining is to go on
+        assert!(!app.miner().await.resumes && !dir.join(MINING_GOES_ON_FILE).exists());
+        app.mining_goes_on_after_restart().await;
+        assert!(dir.join(MINING_GOES_ON_FILE).exists(), "nothing says that the mining goes on after the app starts again");
+        assert!(mining_was_going_on(&dir) && !dir.join(MINING_GOES_ON_FILE).exists() && !mining_was_going_on(&dir));
+        // ...and the computer is kept awake meanwhile by something that outlives this app
+        #[cfg(target_os = "macos")]
+        assert!(
+            std::process::Command::new("/usr/bin/pgrep")
+                .args(["-f", &format!("caffeinate -i -t {}", AWAKE_OVER_A_RESTART.as_secs())])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "nothing keeps the computer awake while the app starts again"
+        );
         // A computer that nobody touches goes to sleep by itself, and then it does not mine
         #[cfg(target_os = "macos")]
         assert!(kept_awake(), "the app mines and the computer is free to go to sleep");
 
         // Another miner's blocks arrive meanwhile. Each makes the block the app is working on an
         // old one. Finished, it would stand beside the new block instead of on it.
-        let other = Wallet::new(&new_seed_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
+        let other = Wallet::new(&new_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
         const OTHERS: u64 = 20;
         let mut taken = 0;
         while taken < OTHERS {
@@ -2668,6 +4900,15 @@ mod tests {
         // Stopped, it stops: at once, and for good
         app.stop_mining();
         let found = tokio::time::timeout(Duration::from_secs(2), mining).await.expect("mining stops when told").unwrap().unwrap();
+        // An app that does not mine leaves no note. One that found a note says so until it mines
+        // again or Stop is pressed.
+        app.mining_goes_on_after_restart().await;
+        assert!(!dir.join(MINING_GOES_ON_FILE).exists(), "an app that did not mine would mine after it starts again");
+        app.resumes.store(true, Ordering::SeqCst);
+        assert!(app.miner().await.resumes);
+        app.stop_mining();
+        assert!(!app.miner().await.resumes, "Stop was pressed and the mining would still start again");
+
         #[cfg(target_os = "macos")]
         assert!(!kept_awake(), "the mining is over and the computer is still kept awake");
         let blocks = rpc.get_block_dag_info().await.unwrap().block_count;
@@ -2731,7 +4972,7 @@ mod tests {
         assert_eq!(app.overview().await.err().as_deref(), Some(LOCKED));
 
         // A wallet made without a password opens by itself, also after a restart, and cannot be locked
-        let phrase = new_seed_phrase(12).unwrap();
+        let phrase = new_phrase(12).unwrap();
         app.create_wallet(phrase.clone(), String::new()).await.unwrap();
         for restart in [false, true] {
             if restart {
@@ -2748,9 +4989,22 @@ mod tests {
         // Start over, this time with a password
         *app.session.lock().await = None;
         std::fs::remove_file(app.wallet_path()).unwrap();
-        let phrase = new_seed_phrase(24).unwrap();
-        assert!(app.create_wallet(phrase.clone(), "short".into()).await.is_err());
-        app.create_wallet(phrase.clone(), "a long password".into()).await.unwrap();
+        let forgotten = new_phrase(12).unwrap();
+        app.create_wallet(forgotten.clone(), "the forgotten one".into()).await.unwrap();
+        app.lock().await;
+        let status = app.status().await;
+        assert!(status.has_wallet && !status.unlocked && status.has_password && status.replaces);
+
+        // Its password is forgotten: another wallet takes its place, only when that is asked for,
+        // and one that is turned down leaves it as it was
+        let phrase = new_phrase(24).unwrap();
+        assert_eq!(app.create_wallet(phrase.clone(), "a long password".into()).await.err().as_deref(), Some("This computer already has a wallet."));
+        assert!(app.replace_wallet(phrase.clone(), "short".into()).await.is_err());
+        assert!(app.replace_wallet("not a seed phrase".into(), "a long password".into()).await.is_err());
+        assert_eq!(app.read_phrase("the forgotten one").unwrap().1, forgotten);
+        assert!(!app.status().await.unlocked);
+        app.replace_wallet(phrase.clone(), "a long password".into()).await.unwrap();
+        assert_eq!(app.read_phrase("the forgotten one").err().as_deref(), Some("Wrong password."));
         let status = app.status().await;
         assert!(status.unlocked && status.has_password);
         assert_eq!(app.read_phrase("").err().as_deref(), Some("Wrong password."));
@@ -2834,9 +5088,18 @@ mod tests {
         let paid = caught_up(&app).await;
         assert_eq!(parse_amount(&paid.public), parse_amount("250").map(|held| held + 25 * reward));
 
-        // Left to itself the wallet combines in the background, one transaction at a time: the next
-        // step waits until the last one is on the chain. It is a setting, and it is remembered.
+        // The wallet combines by itself from the start, in the background, one transaction at a
+        // time: the next step waits until the last one is on the chain. It is a setting, and it is
+        // remembered: switched off, nothing is combined, and switched on again it is as at first.
         assert!(paid.auto_combine && !paid.combining);
+        assert!(Settings::load(&dir).auto_combine, "a folder that says nothing of it combines");
+        app.set_auto_combine(false);
+        assert!(!app.combine_step().await, "a wallet that was told not to combined by itself");
+        assert!(!Settings::load(&dir).auto_combine);
+        assert!(!app.overview().await.unwrap().auto_combine);
+        app.set_auto_combine(true);
+        assert!(Settings::load(&dir).auto_combine);
+        assert!(app.overview().await.unwrap().auto_combine);
         assert!(app.combine_step().await);
         assert!(!app.combine_step().await, "the last combining is still on its way");
         app.mine(2, |_| ()).await.unwrap();
@@ -2889,14 +5152,14 @@ mod tests {
             async move { app.follow_chain(|| ()).await }
         });
         app.set_auto_combine(false);
-        app.create_wallet(new_seed_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
         // A chain with a history: rewards in the tree, and roots of it recorded
         app.mine(230, |_| ()).await.unwrap();
         let payer = caught_up(&app).await;
         let rpc = app.node.rpc.as_ref();
 
         // The wallet made now, at the node's newest block
-        let phrase = new_seed_phrase(12).unwrap();
+        let phrase = new_phrase(12).unwrap();
         let newest = rpc.get_sink().await.unwrap().sink;
         let mut new = Wallet::new(&phrase, NetworkType::Simnet, State::default()).unwrap();
         assert!(new.begin_below(rpc, newest).await.unwrap());
@@ -2946,6 +5209,497 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn an_ask_for_a_newer_version_that_got_no_answer_is_made_again_soon() {
+        // An ask that was answered is made again five minutes later
+        assert_eq!(asks_for_update_after(0).as_secs(), 300);
+        let waits: Vec<u64> = (1..=8).map(|failed| asks_for_update_after(failed).as_secs()).collect();
+        assert_eq!(waits, [30, 60, 120, 240, 480, 960, 1920, 3600]);
+        // Never longer than an hour, however long the site is away
+        assert_eq!(asks_for_update_after(11), UPDATE_WAITS_AT_MOST);
+        assert_eq!(asks_for_update_after(u32::MAX), UPDATE_WAITS_AT_MOST);
+    }
+
+    /// A wallet with a password is shut in the app that opens after an update, and its mining
+    /// goes on all the same: with addresses the wallet made before, which are its own, until the
+    /// password is typed, and with new ones from then on. A test process holds one node, so it is
+    /// run by itself:
+    /// `cargo test --release -p dahba-app -- a_shut_wallet_is_mined_for --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a second node in one test process"]
+    async fn a_shut_wallet_is_mined_for_after_an_update() {
+        let dir = std::env::temp_dir().join(format!("dahba-mines-shut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = Arc::new(App::start(dir.clone(), NetworkType::Simnet));
+        let follower = tokio::spawn({
+            let app = app.clone();
+            async move { app.follow_chain(|| ()).await }
+        });
+        app.create_wallet(new_phrase(12).unwrap(), "a long password".into()).await.unwrap();
+        app.mine(3, |_| ()).await.unwrap();
+        caught_up(&app).await;
+        let mined = async || app.transactions(vec!["mined".into()], TRANSACTIONS_AT_MOST).await.unwrap().rows.len();
+        let before = mined().await;
+
+        // The app starts again for a newer version while it mines with no end: the note it
+        // leaves holds addresses and nothing else
+        app.mines_on.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        app.mining_goes_on_after_restart().await;
+        println!("{REWARD_ADDRESSES_CARRIED} addresses made and written in {:?}", start.elapsed());
+        app.mines_on.store(false, Ordering::SeqCst);
+        let note = std::fs::read_to_string(dir.join(MINING_GOES_ON_FILE)).unwrap();
+        assert_eq!(note.lines().count(), REWARD_ADDRESSES_CARRIED);
+        assert!(note.lines().all(|line| kaspa_addresses::Address::try_from(line).is_ok()), "{:?}", note.lines().next());
+        // A line that is no address of this network's is not taken
+        std::fs::write(dir.join(MINING_GOES_ON_FILE), format!("not an address\n{note}")).unwrap();
+        let (resumes, carried) = mining_that_was_going_on(&dir, NetworkType::Simnet);
+        let carried = carried.expect("the note held addresses");
+        assert!(resumes && carried.addresses.len() == REWARD_ADDRESSES_CARRIED && !dir.join(MINING_GOES_ON_FILE).exists());
+        assert!(matches!(mining_that_was_going_on(&dir, NetworkType::Simnet), (false, None)));
+
+        // The app that opens next: the wallet is shut. Without those addresses it cannot be mined for.
+        app.lock().await;
+        assert!(!app.status().await.unlocked);
+        assert_eq!(app.mine(1, |_| ()).await.err().as_deref(), Some(LOCKED));
+        *app.carried.lock().unwrap() = Some(carried.clone());
+        assert_eq!(app.mine(5, |_| ()).await.unwrap(), 5);
+        // One address for each block found, and the next app would get the ones not named yet
+        assert_eq!(carried.next.load(Ordering::Relaxed), 5);
+        let rewards = Rewards::Carried(carried.clone());
+        assert_eq!(rewards.next(), carried.addresses[5]);
+        let rest = rewards.to_carry();
+        assert!(rest.len() == REWARD_ADDRESSES_CARRIED && rest[0] == carried.addresses[5] && rest.last() == Some(&carried.addresses[4]));
+        // After the last one the first again
+        carried.next.store(REWARD_ADDRESSES_CARRIED, Ordering::Relaxed);
+        assert_eq!(rewards.next(), carried.addresses[0]);
+
+        // The password is typed: the mining has the wallet's own addresses from here on, and the
+        // blocks found meanwhile paid this wallet
+        app.unlock("a long password".into()).await.unwrap();
+        assert!(app.carried.lock().unwrap().is_none());
+        assert!(!carried.addresses.contains(&rewards.next()), "still an address made before the restart");
+        app.mine(2, |_| ()).await.unwrap();
+        caught_up(&app).await;
+        let after = mined().await;
+        assert!(after >= before + 5, "{before} rewards before, {after} after 5 blocks found for the shut wallet and 2 more");
+
+        // A wallet that takes this one's place has no part in what was carried
+        *app.carried.lock().unwrap() = Some(carried);
+        app.replace_wallet(new_phrase(12).unwrap(), "another long password".into()).await.unwrap();
+        assert!(app.carried.lock().unwrap().is_none());
+
+        follower.abort();
+        app.node.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_app_takes_an_update_by_itself_only_when_nothing_is_cut_off() {
+        let quiet = Moment {
+            automatic: true,
+            open_for: Duration::from_secs(3600),
+            quiet_for: Some(UPDATE_WAITS_FOR_QUIET),
+            has_wallet: true,
+            sending: false,
+        };
+        assert!(takes_by_itself(&quiet));
+        // An app that was opened and never touched: also one without a wallet
+        assert!(takes_by_itself(&Moment { quiet_for: None, has_wallet: false, ..quiet }));
+        assert!(!takes_by_itself(&Moment { automatic: false, ..quiet }), "the switch is off");
+        assert!(!takes_by_itself(&Moment { open_for: UPDATE_NOT_BEFORE - Duration::from_secs(1), quiet_for: None, ..quiet }), "it just opened");
+        assert!(!takes_by_itself(&Moment { quiet_for: Some(UPDATE_WAITS_FOR_QUIET - Duration::from_secs(1)), ..quiet }), "somebody is at the window");
+        assert!(!takes_by_itself(&Moment { has_wallet: false, ..quiet }), "somebody is making a wallet");
+        assert!(!takes_by_itself(&Moment { sending: true, ..quiet }), "a payment is on its way out");
+    }
+
+    #[test]
+    fn a_version_is_put_in_place_by_itself_a_few_times_at_most() {
+        let dir = std::env::temp_dir().join(format!("dahba-update-tried-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(tried_by_itself(&dir, "0.3.0"), 0);
+        tries_by_itself(&dir, "0.3.0");
+        assert_eq!(tried_by_itself(&dir, "0.3.0"), 1);
+        tries_by_itself(&dir, "0.3.0");
+        assert_eq!(tried_by_itself(&dir, "0.3.0"), UPDATE_TRIES);
+        // The next version starts from nothing
+        assert_eq!(tried_by_itself(&dir, "0.3.1"), 0);
+        tries_by_itself(&dir, "0.3.1");
+        assert_eq!((tried_by_itself(&dir, "0.3.1"), tried_by_itself(&dir, "0.3.0")), (1, 0));
+        // A note that cannot be read counts as tried out: better a press than an app that starts over and over
+        std::fs::write(dir.join(UPDATE_TRIED_FILE), "0.3.1 many").unwrap();
+        assert_eq!(tried_by_itself(&dir, "0.3.1"), UPDATE_TRIES);
+        let _ = std::fs::remove_dir_all(&dir);
+        let waits: Vec<u64> = (1..=4).map(|failed| tries_update_again_after(failed).as_secs()).collect();
+        assert_eq!(waits, [60, 120, 240, 480]);
+        assert_eq!(tries_update_again_after(u32::MAX), UPDATE_WAITS_AT_MOST);
+    }
+
+    /// A wallet made in the app (its phrase made here, not typed) begins where the chain is: it
+    /// reads nothing of before, the note of where it begins is gone once it has begun, and the next
+    /// start goes on from what was saved. A typed phrase reads everything, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wallet_made_in_the_app_begins_where_the_chain_is() {
+        let dir = std::env::temp_dir().join(format!("dahba-app-test-made-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = Arc::new(App::start(dir.clone(), NetworkType::Simnet));
+        let follower = tokio::spawn({
+            let app = app.clone();
+            async move { app.follow_chain(|| ()).await }
+        });
+        app.set_auto_combine(false);
+        // A phrase that was typed: no note, and the wallet reads from the first block
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        assert!(!app.made_path().exists());
+        app.mine(230, |_| ()).await.unwrap();
+        let first = caught_up(&app).await;
+        assert!(first.blocks >= 230 && parse_amount(&first.private).unwrap() > 0);
+        let sink = app.node.rpc.get_sink().await.unwrap().sink;
+        let newest = app.node.rpc.get_block(sink, false).await.unwrap().header.blue_score;
+
+        // The same computer gets a new wallet, made here, on a network without tokens
+        app.no_tokens.store(true, Ordering::SeqCst);
+        *app.session.lock().await = None;
+        std::fs::remove_file(app.wallet_path()).unwrap();
+        let phrase = app.new_seed_phrase(12).unwrap();
+        app.note_where_made().await;
+        assert_eq!(app.made.lock().unwrap().last().unwrap().1, Some(sink), "the phrase is noted at the node's newest block");
+        app.create_wallet(phrase.clone(), String::new()).await.unwrap();
+        assert!(app.made.lock().unwrap().is_empty());
+        let made = caught_up(&app).await;
+        assert_eq!((parse_amount(&made.private), parse_amount(&made.public)), (Some(0), Some(0)));
+        {
+            let session = app.session.lock().await;
+            let wallet = &session.as_ref().unwrap().wallet;
+            assert!(wallet.made_at().is_none() && wallet.state.cursor.is_some());
+            assert!(wallet.state.tree.size() > 200, "its tree holds the rewards of before: {}", wallet.state.tree.size());
+            assert!(wallet.state.activity.is_empty(), "it read blocks of before it was made");
+        }
+        assert!(!app.made_path().exists(), "the note outlived the wallet's beginning");
+        // The next start goes on from what was saved, and not from the first block
+        let (again, _) = app.read_wallet("").unwrap();
+        assert!(again.made_at().is_none());
+        assert!(again.state.blue_score + 40 >= newest, "saved at {} of {newest}", again.state.blue_score);
+        // From there on it finds what it is paid
+        app.mine(3, |_| ()).await.unwrap();
+        let paid = caught_up(&app).await;
+        assert!(parse_amount(&paid.private).unwrap() > 0);
+
+        // A wallet that was closed before it began is still to begin there at the next start
+        *app.session.lock().await = None;
+        std::fs::remove_file(app.wallet_path()).unwrap();
+        let _ = std::fs::remove_file(app.cache_path());
+        let phrase = app.new_seed_phrase(12).unwrap();
+        app.note_where_made().await;
+        let noted = app.made.lock().unwrap().last().unwrap().1.unwrap();
+        follower.abort();
+        let _ = follower.await;
+        app.create_wallet(phrase, String::new()).await.unwrap();
+        assert!(app.made_path().exists());
+        *app.session.lock().await = None;
+        assert_eq!(app.read_wallet("").unwrap().0.made_at(), Some(noted));
+        // ...and a note of another network is not taken
+        std::fs::write(app.made_path(), serde_json::json!({ "network": "mainnet", "block": noted.to_string() }).to_string()).unwrap();
+        assert_eq!(app.read_wallet("").unwrap().0.made_at(), None);
+
+        app.node.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app that is opened again has a wallet with nothing put aside. When the block it had read
+    /// to is not the chain's by then (on the main network the newest blocks change places, and
+    /// around an update of the app they nearly always did), it goes back to the state the app
+    /// wrote down from deeper in the chain, and not to the first block. That state is written
+    /// once the wallet has read on far enough from one it put aside, it is thrown away when the
+    /// wallet reads the chain anew, and it goes with the wallet it was of.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_app_opened_again_goes_back_to_what_it_wrote_down() {
+        let dir = std::env::temp_dir().join(format!("dahba-app-test-settled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = Arc::new(App::start(dir.clone(), NetworkType::Simnet));
+        app.set_auto_combine(false);
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        let level = || async {
+            app.sync(&|| ()).await;
+            let overview = app.overview().await.unwrap();
+            assert!(overview.up_to_date);
+            overview
+        };
+        let reads_to = || async { app.session.lock().await.as_ref().unwrap().wallet.state.blue_score };
+        let written = || async { app.session.lock().await.as_ref().unwrap().settled.map(|(blue_score, ..)| blue_score) };
+
+        // The wallet mines, and reads what it mined: the first state it puts aside. Nothing
+        // stands deep enough yet to be written down.
+        app.mine(30, |_| ()).await.unwrap();
+        level().await;
+        let first = reads_to().await;
+        assert!(!app.file_of(SETTLED_FILES).exists() && written().await.is_none());
+        // It reads on, and that state is deep enough
+        app.mine(SETTLED_UNDER as u32 + 5, |_| ()).await.unwrap();
+        let before = level().await;
+        let settled = written().await.expect("a state was written down");
+        assert!(app.file_of(SETTLED_FILES).exists());
+        assert!(first <= settled && settled + SETTLED_UNDER <= reads_to().await, "{first} {settled} {}", reads_to().await);
+
+        // The app closes. When it opens again, the block the wallet had read to is not the chain's.
+        let closed_at = {
+            let mut session = app.session.lock().await;
+            app.save_all(session.as_ref().unwrap());
+            session.take().unwrap().wallet.state.blue_score
+        };
+        let (_, vault) = app.read_wallet("").unwrap();
+        let mut state = app.load_cache(&vault);
+        assert_eq!(state.blue_score, closed_at);
+        state.cursor = Some(Hash::from_u64_word(7));
+        write_whole(&app.cache_path(), &vault.seal(&bincode::serialize(&state).unwrap())).unwrap();
+        let (wallet, vault) = app.read_wallet("").unwrap();
+        app.open(wallet, vault, false).await;
+        {
+            let mut session = app.session.lock().await;
+            let wallet = &mut session.as_mut().unwrap().wallet;
+            assert_eq!(wallet.sync_step(&*app.node.rpc).await.unwrap(), (true, true));
+            assert_eq!(wallet.state.blue_score, settled, "back to what was written down, not to the first block");
+        }
+        // It reads on from there, and holds what it held
+        let after = level().await;
+        assert_eq!((after.private.clone(), after.public.clone()), (before.private.clone(), before.public.clone()));
+        assert_eq!(reads_to().await, closed_at);
+        assert!(app.file_of(SETTLED_FILES).exists());
+
+        // A wallet that reads the chain anew has no use for what was written down of its last reading
+        app.session.lock().await.as_mut().unwrap().wallet.read_again();
+        let again = level().await;
+        assert_eq!(again.private, before.private);
+        assert!(!app.file_of(SETTLED_FILES).exists() && written().await.is_none());
+        // ...until it has read on far enough again
+        app.mine(SETTLED_UNDER as u32 + 5, |_| ()).await.unwrap();
+        level().await;
+        assert!(app.file_of(SETTLED_FILES).exists() && written().await.is_some_and(|blue_score| blue_score >= closed_at));
+
+        // And a new wallet starts without the one before's
+        *app.session.lock().await = None;
+        std::fs::remove_file(app.wallet_path()).unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        assert!(!app.file_of(SETTLED_FILES).exists());
+        app.node.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wallet that is far behind (here a phrase typed into an app whose node has the chain)
+    /// shows what it was paid at once, by passing over the blocks that hold rewards and nothing
+    /// else, while a second wallet of the phrase looks at every reward behind it. Closed and
+    /// opened in the middle, it goes on. At the end it holds what a wallet holds that read every
+    /// block, and reads every block itself again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wallet_far_behind_passes_over_and_counts_its_rewards_behind() {
+        let dir = std::env::temp_dir().join(format!("dahba-app-test-far-behind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = Arc::new(App::start(dir.clone(), NetworkType::Simnet));
+        let follower = tokio::spawn({
+            let app = app.clone();
+            async move { app.follow_chain(|| ()).await }
+        });
+        app.set_auto_combine(false);
+        // One phrase mines for a while. Then another mines on, and pays the first.
+        let first = new_phrase(12).unwrap();
+        app.create_wallet(first.clone(), String::new()).await.unwrap();
+        app.mine(40, |_| ()).await.unwrap();
+        let to = caught_up(&app).await.private_address;
+        *app.session.lock().await = None;
+        std::fs::remove_file(app.wallet_path()).unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.mine(201, |_| ()).await.unwrap();
+        caught_up(&app).await;
+        let paid = parse_amount("250").unwrap();
+        let quote = app.quote("private".into(), Some(to.clone()), "250".into()).await.unwrap();
+        app.send("private".into(), Some(to), "250".into(), quote.fee.clone(), |_| ()).await.unwrap();
+        app.mine(PASSES_OVER_FROM as u32 + 30, |_| ()).await.unwrap();
+        caught_up(&app).await;
+        follower.abort();
+        let _ = follower.await;
+        // The node's tree for wallets is begun by its first question, and level a moment later
+        let asked = Instant::now();
+        while !app.node_passes_over().await {
+            assert!(asked.elapsed() < Duration::from_secs(60), "the node's tree for wallets is not level");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // The first phrase is typed into the app: all of the chain is still to read
+        *app.session.lock().await = None;
+        std::fs::remove_file(app.wallet_path()).unwrap();
+        app.create_wallet(first.clone(), String::new()).await.unwrap();
+        assert!(app.sync(&|| ()).await);
+        {
+            let session = app.session.lock().await;
+            let session = session.as_ref().unwrap();
+            assert!(session.check.is_some(), "no second wallet reads behind a wallet that is far behind");
+            assert!(session.wallet.passes_over_rewards() && session.wallet.passed_over() > 0, "it passed over {}", session.wallet.passed_over());
+            assert_eq!(session.wallet.balance().private, paid);
+            assert!(!session.wallet.mined());
+        }
+        assert!(app.file_of(CHECK_FILES).exists() && app.file_of(SPENDS_FILES).exists());
+        let shown = app.overview().await.unwrap();
+        assert!(shown.up_to_date && shown.checking_part.is_some_and(|part| part < 1.0), "{:?}", shown.checking_part);
+        assert_eq!(parse_amount(&shown.private), Some(paid));
+
+        // Closed and opened in the middle: the two go on as they were
+        {
+            let mut session = app.session.lock().await;
+            app.save_all(session.as_ref().unwrap());
+            *session = None;
+        }
+        let (wallet, vault) = app.read_wallet("").unwrap();
+        app.open(wallet, vault, false).await;
+        {
+            let session = app.session.lock().await;
+            let session = session.as_ref().unwrap();
+            assert!(session.check.is_some() && session.wallet.passes_over_rewards());
+            assert_eq!(session.wallet.balance().private, paid);
+            assert!(session.wallet.spends().is_some(), "the spends it kept were not read back");
+        }
+
+        // The second wallet reads to the end, and the wallet on screen takes over what it found
+        let asked = Instant::now();
+        while app.session.lock().await.as_ref().unwrap().check.is_some() {
+            assert!(asked.elapsed() < Duration::from_secs(120), "the second wallet did not catch up");
+            app.sync(&|| ()).await;
+            app.check_rewards(&|| ()).await;
+        }
+        let mut whole = Wallet::new(&first, NetworkType::Simnet, State::default()).unwrap();
+        whole.sync(&*app.node.rpc).await.unwrap();
+        let held = {
+            let session = app.session.lock().await;
+            let wallet = &session.as_ref().unwrap().wallet;
+            assert!(!wallet.passes_over_rewards() && wallet.mined() && wallet.spends().is_none());
+            assert_eq!(wallet.balance().private, whole.balance().private);
+            assert_eq!(wallet.state.tree.root(), whole.state.tree.root());
+            assert_eq!(wallet.private_pieces(), whole.private_pieces());
+            wallet.balance().private
+        };
+        assert!(held > paid, "the rewards it mined were not found");
+        assert!(!app.file_of(CHECK_FILES).exists() && !app.file_of(SPENDS_FILES).exists(), "the second wallet's files outlived it");
+        let after = app.overview().await.unwrap();
+        assert_eq!((parse_amount(&after.private), after.checking_part), (Some(held), None));
+
+        // From here on it reads every block itself, and finds what it mines
+        app.mine(3, |_| ()).await.unwrap();
+        app.sync(&|| ()).await;
+        whole.sync(&*app.node.rpc).await.unwrap();
+        {
+            let session = app.session.lock().await;
+            let session = session.as_ref().unwrap();
+            assert!(session.check.is_none() && !session.wallet.passes_over_rewards());
+            assert_eq!(session.wallet.balance().private, whole.balance().private);
+            assert!(session.wallet.balance().private > held);
+        }
+        // ...and what it saved opens without a second wallet
+        app.save_all(app.session.lock().await.as_ref().unwrap());
+        let (mut again, vault) = app.read_wallet("").unwrap();
+        assert!(app.second_of(&mut again, &vault).is_none());
+
+        app.node.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wallet that mined and is far behind when its app opens again passes over as well: it
+    /// holds what it held, pays out of a reward it mined before while the second wallet reads
+    /// behind it, and ends with what a wallet holds that read every block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wallet_that_mined_and_is_far_behind_passes_over_too() {
+        let dir = std::env::temp_dir().join(format!("dahba-app-test-mined-far-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = Arc::new(App::start(dir.clone(), NetworkType::Simnet));
+        app.set_auto_combine(false);
+        // One phrase mines, and its app closes: what it saved is put aside while another uses the app
+        let first = new_phrase(12).unwrap();
+        app.create_wallet(first.clone(), String::new()).await.unwrap();
+        app.mine(40, |_| ()).await.unwrap();
+        app.sync(&|| ()).await;
+        let (held, closed_at) = {
+            let mut session = app.session.lock().await;
+            app.save_all(session.as_ref().unwrap());
+            let wallet = session.take().unwrap().wallet;
+            assert!(wallet.mined());
+            (wallet.balance().private, wallet.state.blue_score)
+        };
+        let kept = [(app.wallet_path(), dir.join("first-wallet")), (app.cache_path(), dir.join("first-cache"))];
+        for (file, aside) in &kept {
+            std::fs::rename(file, aside).unwrap();
+        }
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        // Far enough for something to pass over: a wallet reads the newest blocks one by one
+        app.mine(PASSES_OVER_FROM as u32 * 4, |_| ()).await.unwrap();
+        app.sync(&|| ()).await;
+        let to = app.overview().await.unwrap().private_address;
+        let asked = Instant::now();
+        while !app.node_passes_over().await {
+            assert!(asked.elapsed() < Duration::from_secs(60), "the node's tree for wallets is not level");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // The first phrase's app opens again as it closed: it mined, and it is far behind. What
+        // the other phrase's wallet kept beside its own reading goes with it, as it does when a
+        // wallet is made.
+        *app.session.lock().await = None;
+        for (file, aside) in &kept {
+            std::fs::rename(aside, file).unwrap();
+        }
+        for others in CHECK_FILES.into_iter().chain(SPENDS_FILES).chain(SETTLED_FILES) {
+            let _ = std::fs::remove_file(dir.join(others));
+        }
+        let (wallet, vault) = app.read_wallet("").unwrap();
+        assert!(wallet.mined() && wallet.state.blue_score == closed_at);
+        app.open(wallet, vault, false).await;
+        assert!(app.sync(&|| ()).await);
+        {
+            let session = app.session.lock().await;
+            let session = session.as_ref().unwrap();
+            assert!(session.check.is_some(), "no second wallet reads behind a wallet that mined and is far behind");
+            assert!(session.wallet.passes_over_rewards() && session.wallet.mined());
+            assert!(session.wallet.passed_over() > 0, "it passed over nothing, and stands at {}", session.wallet.state.blue_score);
+            assert_eq!(session.wallet.balance().private, held, "it holds what it held");
+        }
+        let shown = app.overview().await.unwrap();
+        assert!(shown.up_to_date && shown.checking_part.is_some_and(|part| part < 1.0), "{:?}", shown.checking_part);
+        assert_eq!(parse_amount(&shown.private), Some(held));
+
+        // It pays out of what it mined before, while the second wallet is still reading
+        let quote = app.quote("private".into(), Some(to.clone()), "3".into()).await.unwrap();
+        app.send("private".into(), Some(to), "3".into(), quote.fee.clone(), |_| ()).await.unwrap();
+        app.mine(3, |_| ()).await.unwrap();
+
+        // The second wallet reads to the end, and the wallet on screen takes over what it found
+        let asked = Instant::now();
+        while app.session.lock().await.as_ref().unwrap().check.is_some() {
+            assert!(asked.elapsed() < Duration::from_secs(120), "the second wallet did not catch up");
+            app.sync(&|| ()).await;
+            app.check_rewards(&|| ()).await;
+        }
+        let mut whole = Wallet::new(&first, NetworkType::Simnet, State::default()).unwrap();
+        whole.sync(&*app.node.rpc).await.unwrap();
+        {
+            let session = app.session.lock().await;
+            let wallet = &session.as_ref().unwrap().wallet;
+            assert!(!wallet.passes_over_rewards() && wallet.spends().is_none());
+            assert_eq!(wallet.balance().private, whole.balance().private);
+            assert_eq!(wallet.state.tree.root(), whole.state.tree.root());
+            assert_eq!(wallet.private_pieces(), whole.private_pieces());
+            assert!(whole.state.payments.iter().any(|payment| payment.private < 0), "the payment is not in the chain");
+        }
+        assert!(!app.file_of(CHECK_FILES).exists() && !app.file_of(SPENDS_FILES).exists(), "the second wallet's files outlived it");
+        let after = app.overview().await.unwrap();
+        assert_eq!((parse_amount(&after.private), after.checking_part), (Some(whole.balance().private), None));
+
+        app.node.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A payment made while the wallet combines mined coins in the background must land beside it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn payment_beside_background_combining() {
@@ -2957,7 +5711,8 @@ mod tests {
             let app = app.clone();
             async move { app.follow_chain(|| ()).await }
         });
-        app.create_wallet(new_seed_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.set_auto_combine(true);
         app.mine(201, |_| ()).await.unwrap();
         let before = caught_up(&app).await;
 
@@ -2993,12 +5748,55 @@ mod tests {
             }
             assert!(after.activity.iter().any(|row| row.id == id), "{order}: the payment {id} is not in the activity");
             assert_eq!(parse_amount(&after.public), Some(held + parse_amount("250").unwrap()), "{order}");
-            // Let the last combining count as landed before the next round
+            // Let the last combining count as landed before the next round, and as rested after
             *app.last_combine.lock().unwrap() = None;
+            *app.combine_rests.lock().unwrap() = (None, 0);
         }
         let _ = before;
 
+        // After a proof the background combining rests, so that an open wallet does not keep the
+        // processor busy for good
+        assert!(app.combine_step().await);
+        let (until, refused) = *app.combine_rests.lock().unwrap();
+        assert!(until.is_some_and(|until| until > Instant::now()) && refused == 0);
+        *app.last_combine.lock().unwrap() = None;
+        assert!(!app.combine_step().await, "the background combining did not rest");
+        // ...and longer once the node has turned its transactions down
+        *app.combine_rests.lock().unwrap() = (Some(Instant::now()), 3);
+        app.mine(3, |_| ()).await.unwrap();
+        caught_up(&app).await;
+        let spent = app.plan_combine().await.unwrap();
+        app.send_plan(&spent, None).await.unwrap();
+        app.session.lock().await.as_mut().unwrap().wallet.release(&spent);
+        assert!(!app.combine_step().await, "a combining of pieces that are already spent was taken");
+        let (until, refused) = *app.combine_rests.lock().unwrap();
+        assert_eq!(refused, 4);
+        assert!(until.is_some_and(|until| until > Instant::now() + Duration::from_secs(7 * 60)), "eight minutes after the fourth");
+
+        // A busy wallet does not keep the app from closing: the closing waits `CLOSING_WAITS`
+        // for it and no longer, and the wallet stops reading the chain
         follower.abort();
+        let held = app.session.lock().await;
+        let started = Instant::now();
+        tokio::task::spawn_blocking({
+            let app = app.clone();
+            move || app.save_at_closing()
+        })
+        .await
+        .unwrap();
+        assert!((CLOSING_WAITS..CLOSING_WAITS + Duration::from_secs(2)).contains(&started.elapsed()), "{:?}", started.elapsed());
+        drop(held);
+        let read_to = app.session.lock().await.as_ref().unwrap().wallet.state.cursor;
+        app.mine(2, |_| ()).await.unwrap();
+        assert!(!app.sync(&|| ()).await, "a closing app's wallet read on");
+        assert_eq!(app.session.lock().await.as_ref().unwrap().wallet.state.cursor, read_to);
+        // With the wallet free, closing saves at once
+        let saved_before = std::fs::metadata(app.cache_path()).unwrap().modified().unwrap();
+        let started = Instant::now();
+        app.save_at_closing();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(std::fs::metadata(app.cache_path()).unwrap().modified().unwrap() >= saved_before);
+
         app.node.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3022,7 +5820,7 @@ mod tests {
             let app = app.clone();
             async move { app.follow_chain(|| ()).await }
         });
-        app.create_wallet(new_seed_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
         let rewards = async || app.transactions(vec!["mined".into()], TRANSACTIONS_AT_MOST).await.unwrap().rows.len() as u64;
 
         // Right after the mining the wallet is behind on purpose: it has not read the last thirty
@@ -3085,7 +5883,7 @@ mod tests {
             let app = app.clone();
             async move { app.follow_chain(|| ()).await }
         });
-        app.create_wallet(new_seed_phrase(24).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(24).unwrap(), String::new()).await.unwrap();
         assert_eq!(app.overview().await.unwrap().blocks, 0, "nothing mined yet: the first block is not counted and pays nobody");
 
         // A block's reward is paid by the block after it and shows once the block after that accepts
@@ -3133,7 +5931,7 @@ mod tests {
             let app = app.clone();
             async move { app.follow_chain(|| ()).await }
         });
-        app.create_wallet(new_seed_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
         app.mine(12, |_| ()).await.unwrap();
         // After n blocks the wallet holds n - 2 rewards (see `launch_rehearsal`)
         let read = async |what: &str| {
@@ -3184,7 +5982,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let app = App::start(dir.clone(), NetworkType::Mainnet);
-        app.create_wallet(new_seed_phrase(24).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(24).unwrap(), String::new()).await.unwrap();
         assert!(app.mining_key().await.unwrap().starts_with("dahbamine1"));
         let overview = app.overview().await.unwrap();
         assert_eq!((overview.network, overview.test, overview.blocks), ("Mainnet", false, 0));
@@ -3231,6 +6029,214 @@ mod tests {
         let info = node.rpc.get_block_dag_info().await.unwrap();
         println!("BLOCKS {} CHAIN {} SINK {}", info.block_count, chain.len(), info.sink);
         assert_eq!(info.block_count, chain.len() as u64, "every block is on the chain: none was found beside another");
+        node.stop();
+    }
+
+    /// How fast a wallet that owns nothing reads the main network's chain from this app's node, the
+    /// general way and the lean way (`get_wallet_chain`), on a copy of the app's data folder
+    /// (`DAHBA_CHAIN_COPY`, never the folder the app runs on):
+    /// `DAHBA_CHAIN_COPY=<folder> cargo test --release -p dahba-app -- read_speed --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a tool"]
+    async fn read_speed() {
+        use dahba_wallet::SyncAnswer;
+        let dir = PathBuf::from(std::env::var_os("DAHBA_CHAIN_COPY").expect("DAHBA_CHAIN_COPY names a copy of the data folder"));
+        let node = Node::start(&dir, NetworkType::Mainnet);
+        println!("READ the node's newest block is at {}", node.rpc.get_sink_blue_score().await.unwrap());
+        for lean in [false, true, false, true] {
+            let mut wallet = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Mainnet, State::default()).unwrap();
+            if !lean {
+                wallet.ask_the_general_way();
+            }
+            let (mut blocks, mut bytes, mut steps) = (0u64, 0u64, 0u64);
+            let (mut asking, mut applying) = (Duration::ZERO, Duration::ZERO);
+            let began = Instant::now();
+            loop {
+                let question = wallet.sync_question();
+                let started = Instant::now();
+                let answer = Wallet::sync_ask(&*node.rpc, &question).await;
+                asking += started.elapsed();
+                match &answer {
+                    SyncAnswer::Lean(Ok(answer)) => {
+                        blocks += answer.block_count;
+                        bytes += answer.blocks.len() as u64;
+                    }
+                    SyncAnswer::General { answer: Ok(answer), .. } => blocks += answer.chain_block_accepted_transactions.len() as u64,
+                    _ => {}
+                }
+                let started = Instant::now();
+                let (_, more) = wallet.sync_apply(&*node.rpc, answer).await.unwrap();
+                applying += started.elapsed();
+                steps += 1;
+                if !more {
+                    break;
+                }
+            }
+            let took = began.elapsed().as_secs_f64();
+            assert_eq!(wallet.asks_lean(), lean, "the wallet left the way it was asked to read");
+            println!(
+                "READ {}: {blocks} blocks in {took:.1} s, {:.0} blocks a second; {steps} questions, the node {:.1} s, the wallet {:.1} s; {} bytes a block; tree of {} leaves",
+                if lean { "lean" } else { "general" },
+                blocks as f64 / took,
+                asking.as_secs_f64(),
+                applying.as_secs_f64(),
+                if blocks > 0 { bytes / blocks } else { 0 },
+                wallet.state.tree.size(),
+            );
+        }
+        node.stop();
+    }
+
+    /// Whether what a wallet has read of the main network's chain is read back as it was saved,
+    /// and the wallet then reads on and not anew, on a copy of the app's data folder
+    /// (`DAHBA_CHAIN_COPY`, never the folder the app runs on). Run it twice with the same
+    /// `DAHBA_SAVED` (a file to save into): the second run is the app opened again.
+    /// `DAHBA_CHAIN_COPY=<folder> DAHBA_SAVED=<file> cargo test --release -p dahba-app -- saved_reads_on --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a tool"]
+    async fn saved_reads_on() {
+        let dir = PathBuf::from(std::env::var_os("DAHBA_CHAIN_COPY").expect("DAHBA_CHAIN_COPY names a copy of the data folder"));
+        let saved = PathBuf::from(std::env::var_os("DAHBA_SAVED").expect("DAHBA_SAVED names a file to save into"));
+        let node = Node::start(&dir, NetworkType::Mainnet);
+        println!("SAVED the node's newest block is at {}", node.rpc.get_sink_blue_score().await.unwrap());
+        let says = |state: &State| {
+            let tokens = &state.tokens;
+            format!(
+                "read to {} (block {:?}), tree of {}, tokens followed {}: {} known, {} held, {} pools, {} lines, {} creators",
+                state.blue_score,
+                state.cursor.map(|hash| hash.to_string()[..8].to_string()),
+                state.tree.size(),
+                tokens.followed,
+                tokens.known.len(),
+                tokens.holdings.len(),
+                tokens.pools.len(),
+                tokens.activity.len(),
+                tokens.creators.len()
+            )
+        };
+        let (phrase, state) = match std::fs::read(&saved) {
+            Ok(file) => {
+                let (phrase, bytes): (String, Vec<u8>) = bincode::deserialize(&file).unwrap();
+                let state: State = bincode::deserialize(&bytes).unwrap();
+                println!("SAVED read back: {}", says(&state));
+                (phrase, state)
+            }
+            Err(_) => (new_phrase(24).unwrap(), State::default()),
+        };
+        let mut wallet = Wallet::new(&phrase, NetworkType::Mainnet, state).unwrap();
+        wallet.stay_behind(MAIN_NETWORK_STAYS_BEHIND);
+        println!("SAVED opened: {}", says(&wallet.state));
+        let (began, mut steps) = (Instant::now(), 0u64);
+        loop {
+            let before = wallet.state.blue_score;
+            let (_, more) = wallet.sync_step(&*node.rpc).await.unwrap();
+            steps += 1;
+            if wallet.state.blue_score < before {
+                println!("SAVED the wallet went back from {before} to {} at question {steps}", wallet.state.blue_score);
+            }
+            if !more {
+                break;
+            }
+        }
+        println!("SAVED after {steps} questions and {:.1} s: {}", began.elapsed().as_secs_f64(), says(&wallet.state));
+        let bytes = bincode::serialize(&wallet.state).unwrap();
+        let back: State = bincode::deserialize(&bytes).unwrap();
+        println!("SAVED {} bytes, and read back at once: {}", bytes.len(), says(&back));
+        assert_eq!(bincode::serialize(&back).unwrap().len(), bytes.len(), "what is read back is what was saved");
+        std::fs::write(&saved, bincode::serialize(&(phrase, bytes)).unwrap()).unwrap();
+        node.stop();
+    }
+
+    /// How long this app's node takes to make the tree it keeps for wallets, and how fast a wallet
+    /// restored from its phrase then reads the main network's chain by passing over the blocks
+    /// that hold nothing for it (`get_wallet_skip`), on a copy of the app's data folder
+    /// (`DAHBA_CHAIN_COPY`, never the folder the app runs on):
+    /// `DAHBA_CHAIN_COPY=<folder> cargo test --release -p dahba-app -- pass_over_speed --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a tool"]
+    async fn pass_over_speed() {
+        use dahba_wallet::SyncAnswer;
+        let dir = PathBuf::from(std::env::var_os("DAHBA_CHAIN_COPY").expect("DAHBA_CHAIN_COPY names a copy of the data folder"));
+        let node = Node::start(&dir, NetworkType::Mainnet);
+        println!("PASS the node's newest block is at {}", node.rpc.get_sink_blue_score().await.unwrap());
+        let first = node.rpc.get_block_dag_info().await.unwrap().pruning_point_hash;
+        // The first question finds no tree, and the node makes it
+        let began = Instant::now();
+        let mut refused = 0u64;
+        while let Err(error) = node.rpc.get_wallet_skip_short(first, None).await {
+            if refused == 0 {
+                println!("PASS the node says: {error}");
+            }
+            refused += 1;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(began.elapsed() < Duration::from_secs(1800), "no tree after half an hour");
+        }
+        println!("PASS the tree is level after {:.1} s ({refused} questions refused)", began.elapsed().as_secs_f64());
+        for round in 0..3 {
+            let mut wallet = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Mainnet, State::default()).unwrap();
+            wallet.pass_over_rewards(true);
+            let (mut bytes, mut steps, mut answers) = (0u64, 0u64, 0u64);
+            let (mut asking, mut applying) = (Duration::ZERO, Duration::ZERO);
+            let began = Instant::now();
+            loop {
+                let question = wallet.sync_question();
+                let started = Instant::now();
+                let answer = Wallet::sync_ask(&*node.rpc, &question).await;
+                asking += started.elapsed();
+                match &answer {
+                    SyncAnswer::Skip(Some(answer)) => {
+                        bytes += answer.skip.len() as u64;
+                        answers += 1;
+                    }
+                    SyncAnswer::Lean(Ok(answer)) => bytes += answer.blocks.len() as u64,
+                    _ => {}
+                }
+                let started = Instant::now();
+                let (_, more) = wallet.sync_apply(&*node.rpc, answer).await.unwrap();
+                applying += started.elapsed();
+                steps += 1;
+                if !more {
+                    break;
+                }
+            }
+            println!(
+                "PASS round {round}: up to date in {:.2} s; {steps} questions ({answers} passing over), the node {:.2} s, the wallet {:.2} s; {bytes} bytes; {} of {} leaves passed over",
+                began.elapsed().as_secs_f64(),
+                asking.as_secs_f64(),
+                applying.as_secs_f64(),
+                wallet.passed_over(),
+                wallet.state.tree.size(),
+            );
+        }
+        node.stop();
+    }
+
+    /// Follows the main network from a copy of the app's data folder (`DAHBA_CHAIN_COPY`, never the
+    /// folder the app runs on) and says every 15 seconds where its node stands: for holding
+    /// another node (the always-on one) against what the network's peers have.
+    /// `DAHBA_CHAIN_COPY=<folder> DAHBA_MINUTES=10 cargo test --release -p dahba-app -- follow_the_network --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a tool"]
+    async fn follow_the_network() {
+        let dir = PathBuf::from(std::env::var_os("DAHBA_CHAIN_COPY").expect("DAHBA_CHAIN_COPY names a copy of the data folder"));
+        let minutes: u64 = std::env::var("DAHBA_MINUTES").ok().and_then(|minutes| minutes.parse().ok()).unwrap_or(10);
+        let node = Node::start(&dir, NetworkType::Mainnet);
+        for _ in 0..minutes * 4 {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let Ok(info) = node.rpc.get_block_dag_info().await else { continue };
+            let newest = node.rpc.get_block(info.sink, false).await.map(|block| block.header.timestamp).unwrap_or(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+            let peers = node.rpc.get_connected_peer_info().await.map(|peers| peers.peer_info.len()).unwrap_or(0);
+            println!(
+                "FOLLOW blue score {} daa {} blocks {} newest block {} s old, difficulty {:.3}, peers {peers}, sink {}",
+                node.rpc.get_sink_blue_score().await.unwrap_or(0),
+                info.virtual_daa_score,
+                info.block_count,
+                now.saturating_sub(newest) / 1000,
+                info.difficulty,
+                info.sink,
+            );
+        }
         node.stop();
     }
 
@@ -3309,7 +6315,7 @@ mod tests {
             let app = app.clone();
             async move { app.follow_chain(|| ()).await }
         });
-        app.create_wallet(new_seed_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
 
         // The app's node finds the one it was given
         let rpc = app.node.rpc.clone();
@@ -3342,7 +6348,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let address =
-            Wallet::new(&new_seed_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses().next();
+            Wallet::new(&new_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses().next();
         let refused = client.get_block_template(address, vec![]).await;
         assert!(refused.as_ref().is_err_and(|error| error.to_string().contains("does not serve miners")), "{refused:?}");
         println!("{BLOCKS} blocks mined in the app arrived at the named node");
@@ -3402,7 +6408,7 @@ mod tests {
         let mut other = start_other();
         let client = connect().await;
         let their_rewards =
-            Wallet::new(&new_seed_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
+            Wallet::new(&new_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
         for _ in 0..THEIRS {
             let mut block = client.get_block_template(their_rewards.next(), vec![]).await.unwrap().block;
             let unsolved: Header = (&block.header).try_into().unwrap();
@@ -3436,7 +6442,7 @@ mod tests {
             let app = app.clone();
             async move { app.follow_chain(|| ()).await }
         });
-        app.create_wallet(new_seed_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
         // What the mining says, and when; and when the others' chain was whole in the newcomer's node
         let said: Arc<Mutex<Vec<(bool, u32, Instant)>>> = Default::default();
         let mining = tokio::spawn({
@@ -3503,6 +6509,171 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A node that is given one node to stay with (`peer.txt`) builds on what it has
+    /// while it is alone, as it must. When that node comes back with a longer chain (the computer
+    /// slept, or the connection was gone), it does not go on building on its old end while the rest
+    /// comes in: those blocks would be dropped the moment the chain is whole, every one of them for
+    /// nothing, and the wallet would have to step back for them. The other node is a `dahbad` in its own process:
+    /// `cargo build --release --bin dahbad` (or `DAHBA_BIN=<folder with dahbad>`), then by itself:
+    /// `cargo test --release -p dahba-app -- a_miner_with_one_peer_waits_while_a_longer_chain_comes_in --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a second node in one test process"]
+    async fn a_miner_with_one_peer_waits_while_a_longer_chain_comes_in() {
+        const THEIRS: u64 = 600;
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (peer_port, rpc_port) = (free_port(), free_port());
+        let base = std::env::temp_dir().join(format!("dahba-one-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, other_dir) = (base.join("app"), base.join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let bin = std::env::var_os("DAHBA_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release"))
+            .join("dahbad");
+        let start_other = || {
+            std::process::Command::new(&bin)
+                .args(["--devnet", "--nodnsseed", "--disable-upnp", "--nologfiles", "--enable-unsynced-mining", "--utxoindex"])
+                .arg(format!("--appdir={}", other_dir.display()))
+                .arg(format!("--listen=127.0.0.1:{peer_port}"))
+                .arg(format!("--rpclisten=127.0.0.1:{rpc_port}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap_or_else(|error| panic!("{} did not start: {error}", bin.display()))
+        };
+        let connect = || async {
+            let start = Instant::now();
+            loop {
+                match kaspa_grpc_client::GrpcClient::connect(format!("grpc://127.0.0.1:{rpc_port}")).await {
+                    Ok(client) => break client,
+                    Err(error) => assert!(start.elapsed() < Duration::from_secs(60), "the other node does not answer: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        // The node this one stays with, and the chain it will have that this one lacks
+        let mut other = start_other();
+        let client = connect().await;
+        let their_rewards =
+            Wallet::new(&new_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
+        let made = Instant::now();
+        for _ in 0..THEIRS {
+            let mut block = client.get_block_template(their_rewards.next(), vec![]).await.unwrap().block;
+            let unsolved: Header = (&block.header).try_into().unwrap();
+            let (nonce, mut header) =
+                tokio::task::spawn_blocking(move || (find_nonce(&unsolved, &AtomicBool::new(false), &AtomicU64::new(0)), unsolved))
+                    .await
+                    .unwrap();
+            let nonce = nonce.expect("a nonce");
+            header.nonce = nonce;
+            header.finalize();
+            block.header.nonce = nonce;
+            assert!(client.submit_block(block, false).await.unwrap().report.is_success());
+            let start = Instant::now();
+            while client.get_block_dag_info().await.unwrap().sink != header.hash {
+                assert!(start.elapsed() < Duration::from_secs(10), "the other node did not take its block in");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        println!("their {THEIRS} blocks took {:.1} s to make", made.elapsed().as_secs_f64());
+        client.disconnect().await.unwrap();
+        assert!(std::process::Command::new("kill").args(["-INT", &other.id().to_string()]).status().unwrap().success());
+        other.wait().unwrap();
+
+        // Alone, while that node is away: it mines on what it has
+        std::fs::write(dir.join(PEER_FILE), format!("127.0.0.1:{peer_port}")).unwrap();
+        let node = Node::start(&dir, NetworkType::Devnet);
+        assert!(!node.joins);
+        let app = Arc::new(App::with_node(dir.clone(), NetworkType::Devnet, node));
+        let follower = tokio::spawn({
+            let app = app.clone();
+            async move { app.follow_chain(|| ()).await }
+        });
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        let rpc = app.node.rpc.clone();
+        let said: Arc<Mutex<Vec<(bool, u32, Instant)>>> = Default::default();
+        let mine = |app: Arc<App>, said: Arc<Mutex<Vec<(bool, u32, Instant)>>>| {
+            tokio::spawn(async move { app.mine(0, |progress| said.lock().unwrap().push((progress.waiting, progress.done, Instant::now()))).await })
+        };
+        let mining = mine(app.clone(), said.clone());
+        let start = Instant::now();
+        while rpc.get_block_dag_info().await.unwrap().block_count < 3 {
+            assert!(start.elapsed() < Duration::from_secs(60) && !mining.is_finished(), "alone, the miner found nothing");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        app.stop_mining();
+        let alone = mining.await.unwrap().unwrap();
+        assert!(alone >= 3 && said.lock().unwrap().iter().all(|&(waiting, ..)| !waiting), "alone it found {alone} and said {:?}", said.lock().unwrap());
+        let alone = rpc.get_block_dag_info().await.unwrap().block_count;
+        assert!(alone < THEIRS / 2, "{alone} blocks of its own: the other chain must be the longer one by far");
+        said.lock().unwrap().clear();
+
+        // The node is back, with a chain the miner lacks. Mining is asked for while it comes in.
+        let mut other = start_other();
+        let client = connect().await;
+        let start = Instant::now();
+        while !app.takes_a_longer_chain().await {
+            assert!(start.elapsed() < Duration::from_secs(300), "the miner never began to fetch the longer chain");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // As after a start for a newer version: the window is told once that the mining goes on
+        app.resumes.store(true, Ordering::SeqCst);
+        assert!(app.miner().await.resumes);
+        let asked = Instant::now();
+        let mining = mine(app.clone(), said.clone());
+        let had_their_chain = tokio::spawn({
+            let rpc = rpc.clone();
+            async move {
+                while rpc.get_block_dag_info().await.map_or(0, |info| info.block_count) < THEIRS + alone {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Instant::now()
+            }
+        });
+        let start = Instant::now();
+        while !said.lock().unwrap().iter().any(|&(waiting, done, _)| !waiting && done >= 3) {
+            assert!(start.elapsed() < Duration::from_secs(300), "no block found on the longer chain");
+            assert!(!mining.is_finished(), "the mining ended by itself");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!app.miner().await.resumes, "it mines again and would still be started by the window");
+        app.stop_mining();
+        let found = mining.await.unwrap().unwrap();
+        let said = said.lock().unwrap().clone();
+        let had_their_chain = had_their_chain.await.unwrap();
+        println!(
+            "asked {:.2} s before the longer chain was whole; it said {} times that it waits",
+            had_their_chain.saturating_duration_since(asked).as_secs_f64(),
+            said.iter().filter(|said| said.0).count()
+        );
+        // It was asked while the chain came in (or this test shows nothing), it waited, and
+        // while it waited it found nothing
+        assert!(had_their_chain > asked, "the longer chain was whole before mining was asked for: nothing was tried");
+        assert!(said.first().is_some_and(|said| said.0), "asked while the longer chain came in, it did not wait: {said:?}");
+        assert!(said.iter().filter(|said| said.0).all(|&(_, done, _)| done == 0), "{said:?}");
+        let began = said.iter().find(|said| !said.0).expect("it stopped waiting");
+        assert!(began.2 + Duration::from_millis(50) >= had_their_chain, "it began before it had the longer chain");
+        // What it found then stands on that chain and reached the other node
+        assert!(found >= 3);
+        let start = Instant::now();
+        loop {
+            let theirs = client.get_block_dag_info().await.unwrap();
+            if theirs.block_count >= THEIRS + found as u64 && theirs.sink == rpc.get_block_dag_info().await.unwrap().sink {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "the other node holds {} blocks", theirs.block_count);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        client.disconnect().await.unwrap();
+        follower.abort();
+        app.node.stop();
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A copy that joins the main network throws its chain away once, when a version that asks for a
     /// later start first runs: the chain and the logs go, what Tor keeps stays, and the next start
     /// leaves the newly fetched chain alone.
@@ -3532,6 +6703,188 @@ mod tests {
         start_chain_over_once(&fresh, "dahba-mainnet");
         assert_eq!(std::fs::read_to_string(fresh.join(CHAIN_MARK_FILE)).unwrap(), CHAIN_START);
         let _ = std::fs::remove_dir_all(&node);
+    }
+
+    /// A wallet does not wait for this app's node to fetch the chain. While that node has nothing
+    /// (its port for peers is not the one the app was given), a wallet restored from its phrase
+    /// reads through a node that has the chain, over that node's wallet port: the screen shows what
+    /// the wallet holds and says it is up to date, and a payment could be sent. While that node is
+    /// away the wallet keeps what it read and asks nobody. When the node comes back on the port
+    /// the app knows, the app's own node fetches the chain and the wallet goes over to it, holding
+    /// the same and without reading the chain anew. Needs `dahbad` built, and is run by itself:
+    /// `cargo build --release --bin dahbad`, then
+    /// `cargo test --release -p dahba-app -- a_wallet_reads_through_the_network_while_its_node_fetches --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a second node in one test process"]
+    async fn a_wallet_reads_through_the_network_while_its_node_fetches() {
+        const THEIRS: u64 = 80;
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (hidden_port, known_port, rpc_port, wallet_port) = (free_port(), free_port(), free_port(), free_port());
+        let base = std::env::temp_dir().join(format!("dahba-reads-through-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, other_dir) = (base.join("app"), base.join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let bin = std::env::var_os("DAHBA_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release"))
+            .join("dahbad");
+        let start_other = |peer_port: u16| {
+            std::process::Command::new(&bin)
+                .args(["--devnet", "--nodnsseed", "--disable-upnp", "--nologfiles", "--enable-unsynced-mining", "--utxoindex"])
+                .arg(format!("--appdir={}", other_dir.display()))
+                .arg(format!("--listen=127.0.0.1:{peer_port}"))
+                .arg(format!("--rpclisten=127.0.0.1:{rpc_port}"))
+                .arg(format!("--rpclisten-borsh=127.0.0.1:{wallet_port}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap_or_else(|error| panic!("{} did not start: {error}", bin.display()))
+        };
+        let connect = || async {
+            let start = Instant::now();
+            loop {
+                match kaspa_grpc_client::GrpcClient::connect(format!("grpc://127.0.0.1:{rpc_port}")).await {
+                    Ok(client) => break client,
+                    Err(error) => assert!(start.elapsed() < Duration::from_secs(60), "the other node does not answer: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        // The network: a node with a chain whose rewards are all one phrase's
+        let phrase = new_phrase(12).unwrap();
+        let mut other = start_other(hidden_port);
+        let client = connect().await;
+        let rewards = Wallet::new(&phrase, NetworkType::Devnet, State::default()).unwrap().reward_addresses();
+        for _ in 0..THEIRS {
+            let mut block = client.get_block_template(rewards.next(), vec![]).await.unwrap().block;
+            let unsolved: Header = (&block.header).try_into().unwrap();
+            let (nonce, mut header) =
+                tokio::task::spawn_blocking(move || (find_nonce(&unsolved, &AtomicBool::new(false), &AtomicU64::new(0)), unsolved))
+                    .await
+                    .unwrap();
+            let nonce = nonce.expect("a nonce");
+            header.nonce = nonce;
+            header.finalize();
+            block.header.nonce = nonce;
+            assert!(client.submit_block(block, false).await.unwrap().report.is_success());
+            let start = Instant::now();
+            while client.get_block_dag_info().await.unwrap().sink != header.hash {
+                assert!(start.elapsed() < Duration::from_secs(10), "the other node did not take its block in");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        // What that phrase holds, read by a wallet of its own over the node's wallet port
+        let address = server::Address::Plain(format!("ws://127.0.0.1:{wallet_port}"));
+        let theirs = {
+            let asked = server::Server::connect(&address, NetworkType::Devnet).await.unwrap();
+            let mut whole = Wallet::new(&phrase, NetworkType::Devnet, State::default()).unwrap();
+            whole.sync(asked.rpc()).await.unwrap();
+            whole.balance()
+        };
+        assert!(theirs.private > 0, "the phrase holds nothing of {THEIRS} rewards");
+
+        // The app: its node looks for the others where they are not, and the app knows the other
+        // node's wallet port. The phrase is restored in it.
+        let first_node = format!("127.0.0.1:{known_port}").as_str().try_into().unwrap();
+        let node = Node::start_from(&dir, NetworkType::Devnet, Some(first_node));
+        assert!(node.joins);
+        let mut app = App::with_node(dir.clone(), NetworkType::Devnet, node);
+        app.server_address = Some(address);
+        let app = Arc::new(app);
+        let follower = tokio::spawn({
+            let app = app.clone();
+            async move { app.follow_chain(|| ()).await }
+        });
+        app.create_wallet(phrase, String::new()).await.unwrap();
+        let read_to = |app: Arc<App>| async move { app.session.lock().await.as_ref().unwrap().wallet.state.blue_score };
+
+        // The wallet holds it all, with nothing in the app's own node
+        let start = Instant::now();
+        loop {
+            let overview = app.overview().await.unwrap();
+            if app.through_server.load(Ordering::SeqCst) && overview.up_to_date && overview.private == format_amount(theirs.private) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "the wallet did not read through the other node: through it {}, up to date {}, holds {} of {}",
+                app.through_server.load(Ordering::SeqCst),
+                overview.up_to_date,
+                overview.private,
+                format_amount(theirs.private)
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        println!("the wallet held it all {:?} after it was restored, read through the other node", start.elapsed());
+        assert_eq!(app.node.rpc.get_block_dag_info().await.unwrap().block_count, 0, "the app's own node was to have nothing");
+        assert!(!app.has_the_chain().await);
+        // A payment is not held back, and what it costs is asked of the node that has the chain
+        app.can_send().await.expect("a wallet that reads through the network can pay through it");
+        app.feerate().await.expect("the other node says what a payment costs");
+        assert!(app.waits(vec![]).await.unwrap().is_empty());
+        let before = read_to(app.clone()).await;
+        assert!(before > 0);
+
+        // The network's node is away: nobody is asked, and the wallet keeps what it read
+        client.disconnect().await.unwrap();
+        assert!(std::process::Command::new("kill").args(["-INT", &other.id().to_string()]).status().unwrap().success());
+        other.wait().unwrap();
+        tokio::time::sleep(FALLBACK * 2).await;
+        assert!(app.through_server.load(Ordering::SeqCst), "the wallet went back to a node that has nothing");
+        assert_eq!(read_to(app.clone()).await, before, "the wallet went back while the node it reads through was away");
+        assert_eq!(app.overview().await.unwrap().private, format_amount(theirs.private));
+
+        // It comes back where the app's node finds it: that node fetches the chain, and the wallet goes over to it
+        let mut other = start_other(known_port);
+        let start = Instant::now();
+        let mut lowest = before;
+        while app.through_server.load(Ordering::SeqCst) {
+            lowest = lowest.min(read_to(app.clone()).await);
+            assert!(start.elapsed() < Duration::from_secs(180), "the wallet never went over to the app's own node");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("the wallet went over to the app's own node {:?} after the other node came back", start.elapsed());
+        assert!(app.has_the_chain().await);
+        let start = Instant::now();
+        loop {
+            lowest = lowest.min(read_to(app.clone()).await);
+            let overview = app.overview().await.unwrap();
+            if overview.up_to_date && overview.private == format_amount(theirs.private) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "from its own node the wallet holds {} of {}", overview.private, format_amount(theirs.private));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Not anew: a wallet that read the chain again would have been at its beginning
+        assert!(lowest + SETTLED_UNDER >= before, "the wallet went back from {before} to {lowest} when it changed nodes");
+        assert!(!app.through_server.load(Ordering::SeqCst));
+
+        // A node of its own that does not hold the chain's first blocks is never read from, with
+        // the network or not (that a node says so is seen with real nodes in the node's own
+        // tests, `a_node_that_joined_late_is_known_not_to_hold_the_first_blocks`): the wallet is
+        // with the network's node again and stays there, holding the same, and pays through it
+        *app.whole.lock().unwrap() = Some((false, Instant::now()));
+        let start = Instant::now();
+        while !app.through_server.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(60), "the wallet stayed with a node that lacks the first blocks");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep((FALLBACK + SERVER_LOOKED_AT_EVERY) * 2).await;
+        assert!(app.has_the_chain().await);
+        assert!(app.through_server.load(Ordering::SeqCst), "the wallet went back to a node that lacks the first blocks");
+        assert!(matches!(app.pays_through().await, Ok(Asked::Theirs(_))));
+        app.can_send().await.expect("a wallet that reads through the network can pay through it");
+        let overview = app.overview().await.unwrap();
+        assert!(overview.up_to_date, "through the network's node for good, the wallet is not up to date");
+        assert_eq!(overview.private, format_amount(theirs.private));
+        assert!(lowest.min(read_to(app.clone()).await) + SETTLED_UNDER >= before, "the wallet read the chain anew when it changed nodes");
+
+        follower.abort();
+        app.node.stop();
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A newcomer does not wait for the chain to mine. Until its own node has the chain it gets the
@@ -3589,7 +6942,7 @@ mod tests {
         let mut other = start_other(hidden_port);
         let client = connect().await;
         let their_rewards =
-            Wallet::new(&new_seed_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
+            Wallet::new(&new_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
         for _ in 0..THEIRS {
             let mut block = client.get_block_template(their_rewards.next(), vec![]).await.unwrap().block;
             let unsolved: Header = (&block.header).try_into().unwrap();
@@ -3621,7 +6974,7 @@ mod tests {
             let app = app.clone();
             async move { app.follow_chain(|| ()).await }
         });
-        app.create_wallet(new_seed_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
         let said: Arc<Mutex<Vec<MiningProgress>>> = Default::default();
         let mining = tokio::spawn({
             let (app, said) = (app.clone(), said.clone());
@@ -3724,6 +7077,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A new wallet on a computer whose node has no chain yet. The network's newest block is asked
+    /// of the network's always-on node when the phrase is made; the wallet reads nothing until
+    /// this app's node has that block, and then begins under it instead of at the first block.
+    /// Needs `dahbad` built, and is run by itself:
+    /// `cargo test --release -p dahba-app -- a_new_wallet_waits_for_the_chain_and_begins_where_it_was --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a second node in one test process"]
+    async fn a_new_wallet_waits_for_the_chain_and_begins_where_it_was() {
+        const THEIRS: u64 = 160;
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (hidden_port, known_port, rpc_port, wallet_port) = (free_port(), free_port(), free_port(), free_port());
+        let base = std::env::temp_dir().join(format!("dahba-made-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, other_dir) = (base.join("app"), base.join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let bin = std::env::var_os("DAHBA_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release"))
+            .join("dahbad");
+        let start_other = |peer_port: u16| {
+            std::process::Command::new(&bin)
+                .args(["--devnet", "--nodnsseed", "--disable-upnp", "--nologfiles", "--enable-unsynced-mining", "--utxoindex"])
+                .arg(format!("--appdir={}", other_dir.display()))
+                .arg(format!("--listen=127.0.0.1:{peer_port}"))
+                .arg(format!("--rpclisten=127.0.0.1:{rpc_port}"))
+                .arg(format!("--rpclisten-borsh=127.0.0.1:{wallet_port}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap_or_else(|error| panic!("{} did not start: {error}", bin.display()))
+        };
+        let connect = || async {
+            let start = Instant::now();
+            loop {
+                match kaspa_grpc_client::GrpcClient::connect(format!("grpc://127.0.0.1:{rpc_port}")).await {
+                    Ok(client) => break client,
+                    Err(error) => assert!(start.elapsed() < Duration::from_secs(60), "the other node does not answer: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        // The others: a node with a chain of their own blocks
+        let mut other = start_other(hidden_port);
+        let client = connect().await;
+        let their_rewards = Wallet::new(&new_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
+        for _ in 0..THEIRS {
+            let mut block = client.get_block_template(their_rewards.next(), vec![]).await.unwrap().block;
+            let unsolved: Header = (&block.header).try_into().unwrap();
+            let (nonce, mut header) =
+                tokio::task::spawn_blocking(move || (find_nonce(&unsolved, &AtomicBool::new(false), &AtomicU64::new(0)), unsolved))
+                    .await
+                    .unwrap();
+            let nonce = nonce.expect("a nonce");
+            header.nonce = nonce;
+            header.finalize();
+            block.header.nonce = nonce;
+            assert!(client.submit_block(block, false).await.unwrap().report.is_success());
+            let start = Instant::now();
+            while client.get_block_dag_info().await.unwrap().sink != header.hash {
+                assert!(start.elapsed() < Duration::from_secs(10), "the other node did not take its block in");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        let their_newest = client.get_block_dag_info().await.unwrap().sink;
+
+        // The newcomer: its node looks for the others where they are not, and the app knows the
+        // other node's wallet port
+        let first_node = format!("127.0.0.1:{known_port}").as_str().try_into().unwrap();
+        let node = Node::start_from(&dir, NetworkType::Devnet, Some(first_node));
+        let mut app = App::with_node(dir.clone(), NetworkType::Devnet, node);
+        app.server_address = Some(server::Address::Plain(format!("ws://127.0.0.1:{wallet_port}")));
+        app.no_tokens.store(true, Ordering::SeqCst);
+        let app = Arc::new(app);
+        let follower = tokio::spawn({
+            let app = app.clone();
+            async move { app.follow_chain(|| ()).await }
+        });
+        app.set_auto_combine(false);
+        let phrase = app.new_seed_phrase(12).unwrap();
+        app.note_where_made().await;
+        assert_eq!(app.made.lock().unwrap().last().unwrap().1, Some(their_newest), "the network's node was asked where the chain is");
+        app.create_wallet(phrase, String::new()).await.unwrap();
+        assert!(app.made_path().exists());
+
+        // Its node has nothing: the wallet waits, and reads nothing
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(app.node.rpc.get_block_count().await.unwrap().block_count, 0, "the newcomer's node has blocks");
+        {
+            let session = app.session.lock().await;
+            let wallet = &session.as_ref().unwrap().wallet;
+            assert_eq!((wallet.made_at(), wallet.state.cursor), (Some(their_newest), None));
+        }
+
+        // The others come back where the newcomer looks for them, and it fetches their chain
+        client.disconnect().await.unwrap();
+        assert!(std::process::Command::new("kill").args(["-INT", &other.id().to_string()]).status().unwrap().success());
+        other.wait().unwrap();
+        let mut other = start_other(known_port);
+        let client = connect().await;
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(300), "the wallet never began");
+            let session = app.session.lock().await;
+            let wallet = &session.as_ref().unwrap().wallet;
+            if wallet.made_at().is_none() && wallet.state.cursor.is_some() {
+                // Under the block the network's node named, with the rewards of before in its tree
+                assert!(wallet.state.tree.size() + 40 > THEIRS && wallet.state.blue_score + 40 > THEIRS, "{} {}", wallet.state.tree.size(), wallet.state.blue_score);
+                assert!(wallet.state.activity.is_empty() && wallet.balance().private == 0);
+                break;
+            }
+            drop(session);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!app.made_path().exists(), "the note outlived the wallet's beginning");
+        assert!(app.read_wallet("").unwrap().0.state.cursor.is_some(), "what it began with was not saved");
+
+        client.disconnect().await.unwrap();
+        follower.abort();
+        app.node.stop();
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Reaches the main network's always-on node the way a new app does before its own node has the
     /// chain: a node of the main network is started in an empty folder (Tor on, as in the app), and
     /// the server is asked through it for the length of the chain and for a block to work on. Says
@@ -3754,7 +7232,7 @@ mod tests {
             }
         };
         println!("CONNECTED after {:.1} s", start.elapsed().as_secs_f32());
-        let rewards = Wallet::new(&new_seed_phrase(12).unwrap(), NetworkType::Mainnet, State::default()).unwrap().reward_addresses();
+        let rewards = Wallet::new(&new_phrase(12).unwrap(), NetworkType::Mainnet, State::default()).unwrap().reward_addresses();
         for _ in 0..5 {
             let asked = Instant::now();
             let count = server.rpc().get_block_count().await.unwrap();
@@ -3769,6 +7247,101 @@ mod tests {
         println!("OWN NODE {} headers, {} blocks after {:.1} s", here.header_count, here.block_count, start.elapsed().as_secs_f32());
         drop(server);
         node.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new copy of the app on the main network, as a newcomer has it: an empty folder, Tor on, a
+    /// phrase made in the app. Says how long it takes until the wallet is up to date, which it is
+    /// through the network's always-on node while the app's own node has only begun to fetch the
+    /// chain, and what a payment's cost takes to ask. The wallet begins where the chain is, so
+    /// nothing of the chain's past is read. Nothing is sent or mined.
+    /// `cargo test --release -p dahba-app -- a_new_app_is_ready_through_the_server --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a tool: the real network, through Tor"]
+    async fn a_new_app_is_ready_through_the_server() {
+        let dir = std::env::temp_dir().join(format!("dahba-new-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = Instant::now();
+        let node = Node::start_from(&dir, NetworkType::Mainnet, None);
+        assert!(node.joins, "a copy in an empty folder joins the network");
+        while !kaspa_p2p_lib::outbound_is_private() {
+            assert!(start.elapsed() < Duration::from_secs(120), "the node is to reach its peers through Tor");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!("TOR after {:.1} s", start.elapsed().as_secs_f32());
+        let app = Arc::new(App::with_node(dir.clone(), NetworkType::Mainnet, node));
+        assert!(app.server_address.is_some());
+        let follower = tokio::spawn({
+            let app = app.clone();
+            async move { app.follow_chain(|| ()).await }
+        });
+        let phrase = app.new_seed_phrase(12).unwrap();
+        app.note_where_made().await;
+        let made = app.made.lock().unwrap().first().and_then(|made| made.1);
+        let own = app.node.rpc.get_sink().await.unwrap().sink;
+        println!("WHERE THE CHAIN IS noted after {:.1} s: {}", start.elapsed().as_secs_f32(), match made {
+            Some(made) if made == own => "this app's own first block",
+            Some(_) => "a block of the network",
+            None => "nothing",
+        });
+        app.create_wallet(phrase, String::new()).await.unwrap();
+        let made = Instant::now();
+        let mut said = Instant::now();
+        loop {
+            let overview = app.overview().await.unwrap();
+            if overview.up_to_date {
+                break;
+            }
+            if said.elapsed() >= Duration::from_secs(5) {
+                println!("  not yet after {:.0} s: through the server {}", made.elapsed().as_secs_f32(), app.through_server.load(Ordering::SeqCst));
+                said = Instant::now();
+            }
+            assert!(made.elapsed() < Duration::from_secs(300), "the wallet was not up to date in five minutes");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!(
+            "UP TO DATE {:.1} s after the wallet was made, {:.1} s after the app started, through the server: {}",
+            made.elapsed().as_secs_f32(),
+            start.elapsed().as_secs_f32(),
+            app.through_server.load(Ordering::SeqCst)
+        );
+        {
+            let session = app.session.lock().await;
+            let session = session.as_ref().unwrap();
+            println!(
+                "THE WALLET stands at {}, the network's newest is {}, a second wallet: {:?}",
+                session.wallet.state.blue_score,
+                app.server_newest.load(Ordering::SeqCst),
+                session.check.as_ref().map(|check| check.wallet.state.blue_score)
+            );
+        }
+        let asked = Instant::now();
+        let cost = app.feerate().await.map(|_| "answered");
+        println!("A PAYMENT'S COST asked in {} ms: {cost:?}", asked.elapsed().as_millis());
+        println!("A PAYMENT may be sent: {:?}", app.can_send().await.is_ok());
+        // It stays so while the app's own node fetches
+        let mut not_up_to_date = 0;
+        for look in 0..300 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let overview = app.overview().await.unwrap();
+            not_up_to_date += u32::from(!overview.up_to_date);
+            if look % 50 != 49 {
+                continue;
+            }
+            let here = app.node.rpc.get_block_count().await.unwrap();
+            println!(
+                "  up to date {}, through the server {}; own node {} headers, {} blocks, {} peers",
+                overview.up_to_date,
+                app.through_server.load(Ordering::SeqCst),
+                here.header_count,
+                here.block_count,
+                overview.peers
+            );
+        }
+        println!("NOT UP TO DATE at {not_up_to_date} of 300 looks in half a minute");
+        follower.abort();
+        app.node.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3798,17 +7371,310 @@ mod tests {
         println!("NODE {} {} index {}", server.server_version, server.network_id, server.has_utxo_index);
         let info = client.get_block_dag_info().await.unwrap();
         println!("BLOCKS {} SINK {}", info.block_count, info.sink);
+        // How old its newest block is: a node in step with the network has one of the last seconds
+        let newest = client.get_block(info.sink, false).await.unwrap().header.timestamp;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        println!("NEWEST BLOCK {} s old, synced: {}, tips {}", now.saturating_sub(newest) / 1000, server.is_synced, info.tip_hashes.len());
+        println!("BLUE SCORE {} DAA {}", client.get_sink_blue_score().await.unwrap(), info.virtual_daa_score);
         // The two figures the app's mining rows show of the network, asked the way the app asks its own node
         match client.estimate_network_hashes_per_second(NETWORK_RATE_WINDOW, None).await {
             Ok(rate) => println!("HASHRATE {rate} a second over {NETWORK_RATE_WINDOW} blocks, DIFFICULTY {}", info.difficulty),
             Err(error) => println!("HASHRATE not told: {error}"),
         }
         let address =
-            Wallet::new(&new_seed_phrase(12).unwrap(), NetworkType::Mainnet, State::default()).unwrap().reward_addresses().next();
+            Wallet::new(&new_phrase(12).unwrap(), NetworkType::Mainnet, State::default()).unwrap().reward_addresses().next();
         match client.get_block_template(address, vec![]).await {
             Ok(_) => println!("MINERS served"),
             Err(error) => println!("MINERS refused: {error}"),
         }
+        client.disconnect().await.unwrap();
+    }
+
+    /// A new wallet's first steps of reading the main network's chain from a node on its wallet
+    /// port, as a web wallet reads it: which way it ends up asking (a node from before the lean
+    /// way is asked the general way after the first question), and how fast.
+    /// `DAHBA_NODE=wss://node.dahba.cash DAHBA_STEPS=20 cargo test --release -p dahba-app -- read_from_a_node --ignored --nocapture`
+    /// With `DAHBA_PASS_OVER=1` the wallet passes over the blocks that hold nothing for it, where
+    /// the node knows that way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a tool"]
+    async fn read_from_a_node() {
+        use dahba_wallet::SyncAnswer;
+        use kaspa_wrpc_client::{
+            KaspaRpcClient, WrpcEncoding,
+            client::{ConnectOptions, ConnectStrategy},
+            prelude::NetworkId,
+        };
+        let url = std::env::var("DAHBA_NODE").expect("DAHBA_NODE names the node, as wss://… or ws://…");
+        let steps: u64 = std::env::var("DAHBA_STEPS").ok().and_then(|steps| steps.parse().ok()).unwrap_or(20);
+        let network = Some(NetworkId::new(NetworkType::Mainnet));
+        // DAHBA_JSON=1: the node's other wallet port, which speaks JSON
+        let encoding = if std::env::var_os("DAHBA_JSON").is_some() { WrpcEncoding::SerdeJson } else { WrpcEncoding::Borsh };
+        let client = KaspaRpcClient::new(encoding, Some(url.as_str()), None, network, None).unwrap();
+        let options = ConnectOptions {
+            block_async_connect: true,
+            connect_timeout: Some(Duration::from_secs(15)),
+            strategy: ConnectStrategy::Fallback,
+            ..Default::default()
+        };
+        client.connect(Some(options)).await.unwrap_or_else(|error| panic!("{url} did not answer: {error}"));
+        let mut wallet = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Mainnet, State::default()).unwrap();
+        wallet.pass_over_rewards(std::env::var_os("DAHBA_PASS_OVER").is_some());
+        let (mut blocks, mut bytes, mut lean_answers) = (0u64, 0u64, 0u64);
+        let (mut passing, mut passing_bytes, mut level) = (0u64, 0u64, false);
+        let (mut asking, mut applying) = (Duration::ZERO, Duration::ZERO);
+        let began = Instant::now();
+        for step in 1..=steps {
+            let question = wallet.sync_question();
+            let started = Instant::now();
+            let answer = Wallet::sync_ask(&client, &question).await;
+            asking += started.elapsed();
+            match &answer {
+                SyncAnswer::Lean(Ok(answer)) => {
+                    blocks += answer.block_count;
+                    bytes += answer.blocks.len() as u64;
+                    lean_answers += 1;
+                }
+                SyncAnswer::Lean(Err(error)) => println!("READ step {step}: the lean way: {error}"),
+                SyncAnswer::General { answer: Ok(answer), found } => {
+                    blocks += answer.chain_block_accepted_transactions.len() as u64;
+                    if *found == Some(false) {
+                        println!("READ step {step}: the node does not know the lean way, and answered the general way");
+                    }
+                }
+                SyncAnswer::General { answer: Err(error), .. } => println!("READ step {step}: the general way: {error}"),
+                SyncAnswer::Skip(Some(answer)) => {
+                    passing += 1;
+                    passing_bytes += answer.skip.len() as u64;
+                }
+                SyncAnswer::Skip(None) => println!("READ step {step}: the node did not say what to pass over"),
+            }
+            let started = Instant::now();
+            let (_, more) = wallet.sync_apply(&client, answer).await.unwrap();
+            applying += started.elapsed();
+            if !more {
+                level = true;
+                break;
+            }
+        }
+        let took = began.elapsed().as_secs_f64();
+        if wallet.passes_over_rewards() || passing > 0 {
+            println!(
+                "READ passing over: {passing} answers of {passing_bytes} bytes, {} leaves passed over; up to date: {level}; still passes over (its tree is the chain's): {}",
+                wallet.passed_over(),
+                wallet.passes_over_rewards(),
+            );
+        }
+        println!(
+            "READ from {url}: {blocks} blocks in {took:.1} s, {:.0} blocks a second; {lean_answers} lean answers, {} bytes a block; the node {:.1} s, the wallet {:.1} s; asks lean at the end: {}; tree of {} leaves",
+            blocks as f64 / took,
+            if lean_answers > 0 { bytes / blocks.max(1) } else { 0 },
+            asking.as_secs_f64(),
+            applying.as_secs_f64(),
+            wallet.asks_lean(),
+            wallet.state.tree.size(),
+        );
+        assert!(blocks > 0, "nothing was read");
+        client.disconnect().await.unwrap();
+    }
+
+    /// Nodes that stand behind one address keep the places wallets leave together
+    /// (`kaspa_rpc_service::places`). A place is left with each of the nodes named in turn, and
+    /// every one of them is asked for it: as a wallet asks, and as another node asks, which is
+    /// what the node holds itself. Each run leaves one small place of no wallet behind.
+    /// `DAHBA_NODES=ws://<node>,ws://<node> DAHBA_JSON=1 cargo test --release -p dahba-app -- places_at_nodes --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a tool"]
+    async fn places_at_nodes() {
+        use kaspa_consensus_core::wallet_place::place_name;
+        use kaspa_rpc_core::{RpcHash, WalletPlaceRequest};
+        use kaspa_wrpc_client::{
+            KaspaRpcClient, WrpcEncoding,
+            client::{ConnectOptions, ConnectStrategy},
+            prelude::NetworkId,
+        };
+        let urls = std::env::var("DAHBA_NODES").expect("DAHBA_NODES names the nodes, as ws://… or wss://…, with commas between");
+        let encoding = if std::env::var_os("DAHBA_JSON").is_some() { WrpcEncoding::SerdeJson } else { WrpcEncoding::Borsh };
+        let mut nodes = vec![];
+        for url in urls.split(',') {
+            let client = KaspaRpcClient::new(encoding, Some(url), None, Some(NetworkId::new(NetworkType::Mainnet)), None).unwrap();
+            let options = ConnectOptions {
+                block_async_connect: true,
+                connect_timeout: Some(Duration::from_secs(15)),
+                strategy: ConnectStrategy::Fallback,
+                ..Default::default()
+            };
+            client.connect(Some(options)).await.unwrap_or_else(|error| panic!("{url} did not answer: {error}"));
+            let node = client.get_server_info().await.unwrap();
+            println!("PLACES {url} says API {}.{}", node.rpc_api_version, node.rpc_api_revision);
+            nodes.push((url, client));
+        }
+        // A secret nobody has used: of this moment
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let mut moment = [0; 32];
+        moment[..16].copy_from_slice(&now.to_le_bytes());
+        let secret = place_name(&RpcHash::from_bytes(moment));
+        let name = place_name(&secret);
+        let alone = |node: &KaspaRpcClient| {
+            let node = node.clone();
+            async move {
+                let request = WalletPlaceRequest { name, secret: None, version: 0, place: vec![], relay: 2 };
+                node.wallet_place_call(None, request).await.map(|answer| answer.version)
+            }
+        };
+        let asked = Instant::now();
+        let nothing = nodes[0].1.get_wallet_place(name).await.unwrap();
+        println!("PLACES asked for a place nobody left: empty {} in {:?}", nothing.place.is_empty(), asked.elapsed());
+        for (index, (url, node)) in nodes.iter().enumerate() {
+            let version = index as u64 + 1;
+            let place = vec![version as u8; 5000];
+            let left = Instant::now();
+            let kept = node.put_wallet_place(name, secret, version, place.clone()).await.unwrap().version;
+            println!("PLACES left version {version} with {url}: it holds {kept}, in {:?}", left.elapsed());
+            for (other_url, other) in &nodes {
+                let asked = Instant::now();
+                let answer = other.get_wallet_place(name).await.unwrap();
+                let took = asked.elapsed();
+                let right = answer.version == version && answer.place == place;
+                // What it holds itself, once the place was passed on to it
+                let began = Instant::now();
+                let mut holds = alone(other).await.unwrap();
+                while holds != version && began.elapsed() < Duration::from_secs(10) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    holds = alone(other).await.unwrap();
+                }
+                println!(
+                    "PLACES   {other_url} asked as a wallet asks: version {} {} in {took:?}; holds {holds} itself after {:?}",
+                    answer.version,
+                    if right { "RIGHT" } else { "WRONG" },
+                    began.elapsed()
+                );
+                assert!(right && holds == version, "{other_url} does not have the place left with {url}");
+            }
+        }
+        for (_, node) in nodes {
+            node.disconnect().await.unwrap();
+        }
+    }
+
+    /// A node answers a wallet that passes over in two forms (`kaspa_consensus_core::wallet_skip`):
+    /// the one wallets asked for at first, and the short one. Both are asked for the whole of
+    /// the main network's chain and held against each other: the same blocks, the same trees
+    /// before them, and of every payment the same nullifiers, leaves and note beginnings.
+    /// `DAHBA_NODE=wss://node.dahba.cash cargo test --release -p dahba-app -- both_forms_of_passing_over --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a tool"]
+    async fn both_forms_of_passing_over() {
+        use kaspa_consensus_core::{
+            shielded::ShieldedPayload,
+            subnets::SUBNETWORK_ID_SHIELDED,
+            wallet_chain::WalletChainBlock,
+            wallet_skip::{self, ShortAction, ShortPayment, WalletSkipEnd, WalletSkipTree},
+        };
+        use kaspa_wrpc_client::{
+            KaspaRpcClient, WrpcEncoding,
+            client::{ConnectOptions, ConnectStrategy},
+            prelude::NetworkId,
+        };
+        let url = std::env::var("DAHBA_NODE").expect("DAHBA_NODE names the node, as wss://… or ws://…");
+        let encoding = if std::env::var_os("DAHBA_JSON").is_some() { WrpcEncoding::SerdeJson } else { WrpcEncoding::Borsh };
+        let client = KaspaRpcClient::new(encoding, Some(url.as_str()), None, Some(NetworkId::new(NetworkType::Mainnet)), None).unwrap();
+        let options = ConnectOptions {
+            block_async_connect: true,
+            connect_timeout: Some(Duration::from_secs(15)),
+            strategy: ConnectStrategy::Fallback,
+            ..Default::default()
+        };
+        client.connect(Some(options)).await.unwrap_or_else(|error| panic!("{url} did not answer: {error}"));
+        let node = client.get_server_info().await.unwrap();
+        println!("FORMS the node says API {}.{}", node.rpc_api_version, node.rpc_api_revision);
+        // Where a wallet with no history starts: the first block
+        let first = kaspa_consensus_core::config::params::MAINNET_PARAMS.genesis.hash;
+
+        // Of a block: its hash, the tree before it, and of each payment what a wallet reads
+        type Payment = (i64, Vec<([u8; 32], [u8; 32], [u8; 32], Vec<u8>)>);
+        type Step = (kaspa_rpc_core::RpcHash, WalletSkipTree, u64, Vec<Payment>, usize);
+        fn step(before: WalletSkipTree, blue_score_before: u64, block: &WalletChainBlock, short: bool) -> Step {
+            let read = |action: ShortAction| (*action.nullifier, *action.commitment, *action.ephemeral_key, action.note.to_vec());
+            let payments = block
+                .transactions
+                .iter()
+                .filter(|transaction| transaction.subnetwork_id == SUBNETWORK_ID_SHIELDED)
+                .map(|transaction| match short {
+                    true => {
+                        let payment = ShortPayment::parse(&transaction.payload).expect("a payment in the short form");
+                        (payment.value_balance(), payment.actions().map(read).collect())
+                    }
+                    false => {
+                        let payment = ShieldedPayload::parse(&transaction.payload).expect("a whole payment");
+                        (payment.value_balance(), ShortAction::of_whole(payment.actions()).map(read).collect())
+                    }
+                })
+                .collect();
+            (block.hash, before, blue_score_before, payments, block.transactions.len())
+        }
+        let mut read: Vec<(Vec<Step>, Option<WalletSkipEnd>, usize, usize)> = vec![];
+        for short in [false, true] {
+            let (mut steps, mut start, mut bytes, mut answers) = (vec![], first, 0usize, 0usize);
+            let end = loop {
+                let answer = match short {
+                    true => client.get_wallet_skip_short(start, None).await,
+                    false => client.get_wallet_skip(start, None).await,
+                }
+                .unwrap_or_else(|error| panic!("the node did not answer (short: {short}): {error}"));
+                assert!(!answer.removed);
+                bytes += answer.skip.len();
+                answers += 1;
+                let end = steps.len();
+                let ended = match short {
+                    true => {
+                        let skip = wallet_skip::decode_short(&answer.skip).expect("an answer in the short form");
+                        for part in &skip.steps {
+                            // The tree after a block is the one before it and the block's leaves
+                            let transactions = || part.block.transactions.iter();
+                            let rewards = transactions().flat_map(|transaction| &transaction.outputs).filter(|output| output.leaf.is_some()).count();
+                            let payments = transactions().filter_map(|transaction| ShortPayment::parse(&transaction.payload));
+                            let leaves = rewards + payments.map(|payment| payment.actions().len()).sum::<usize>();
+                            assert_eq!(part.after.size, part.before.size + leaves as u64, "the tree after block {}", part.block.hash);
+                            steps.push(step(part.before.clone(), part.blue_score_before, &part.block, true));
+                        }
+                        skip.end
+                    }
+                    false => {
+                        let skip = wallet_skip::decode(&answer.skip).expect("an answer in the first form");
+                        for mut part in skip.steps {
+                            wallet_skip::make_room_for_proofs(&mut part.block);
+                            steps.push(step(part.before, part.blue_score_before, &part.block, false));
+                        }
+                        skip.end
+                    }
+                };
+                match ended {
+                    Some(end) => break Some(end),
+                    None if steps.len() == end => break None,
+                    None => start = steps.last().expect("one was added").0,
+                }
+            };
+            let actions: usize = steps.iter().flat_map(|step| &step.3).map(|payment| payment.1.len()).sum();
+            println!(
+                "FORMS {}: {answers} answers, {bytes} bytes, {} blocks with {actions} actions, ends at {:?}",
+                if short { "the short form" } else { "the first form" },
+                steps.len(),
+                end.as_ref().map(|end| end.blue_score),
+            );
+            read.push((steps, end, bytes, answers));
+        }
+        let (short, whole) = (read.pop().unwrap(), read.pop().unwrap());
+        // The chain grows between the two readings: what both have is held against each other.
+        // The first tree of each answer is told from where that answer began, and answers end at
+        // other blocks in the two forms: those roots are not compared there.
+        let both = whole.0.len().min(short.0.len());
+        assert!(both > 0, "nothing to compare");
+        for (one, other) in whole.0.iter().zip(&short.0) {
+            assert_eq!((one.0, one.2, &one.3, one.4), (other.0, other.2, &other.3, other.4), "block {}", one.0);
+            assert_eq!((one.1.size, &one.1.edge), (other.1.size, &other.1.edge), "the tree before block {}", one.0);
+        }
+        println!("FORMS the same {both} blocks in both forms, payment for payment");
         client.disconnect().await.unwrap();
     }
 
@@ -3930,7 +7796,7 @@ mod tests {
         if !hosted {
             std::fs::write(app_dir.join(TESTNET_PEER_FILE), NODE_PEERS).unwrap();
         }
-        Settings { auto_combine: false, check_updates: false, test_network: true }.save(&app_dir);
+        Settings { auto_combine: false, check_updates: false, test_network: true, mine_with: fastest() }.save(&app_dir);
         let network = network_to_run(None, &app_dir);
         assert_eq!(network, NetworkType::Testnet);
         let app = Arc::new(App::start(app_dir.clone(), network));
@@ -3938,7 +7804,7 @@ mod tests {
             let app = app.clone();
             async move { app.follow_chain(|| ()).await }
         });
-        app.create_wallet(new_seed_phrase(12).unwrap(), String::new()).await.unwrap();
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
         let blocks = || async { app.overview().await.unwrap().blocks };
         let wait_for = |what: &'static str, patience: Duration| {
             let app = app.clone();
@@ -4082,7 +7948,7 @@ mod tests {
         let dir = Folder(std::env::temp_dir().join(format!("dahba-hand-out-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         std::fs::create_dir_all(&dir.0).unwrap();
-        Settings { auto_combine: false, check_updates: false, test_network: true }.save(&dir.0);
+        Settings { auto_combine: false, check_updates: false, test_network: true, mine_with: fastest() }.save(&dir.0);
         let network = network_to_run(None, &dir.0);
         assert_eq!(network, NetworkType::Testnet);
         let app = Arc::new(App::start(dir.0.clone(), network));

@@ -55,6 +55,22 @@ pub struct Config {
     /// who is connected to it, and which addresses it knows, is not for every caller to read.
     pub hide_peers: bool,
 
+    /// Where the node keeps the places wallets leave with it (see `crate::wallet_place`). A node
+    /// without it keeps none, and says so when asked.
+    pub wallet_places: Option<std::path::PathBuf>,
+
+    /// The newest fixed point this node has been told (see `crate::fixed_point`). Every copy of the
+    /// configuration reads and writes the same one.
+    pub fixed_point: crate::fixed_point::FixedPointCell,
+
+    /// Set on the one node that signs the network's fixed points; no other node has the key
+    pub fixed_point_signing: Option<crate::fixed_point::FixedPointSigning>,
+
+    /// The other nodes that keep places with this one, as `host:port` of their JSON wRPC port. A
+    /// name that stands for several addresses stands for several nodes. A place left here is
+    /// passed on to them, and one asked for here is looked for there too.
+    pub wallet_places_with: Vec<String>,
+
     /// Allow the node to accept blocks from RPC while not synced
     /// (required when initiating a new network from genesis)
     pub enable_unsynced_mining: bool,
@@ -102,6 +118,10 @@ impl Config {
             unsafe_rpc: false,
             no_mining_rpc: false,
             hide_peers: false,
+            wallet_places: None,
+            wallet_places_with: Default::default(),
+            fixed_point: Default::default(),
+            fixed_point_signing: None,
             enable_unsynced_mining: false,
             enable_mainnet_mining: false,
             user_agent_comments: Default::default(),

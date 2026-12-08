@@ -174,6 +174,10 @@ impl ConnectionHandler {
         let Some(socket_address) = peer_address.to_socket_addrs()?.next() else {
             return Err(ConnectionError::NoAddress);
         };
+        // A peer that is a Tor onion service has no address on the internet to try
+        if kaspa_utils::onion::is_stand_in(socket_address.ip()) && !self.outbound.reaches_onions() {
+            return Err(ConnectionError::NoAddress);
+        }
         let peer_address = format!("http://{}", peer_address); // Add scheme prefix as required by Tonic
 
         let endpoint = tonic::transport::Endpoint::new(peer_address)?
@@ -275,6 +279,10 @@ impl ConnectionHandler {
 
     /// Tor first builds a path of three relays and its exit then dials the peer, which takes seconds
     /// where a direct connection takes milliseconds
+    pub(crate) fn reaches_onions(&self) -> bool {
+        self.outbound.reaches_onions()
+    }
+
     /// The addresses of `name`, asked the way this node reaches its peers
     pub(crate) async fn lookup(&self, name: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
         self.outbound.lookup(name, port).await

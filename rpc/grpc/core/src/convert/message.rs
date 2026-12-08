@@ -605,6 +605,31 @@ from!(item: RpcResult<&kaspa_rpc_core::GetShieldedFrontierResponse>, protowire::
     }
 });
 
+from!(item: &kaspa_rpc_core::GetWalletChainRequest, protowire::GetWalletChainRequestMessage, {
+    Self { start_hash: item.start_hash.to_string(), min_confirmation_count: item.min_confirmation_count }
+});
+from!(item: RpcResult<&kaspa_rpc_core::GetWalletChainResponse>, protowire::GetWalletChainResponseMessage, {
+    Self { removed: item.removed, blocks: item.blocks.clone(), block_count: item.block_count, error: None }
+});
+from!(item: &kaspa_rpc_core::GetWalletSkipRequest, protowire::GetWalletSkipRequestMessage, {
+    Self { start_hash: item.start_hash.to_string(), min_confirmation_count: item.min_confirmation_count, short: item.short }
+});
+from!(item: RpcResult<&kaspa_rpc_core::GetWalletSkipResponse>, protowire::GetWalletSkipResponseMessage, {
+    Self { removed: item.removed, skip: item.skip.clone(), error: None }
+});
+from!(item: &kaspa_rpc_core::WalletPlaceRequest, protowire::WalletPlaceRequestMessage, {
+    Self {
+        name: item.name.to_string(),
+        secret: item.secret.map(|secret| secret.to_string()),
+        version: item.version,
+        place: item.place.clone(),
+        relay: item.relay,
+    }
+});
+from!(item: RpcResult<&kaspa_rpc_core::WalletPlaceResponse>, protowire::WalletPlaceResponseMessage, {
+    Self { version: item.version, place: item.place.clone(), error: None }
+});
+
 from!(item: &kaspa_rpc_core::GetSeqCommitLaneProofRequest, protowire::GetSeqCommitLaneProofRequestMessage, {
     Self { block_hash: item.block_hash.as_bytes().to_vec(), lane_key: item.lane_key.as_bytes().to_vec() }
 });
@@ -1165,6 +1190,31 @@ try_from!(item: &protowire::GetShieldedFrontierResponseMessage, RpcResult<kaspa_
         pool_balance: item.pool_balance,
         frontier: item.frontier.clone(),
     }
+});
+
+try_from!(item: &protowire::GetWalletChainRequestMessage, kaspa_rpc_core::GetWalletChainRequest, {
+    Self { start_hash: RpcHash::from_str(&item.start_hash)?, min_confirmation_count: item.min_confirmation_count }
+});
+try_from!(item: &protowire::GetWalletChainResponseMessage, RpcResult<kaspa_rpc_core::GetWalletChainResponse>, {
+    Self { removed: item.removed, blocks: item.blocks.clone(), block_count: item.block_count }
+});
+try_from!(item: &protowire::GetWalletSkipRequestMessage, kaspa_rpc_core::GetWalletSkipRequest, {
+    Self { start_hash: RpcHash::from_str(&item.start_hash)?, min_confirmation_count: item.min_confirmation_count, short: item.short }
+});
+try_from!(item: &protowire::GetWalletSkipResponseMessage, RpcResult<kaspa_rpc_core::GetWalletSkipResponse>, {
+    Self { removed: item.removed, skip: item.skip.clone() }
+});
+try_from!(item: &protowire::WalletPlaceRequestMessage, kaspa_rpc_core::WalletPlaceRequest, {
+    Self {
+        name: RpcHash::from_str(&item.name)?,
+        secret: item.secret.as_ref().map(|secret| RpcHash::from_str(secret)).transpose()?,
+        version: item.version,
+        place: item.place.clone(),
+        relay: item.relay,
+    }
+});
+try_from!(item: &protowire::WalletPlaceResponseMessage, RpcResult<kaspa_rpc_core::WalletPlaceResponse>, {
+    Self { version: item.version, place: item.place.clone() }
 });
 
 try_from!(item: &protowire::GetSeqCommitLaneProofRequestMessage, kaspa_rpc_core::GetSeqCommitLaneProofRequest, {

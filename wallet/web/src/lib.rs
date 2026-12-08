@@ -12,7 +12,9 @@
 
 use async_lock::Mutex;
 use dahba_wallet::{
-    Destination, Line, MAX_SPENDS, Market, MarketMove, Pace, Plan, Source, State, Terms, TokenPlan, Unsealed, Vault, Wallet,
+    Destination, Forecast, Line, MAX_SPENDS, Market, MarketMove, NoPlace, Pace, Plan, Source, State, Terms, TokenPlan, TokenStep, Unsealed,
+    Vault, Wallet,
+    between_saves, rest_after_combining, rest_after_refusals,
     format_amount, new_phrase, parse_amount,
     token::{Descriptor, PLATFORM_FEE_BPS},
 };
@@ -67,6 +69,9 @@ const SEND_PROGRESS: &str = "send-progress";
 const SETTLE: Duration = Duration::from_millis(1000);
 /// How long a new seed phrase waits for the node to say where the chain is
 const NEWEST_WAIT: Duration = Duration::from_millis(1500);
+/// How long the making of a wallet waits for the node to say where the chain is, for a phrase
+/// made in this page before the node was reached. Without the answer the wallet reads the whole chain.
+const MADE_WAIT: Duration = Duration::from_secs(8);
 /// The node tells of every block. Should that ever fail, the wallet still looks this often.
 const FALLBACK: Duration = Duration::from_secs(5);
 /// How many blocks behind the newest one the wallet reads while blocks arrive: three seconds'
@@ -83,6 +88,31 @@ const BEHIND_AFTER: u64 = 80;
 const CACHE_INTERVAL: Duration = Duration::from_secs(10);
 /// Once caught up, what it read is saved with every change, but not more often than this
 const SAVE_AT_MOST_EVERY: Duration = Duration::from_secs(3);
+/// A wallet this far behind the newest block (five minutes of blocks, about a second of
+/// reading in a browser) shows its payments first: it asks the node for its place, passes over
+/// the blocks that hold block rewards and nothing else, and a second wallet of the same phrase
+/// looks at every reward behind it (see [`Check`]). It was an hour of blocks until a wallet
+/// that had been closed for fifty minutes read for eight seconds before it showed anything.
+const PASSES_OVER_FROM: u64 = 3_000;
+/// What that second wallet has read is saved under this name for as long as it reads. While the
+/// file is there, what is under `CACHE_KEY` may lack block rewards.
+const CHECK_KEY: &str = "check-1";
+/// ... and, beside it, the nullifiers of the payments the wallet on screen has applied since
+/// that second wallet began (see `Session::spends`)
+const SPENDS_KEY: &str = "spends-1";
+/// How many notes the wallet keeps before a mined coin of its own is only counted (see
+/// `dahba_wallet::Dormant`). A note with its path is some 350 bytes saved and about twice that
+/// in memory, the engine has 2 GB, and all of it is written whole at every save: a wallet with
+/// several hundred thousand notes stops getting anywhere. This many are 7 MB. Coins past them are in the balance and
+/// are not paid from here.
+const AWAKE_AT_MOST: usize = 20_000;
+/// While the second wallet reads, the first looks at the chain this often
+const LOOKS_EVERY: Duration = Duration::from_secs(2);
+/// An open wallet leaves its place with the node (see `dahba_wallet::Place`) again once it has
+/// read this much further than the one it left: five minutes of blocks. A wallet restored from
+/// its phrase elsewhere reads on from that place, so this is how far it then has to read at most
+/// for a wallet that was open a moment ago.
+const PLACE_EVERY: u64 = 3_000;
 /// How long the background combining waits for its last transaction to show up on the chain
 const COMBINE_PATIENCE: Duration = Duration::from_secs(600);
 /// A proof cannot be put aside for another, so a payment asked for during a combining waits for
@@ -95,6 +125,11 @@ const SHORTEST_PASSWORD: usize = 8;
 /// How many times a trade is worked out again on a newer market when the one it was built on is
 /// gone by the time the node hears of it
 const TRADE_TRIES: usize = 4;
+/// How long a swap or a payment of a token waits for one of its transactions to be in a block
+/// before it gives up on the ones after it
+const STEP_PATIENCE: Duration = Duration::from_secs(180);
+/// How often it looks whether the wallet has read that block
+const STEP_LOOKS_EVERY: Duration = Duration::from_millis(250);
 
 const LOCKED: &str = "The wallet is locked.";
 
@@ -143,6 +178,14 @@ impl Host {
     }
 }
 
+/// How many cores the browser says the processor has. The engine's own threads are fewer: one
+/// core is left to the page, and there are eight at most.
+fn processor_cores() -> usize {
+    let navigator = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("navigator")).ok();
+    let cores = navigator.and_then(|navigator| js_sys::Reflect::get(&navigator, &JsValue::from_str("hardwareConcurrency")).ok());
+    cores.and_then(|cores| cores.as_f64()).map_or(1, |cores| cores as usize).max(rayon::current_num_threads())
+}
+
 fn to_js(value: &impl Serialize) -> CommandResult<JsValue> {
     value.serialize(&serde_wasm_bindgen::Serializer::json_compatible()).map_err(text)
 }
@@ -151,15 +194,68 @@ struct Session {
     wallet: Wallet,
     vault: Vault,
     saved: Instant,
+    /// What the last save cost: how long it took and how many bytes it wrote
+    save_cost: (Duration, usize),
     /// The blue score of the node's newest block when the wallet last read all there was for it
     read_to: Option<u64>,
     pace: Pace,
+    check: Option<Check>,
+    place: Kept,
+}
+
+/// What this session did about the wallet's place at the node
+#[derive(Default)]
+struct Kept {
+    /// The node was asked for the place since the wallet was opened
+    looked: bool,
+    /// The version of the place the node holds, after this wallet last left one
+    left: Option<u64>,
+    /// Nothing is left any more: the node keeps no places, or the wallet holds more than one may
+    none: bool,
+}
+
+/// A second wallet of the same phrase, which reads every block while the one on screen passes
+/// over block rewards.
+///
+/// No app can know that a phrase has never mined: it may mine in another app right now. So the
+/// wallet on screen is only ever ahead, never alone. It shows the payments within seconds; this
+/// one reads on from where the wallet stood before it passed over anything, the way every wallet
+/// read before, and what it has read is taken over when it has caught up. Until then a wallet
+/// that mined shows its payments without its rewards, and the screen says that it is looking.
+///
+/// What it has found so far shows in the balance as it goes (`Wallet::found_beside`): the wallet
+/// on screen keeps the nullifiers of the payments it applies meanwhile, so that a coin found
+/// here and spent further up the chain is not counted.
+struct Check {
+    wallet: Wallet,
+    saved: Instant,
+    /// What the last save of it cost: how long it took, and how many bytes
+    save_cost: (Duration, usize),
+}
+
+/// What is saved of the nullifiers the wallet on screen keeps for its second wallet
+#[derive(Serialize, Deserialize)]
+enum Spends {
+    Kept(Vec<[u8; 32]>),
+    /// More than a wallet keeps: nothing found shows before the second wallet has caught up
+    TooMany,
 }
 
 impl Session {
-    fn new(mut wallet: Wallet, vault: Vault) -> Self {
+    fn new(mut wallet: Wallet, vault: Vault, check: Option<Wallet>) -> Self {
         wallet.stay_behind(STAYS_BEHIND);
-        Self { wallet, vault, saved: Instant::now(), read_to: None, pace: Pace::new(STAYS_BEHIND, CHAIN_IS_STILL_AFTER) }
+        // With a second wallet reading behind it, this one passes over
+        wallet.pass_over_rewards(check.is_some());
+        Self {
+            wallet,
+            vault,
+            saved: Instant::now(),
+            save_cost: Default::default(),
+            read_to: None,
+            pace: Pace::new(STAYS_BEHIND, CHAIN_IS_STILL_AFTER),
+            check: check.map(|wallet| Check { wallet, saved: Instant::now(), save_cost: Default::default() }),
+            place: Kept::default(),
+        }
     }
 }
 
@@ -173,6 +269,10 @@ struct Status {
     has_wallet: bool,
     unlocked: bool,
     has_password: bool,
+    /// Whether a wallet can be put in the place of the one that is here (`create_wallet` with
+    /// `replace`): what the screens offer under a password that was forgotten. An engine before
+    /// 0.2.25 does not say.
+    replaces: bool,
 }
 
 #[derive(Serialize)]
@@ -228,6 +328,9 @@ struct Overview {
     private: String,
     private_spendable: String,
     private_pieces: usize,
+    /// How many mined coins the wallet only counts (see `AWAKE_AT_MOST`): in the private
+    /// balance, and not paid from this browser
+    counted_only: usize,
     pieces_per_payment: usize,
     auto_combine: bool,
     combining: bool,
@@ -241,11 +344,41 @@ struct Overview {
     up_to_date: bool,
     /// How much of the chain the wallet has read, from 0 to 1. Not there while that is not known.
     read_part: Option<f64>,
+    /// While block rewards are still being looked for behind the wallet (see [`Check`]): how
+    /// much of the chain that has covered, from 0 to 1
+    checking_part: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Settings {
+    /// Whether the wallet combines pieces by itself. On until it is switched off, as in the
+    /// desktop app: what was kept as `auto_combine` up to 0.2.15 is not read.
+    #[serde(default = "on", rename = "combine_by_itself")]
     auto_combine: bool,
+}
+
+fn on() -> bool {
+    true
+}
+
+/// A payment proven before its form is sent (see `Inner::prove_ahead`)
+struct Ahead {
+    /// What the form said: from where, to whom, how much
+    key: String,
+    plans: Vec<Plan>,
+    /// The transactions proven so far, in the order of the plans
+    sealed: RefCell<Vec<Transaction>>,
+    /// False once another payment took its place: no more of it is proven
+    wanted: Cell<bool>,
+    /// No more comes: all of it is proven, or it was given up
+    ended: Cell<bool>,
+}
+
+/// How many transactions one question about what the node holds is of, at most
+const MOST_ASKED_OF: usize = 20;
+
+fn ahead_key(from: &str, to: Option<&str>, amount: &str) -> String {
+    format!("{from}\n{}\n{amount}", to.unwrap_or_default().trim())
 }
 
 #[derive(Clone, Serialize)]
@@ -307,6 +440,9 @@ struct TokensAnswer {
     network: &'static str,
     /// The coins the wallet can trade with right now: its public balance
     coins: String,
+    /// The wallet's first public address: every app that holds the phrase names the same one
+    /// where an address has to stay the same, as for what is paid in from other networks
+    first_address: String,
     tokens: Vec<TokenRow>,
 }
 
@@ -339,6 +475,47 @@ struct Traded {
     id: String,
     tokens: String,
     coins: String,
+}
+
+/// A swap as the wallet's own screens show it: a trade, with everything the wallet does before
+/// it by itself
+#[derive(Serialize)]
+struct SwapQuote {
+    side: &'static str,
+    ticker: String,
+    /// Tokens got (a buy) or given (a sale)
+    tokens: String,
+    /// Coins paid (a buy) or got (a sale)
+    coins: String,
+    /// The fee the trade leaves in the market, and whether that is tokens and not coins
+    market_fee: String,
+    fee_in_tokens: bool,
+    /// The network fees of every transaction it takes, and how many those are
+    network_fee: String,
+    transactions: usize,
+    /// Coins that go under the holding it makes; with a minus, coins that come back from under
+    /// the holdings it ends
+    under: String,
+    /// Coins for one whole token: in the market now, in this trade, and in the market after it
+    price_now: f64,
+    price: f64,
+    price_after: f64,
+}
+
+/// A payment of a token as the wallet's own screens show it
+#[derive(Serialize)]
+struct TokenQuote {
+    ticker: String,
+    network_fee: String,
+    transactions: usize,
+    /// Coins that go with the payment, under the holding it makes
+    under: String,
+}
+
+/// What the wallet was asked to do with a token, from the first transaction of it to the last
+enum Intent {
+    Trade { token: Hash, buy: bool, amount: u64 },
+    Pay { token: Hash, to: kaspa_addresses::Address, amount: u64, note: Vec<u8> },
 }
 
 /// What a launch costs
@@ -378,6 +555,8 @@ struct Arguments {
     words: Option<usize>,
     phrase: Option<String>,
     password: Option<String>,
+    /// With `create_wallet`: the wallet takes the place of the one this browser has
+    replace: Option<bool>,
     from: Option<String>,
     to: Option<String>,
     amount: Option<String>,
@@ -389,6 +568,10 @@ struct Arguments {
     side: Option<String>,
     /// The least a trade may bring for it to go out: tokens for a buy, coins for a sale
     least: Option<String>,
+    /// A few words that go with a payment of a token, in the open
+    note: Option<String>,
+    /// The ids of transactions
+    ids: Option<Vec<String>>,
     name: Option<String>,
     ticker: Option<String>,
     /// The creator's part of every trade, in percent
@@ -562,6 +745,13 @@ struct Inner {
     combining: Cell<bool>,
     /// The last background combining that was sent, and when: the next one waits for it to land
     last_combine: RefCell<Option<(Plan, Instant)>>,
+    /// The payment the open form is of, proven while the form is still read (see [`Ahead`])
+    ahead: RefCell<Option<Rc<Ahead>>>,
+    /// A payment is being sent: nothing is proven ahead meanwhile, least of all that payment again
+    sending: Cell<bool>,
+    /// Until when the background combining rests, and how many of its transactions in a row the
+    /// node turned down (see `rest_after_combining` and `rest_after_refusals`)
+    combine_rests: Cell<(Option<Instant>, u32)>,
     /// Told when a wallet was just opened, so that it is brought up to date at once
     opened: (async_channel::Sender<()>, async_channel::Receiver<()>),
     /// The node's block count as last heard, for when the node cannot be reached
@@ -571,6 +761,8 @@ struct Inner {
     newest: Cell<Option<u64>>,
     /// When a payment was last priced or sent
     paying: Cell<Option<Instant>>,
+    /// The revision of its API the node says, asked once for a connection: what it can be asked
+    node: Cell<Option<(u16, u16)>>,
     /// The seed phrases made in this page, each with the node's newest block when it was made, once
     /// the node has said: a wallet made from one has nothing to read of before (see `Wallet::made_new`)
     made: RefCell<Vec<(String, Option<kaspa_rpc_core::RpcHash>)>>,
@@ -611,10 +803,14 @@ impl Backend {
             auto_combine: Cell::new(true),
             combining: Cell::new(false),
             last_combine: RefCell::new(None),
+            ahead: RefCell::new(None),
+            sending: Cell::new(false),
+            combine_rests: Cell::new((None, 0)),
             opened: async_channel::unbounded(),
             blocks: Cell::new(0),
             newest: Cell::new(None),
             paying: Cell::new(None),
+            node: Cell::new(None),
             made: RefCell::new(Vec::new()),
         });
         Ok(Backend { inner })
@@ -666,7 +862,7 @@ impl Inner {
         match command {
             "status" => to_js(&self.status().await),
             "new_seed_phrase" => to_js(&self.new_seed_phrase(a.words.ok_or_else(missing)?).await?),
-            "create_wallet" => to_js(&self.create_wallet(a.phrase.ok_or_else(missing)?, a.password.unwrap_or_default()).await?),
+            "create_wallet" => to_js(&self.create_wallet(a.phrase.ok_or_else(missing)?, a.password.unwrap_or_default(), a.replace.unwrap_or(false)).await?),
             "unlock" => to_js(&self.unlock(a.password.unwrap_or_default()).await?),
             "lock" => to_js(&self.lock().await),
             "seed_phrase" => to_js(&self.read_phrase(&a.password.unwrap_or_default()).await?.1),
@@ -679,6 +875,8 @@ impl Inner {
             "new_public_address" => to_js(&self.new_public_address().await?),
             "new_private_address" => to_js(&self.new_private_address().await?),
             "quote" => to_js(&self.quote(a.from.ok_or_else(missing)?, a.to, a.amount.ok_or_else(missing)?).await?),
+            "waits" => to_js(&self.waits(a.ids.ok_or_else(missing)?).await?),
+            "prove_ahead" => to_js(&self.prove_ahead(a.from.ok_or_else(missing)?, a.to, a.amount.ok_or_else(missing)?).await?),
             "send" => {
                 let fee = a.fee.ok_or_else(missing)?;
                 to_js(&self.send(a.from.ok_or_else(missing)?, a.to, a.amount.ok_or_else(missing)?, fee).await?)
@@ -695,6 +893,31 @@ impl Inner {
             "trade" => {
                 let (token, side) = (token_id(&a.token.ok_or_else(missing)?)?, a.side.ok_or_else(missing)?);
                 to_js(&self.trade(token, &side, &a.amount.ok_or_else(missing)?, a.least.as_deref()).await?)
+            }
+            "swap_quote" => {
+                let (token, side) = (token_id(&a.token.ok_or_else(missing)?)?, a.side.ok_or_else(missing)?);
+                to_js(&self.swap_quote(token, &side, &a.amount.ok_or_else(missing)?).await?)
+            }
+            "swap" => {
+                let (token, side) = (token_id(&a.token.ok_or_else(missing)?)?, a.side.ok_or_else(missing)?);
+                to_js(&self.swap(token, &side, &a.amount.ok_or_else(missing)?, a.least.as_deref()).await?)
+            }
+            "token_quote" => {
+                let (token, to) = (token_id(&a.token.ok_or_else(missing)?)?, a.to.ok_or_else(missing)?);
+                let intent = self.payment_of(token, &to, &a.amount.ok_or_else(missing)?, a.note.as_deref()).await?;
+                let forecast = self.forecast(&intent).await?;
+                to_js(&TokenQuote {
+                    ticker: forecast.descriptor.ticker.clone(),
+                    network_fee: format_amount(forecast.fee),
+                    transactions: forecast.transactions,
+                    under: signed_amount(forecast.under),
+                })
+            }
+            "token_send" => {
+                let (token, to) = (token_id(&a.token.ok_or_else(missing)?)?, a.to.ok_or_else(missing)?);
+                let intent = self.payment_of(token, &to, &a.amount.ok_or_else(missing)?, a.note.as_deref()).await?;
+                let transactions = self.forecast(&intent).await?.transactions;
+                to_js(&self.carry_out(&intent, transactions, None).await?.0.to_string())
             }
             "launch_quote" => {
                 let (name, ticker) = (a.name.ok_or_else(missing)?, a.ticker.ok_or_else(missing)?);
@@ -725,10 +948,16 @@ impl Inner {
         format!("{CACHE_KEY}-{}", self.network)
     }
 
-    async fn save_cache(&self, session: &Session) {
-        if let Ok(bytes) = bincode::serialize(&session.wallet.state) {
-            let _ = self.host.write(&self.cache_key(), &session.vault.seal(&bytes)).await;
+    /// Saves what the wallet has read. Returns what that cost: how long it took, and how many bytes.
+    async fn save_cache(&self, session: &Session) -> (Duration, usize) {
+        let started = Instant::now();
+        // The spends first: what is saved of them has to cover every block the saved wallet has read
+        if session.check.is_some() {
+            self.save_spends(session).await;
         }
+        let Ok(bytes) = bincode::serialize(&session.wallet.state) else { return Default::default() };
+        let _ = self.host.write(&self.cache_key(), &session.vault.seal(&bytes)).await;
+        (started.elapsed(), bytes.len())
     }
 
     async fn load_cache(&self, vault: &Vault) -> State {
@@ -736,13 +965,55 @@ impl Inner {
         file.and_then(|file| vault.unseal(&file).ok()).and_then(|bytes| bincode::deserialize(&bytes).ok()).unwrap_or_default()
     }
 
-    async fn status(&self) -> Status {
-        let has_wallet = self.host.read(WALLET_KEY).await.is_some();
-        Status { has_wallet, unlocked: self.session.lock().await.is_some(), has_password: true }
+    fn check_key(&self) -> String {
+        format!("{CHECK_KEY}-{}", self.network)
     }
 
-    async fn open(&self, wallet: Wallet, vault: Vault) {
-        *self.session.lock().await = Some(Session::new(wallet, vault));
+    /// Saves what the second wallet has read. Returns what that cost, as `save_cache` does.
+    async fn save_check(&self, vault: &Vault, check: &Wallet) -> CommandResult<(Duration, usize)> {
+        let started = Instant::now();
+        let bytes = bincode::serialize(&check.state).map_err(text)?;
+        self.host.write(&self.check_key(), &vault.seal(&bytes)).await?;
+        Ok((started.elapsed(), bytes.len()))
+    }
+
+    fn spends_key(&self) -> String {
+        format!("{SPENDS_KEY}-{}", self.network)
+    }
+
+    /// Saves the nullifiers the wallet on screen keeps while its second wallet reads (see [`Check`])
+    async fn save_spends(&self, session: &Session) {
+        let spends = match session.wallet.spends() {
+            Some(spends) => Spends::Kept(spends.iter().copied().collect()),
+            None => Spends::TooMany,
+        };
+        if let Ok(bytes) = bincode::serialize(&spends) {
+            let _ = self.host.write(&self.spends_key(), &session.vault.seal(&bytes)).await;
+        }
+    }
+
+    /// The nullifiers that were saved. `None` where there are none to read: the wallet was
+    /// last open in a version that kept none.
+    async fn load_spends(&self, vault: &Vault) -> Option<Spends> {
+        let file = self.host.read(&self.spends_key()).await?;
+        vault.unseal(&file).ok().and_then(|bytes| bincode::deserialize(&bytes).ok())
+    }
+
+    /// What the second wallet had read when it was last saved (see [`Check`]). A file that is
+    /// there and cannot be read still says that the wallet passed over block rewards: they are
+    /// then looked for from the first block.
+    async fn load_check(&self, vault: &Vault) -> Option<State> {
+        let file = self.host.read(&self.check_key()).await?;
+        Some(vault.unseal(&file).ok().and_then(|bytes| bincode::deserialize(&bytes).ok()).unwrap_or_default())
+    }
+
+    async fn status(&self) -> Status {
+        let has_wallet = self.host.read(WALLET_KEY).await.is_some();
+        Status { has_wallet, unlocked: self.session.lock().await.is_some(), has_password: true, replaces: true }
+    }
+
+    async fn open(&self, wallet: Wallet, vault: Vault, check: Option<Wallet>) {
+        *self.session.lock().await = Some(Session::new(wallet, vault, check));
         let _ = self.opened.0.try_send(());
     }
 
@@ -773,28 +1044,57 @@ impl Inner {
         }
     }
 
-    /// Creates the wallet from a seed phrase (new or being restored) and unlocks it
-    async fn create_wallet(&self, phrase: String, password: String) -> CommandResult<()> {
-        if self.host.read(WALLET_KEY).await.is_some() {
+    /// Creates the wallet from a seed phrase (new or being restored) and unlocks it.
+    ///
+    /// `replace`: in the place of the wallet this browser has, for a password that was forgotten,
+    /// which nothing can bring back. The wallet that was here is then gone from this browser, and
+    /// only its seed phrase reaches its coins again. Nothing of it is touched before the new one
+    /// is known to be good: a phrase or a password that is turned down leaves it as it was.
+    async fn create_wallet(&self, phrase: String, password: String, replace: bool) -> CommandResult<()> {
+        if !replace && self.host.read(WALLET_KEY).await.is_some() {
             return Err("This browser already has a wallet.".into());
         }
         if password.chars().count() < SHORTEST_PASSWORD {
             return Err(format!("Use a password of at least {SHORTEST_PASSWORD} characters."));
         }
         let mut wallet = Wallet::new(&phrase, self.network, State::default()).map_err(text)?;
+        wallet.keep_awake_at_most(Some(AWAKE_AT_MOST));
         // A phrase this page made itself: the wallet begins where the chain was then. Any other
         // phrase is one being restored, and reads everything.
-        let made =
-            self.made.borrow().iter().find(|(made, _)| made.split_whitespace().eq(phrase.split_whitespace())).and_then(|made| made.1);
+        let made_here = || self.made.borrow().iter().find(|(made, _)| made.split_whitespace().eq(phrase.split_whitespace())).map(|made| made.1);
+        // Made here, and the node has not said yet where the chain is: a page that was opened a
+        // moment ago is still on its way to the node. Waited for now, while the wallet does not
+        // exist and has shown its addresses to nobody, so nothing can have been paid to it. One
+        // new wallet in three read the whole chain when its buttons were pressed at once.
+        if made_here() == Some(None) {
+            let asked = Instant::now();
+            while made_here() == Some(None) && asked.elapsed() < MADE_WAIT {
+                if self.rpc.is_connected() {
+                    self.note_where_made().await;
+                }
+                if made_here() == Some(None) {
+                    sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        let made = made_here().flatten();
         if let Some(newest) = made {
             wallet.made_new(newest);
         }
         let vault = Vault::create(&password);
         let file = serde_json::to_vec(&WalletFile { phrase }).map_err(text)?;
+        // A wallet that was here until now is closed first, and what it read is not saved
+        self.drop_ahead();
+        self.session.lock().await.take();
         self.host.write(WALLET_KEY, &vault.seal(&file)).await?;
-        let _ = self.host.remove(&self.cache_key()).await;
+        // What the wallet before read, on every network: none of it opens with this one's password
+        for network in [NetworkType::Mainnet, NetworkType::Testnet, NetworkType::Devnet, NetworkType::Simnet] {
+            for kept in [CACHE_KEY, CHECK_KEY, SPENDS_KEY] {
+                let _ = self.host.remove(&format!("{kept}-{network}")).await;
+            }
+        }
         self.made.borrow_mut().clear();
-        self.open(wallet, vault).await;
+        self.open(wallet, vault, None).await;
         Ok(())
     }
 
@@ -808,15 +1108,45 @@ impl Inner {
 
     async fn unlock(&self, password: String) -> CommandResult<()> {
         let (vault, phrase) = self.read_phrase(&password).await?;
-        let wallet = Wallet::new(&phrase, self.network, self.load_cache(&vault).await).map_err(text)?;
-        self.open(wallet, vault).await;
+        let mut wallet = Wallet::new(&phrase, self.network, self.load_cache(&vault).await).map_err(text)?;
+        wallet.keep_awake_at_most(Some(AWAKE_AT_MOST));
+        // A second wallet that was saved with far more notes than one keeps now is of a version
+        // that kept a note for every mined coin, and of a phrase that mined more than this
+        // engine holds: it looks from the first block again, and counts
+        let check = self.load_check(&vault).await.map(|state| if state.notes.len() > 2 * AWAKE_AT_MOST { State::default() } else { state });
+        if check.is_some() {
+            match self.load_spends(&vault).await {
+                Some(Spends::Kept(spends)) => wallet.keep_spends(Some(spends.into_iter().collect())),
+                Some(Spends::TooMany) => {}
+                // Saved by a version that kept none. The wallet on screen reads again what it
+                // passed over, a matter of seconds, and keeps them this time.
+                None => {
+                    wallet.read_again();
+                    wallet.keep_spends(Some(Default::default()));
+                }
+            }
+        }
+        let check = check.map(|state| wallet.beside(state));
+        self.open(wallet, vault, check).await;
         Ok(())
     }
 
     async fn lock(&self) {
+        self.drop_ahead();
         if let Some(session) = self.session.lock().await.take() {
             self.save_cache(&session).await;
+            if let Some(check) = &session.check {
+                let _ = self.save_check(&session.vault, &check.wallet).await;
+            }
         }
+    }
+
+    /// What the second wallet has found so far that the wallet on screen does not hold (see
+    /// [`Check`]): mined coins, which show in the balance as they are counted. Not before the
+    /// wallet on screen has read up to the newest block, which is what makes the number exact.
+    fn found(session: &Session) -> u64 {
+        let found = session.check.as_ref().filter(|_| session.read_to.is_some()).and_then(|check| session.wallet.found_beside(&check.wallet));
+        found.unwrap_or(0)
     }
 
     async fn overview(&self) -> CommandResult<Overview> {
@@ -827,7 +1157,9 @@ impl Inner {
         let session = self.session.lock().await;
         let session = session.as_ref().ok_or(LOCKED)?;
         let wallet = &session.wallet;
-        let balance = wallet.balance();
+        let mut balance = wallet.balance();
+        // The mined coins counted so far behind the screen are the wallet's too
+        balance.private = balance.private.saturating_add(Self::found(session));
         let up_to_date = match (newest, session.read_to) {
             (Some(newest), Some(read_to)) => newest.saturating_sub(read_to) <= BEHIND_AFTER,
             _ => false,
@@ -839,6 +1171,7 @@ impl Inner {
             private: format_amount(balance.private),
             private_spendable: format_amount(balance.private_spendable),
             private_pieces: wallet.private_pieces(),
+            counted_only: wallet.counted_only(),
             pieces_per_payment: MAX_SPENDS,
             // Without threads nothing is combined in the background, and the switch says so
             auto_combine: self.threads && self.auto_combine.get(),
@@ -852,6 +1185,7 @@ impl Inner {
             peers: 0,
             up_to_date,
             read_part: newest.filter(|newest| *newest > 0).map(|newest| (wallet.state.blue_score as f64 / newest as f64).min(1.0)),
+            checking_part: session.check.as_ref().zip(newest.filter(|newest| *newest > 0)).map(|(check, newest)| (check.wallet.state.blue_score as f64 / newest as f64).min(1.0)),
         })
     }
 
@@ -941,16 +1275,129 @@ impl Inner {
         sent
     }
 
+    /// Of these transactions, the ones the node holds for a block to take. One it does not hold is
+    /// in a block already, or it is gone: the node was started anew, or dropped it. The screens ask
+    /// for payments that show in no block long after they were sent, to say of the gone ones that
+    /// they were not sent. Fails where the node cannot be asked: nothing is then said of any.
+    async fn waits(&self, ids: Vec<String>) -> CommandResult<Vec<String>> {
+        let mut waiting = vec![];
+        for id in ids.into_iter().take(MOST_ASKED_OF) {
+            let Ok(transaction) = id.parse::<TransactionId>() else { continue };
+            match self.rpc.get_mempool_entry(transaction, true, false).await {
+                Ok(_) => waiting.push(id),
+                // The node answers that it has no such transaction; a node that does not answer says nothing
+                Err(_) if self.rpc.is_connected() => {}
+                Err(err) => return Err(text(err)),
+            }
+        }
+        Ok(waiting)
+    }
+
+    /// What was proven ahead is let go: nothing waits for it any more
+    fn drop_ahead(&self) {
+        if let Some(ahead) = self.ahead.borrow_mut().take() {
+            ahead.wanted.set(false);
+        }
+    }
+
+    /// Proves the payment a form is of while the form is still being read, so that the press only
+    /// has to send it. The proof is most of what a private payment waits for, and it is the same
+    /// whenever it is made: it leaves this computer at the press, and not before. Asked again for
+    /// another payment, the one before is dropped. Nothing is held back for it: what the wallet
+    /// can spend reads as before, and a proof that the chain has moved past is made anew at the press.
+    async fn prove_ahead(&self, from: String, to: Option<String>, amount: String) -> CommandResult<()> {
+        // Only where proofs are made on the other cores: else the page would stand still under the form
+        if !self.threads || self.sending.get() {
+            return Ok(());
+        }
+        let key = ahead_key(&from, to.as_deref(), &amount);
+        if self.ahead.borrow().as_ref().is_some_and(|ahead| ahead.key == key) {
+            return Ok(());
+        }
+        let plans = self.plan(&from, to.as_deref(), &amount).await?;
+        let ahead = Rc::new(Ahead { key, plans, sealed: RefCell::new(vec![]), wanted: Cell::new(true), ended: Cell::new(false) });
+        if let Some(before) = self.ahead.borrow_mut().replace(ahead.clone()) {
+            before.wanted.set(false);
+        }
+        for plan in &ahead.plans {
+            if !ahead.wanted.get() {
+                break;
+            }
+            let unsealed = match self.session.lock().await.as_ref() {
+                Some(session) => session.wallet.prepare(plan).ok(),
+                None => None,
+            };
+            let Some(transaction) = (match unsealed {
+                Some(unsealed) => self.seal(unsealed).await.ok(),
+                None => None,
+            }) else {
+                break;
+            };
+            ahead.sealed.borrow_mut().push(transaction);
+        }
+        ahead.ended.set(true);
+        Ok(())
+    }
+
+    /// Sends the transaction of a payment that was proven ahead, once it is proven. Where it was
+    /// not, or the node does not take it (it is of a moment ago: an older root of the tree, or a
+    /// piece that was spent since), the transaction is built and proven now, as without all this.
+    async fn send_ahead(&self, ahead: &Ahead, index: usize, plan: &Plan) -> CommandResult<TransactionId> {
+        let transaction = loop {
+            if let Some(transaction) = ahead.sealed.borrow().get(index) {
+                break Some(transaction.clone());
+            }
+            if ahead.ended.get() {
+                break None;
+            }
+            sleep(Duration::from_millis(15)).await;
+        };
+        let Some(transaction) = transaction else { return self.send_plan(plan).await };
+        match self.session.lock().await.as_mut() {
+            Some(session) => session.wallet.reserve(plan),
+            None => return Err(LOCKED.into()),
+        }
+        if let Ok(id) = self.rpc.submit_transaction((&transaction).into(), false).await {
+            return Ok(id);
+        }
+        if let Some(session) = self.session.lock().await.as_mut() {
+            session.wallet.release(plan);
+        }
+        self.send_plan(plan).await
+    }
+
     /// Sends a payment and returns the id of its first transaction. `fee` is the fee the screen
     /// showed: the payment is not sent if it would now cost more.
     async fn send(&self, from: String, to: Option<String>, amount: String, fee: String) -> CommandResult<String> {
+        self.sending.set(true);
+        let sent = self.send_now(from, to, amount, fee).await;
+        self.sending.set(false);
+        sent
+    }
+
+    async fn send_now(&self, from: String, to: Option<String>, amount: String, fee: String) -> CommandResult<String> {
         let plans = self.plan(&from, to.as_deref(), &amount).await?;
         if parse_amount(&fee).is_none_or(|shown| total_of(&plans).0 > shown) {
             return Err("The network fee went up. Check the new fee and send again.".into());
         }
+        // What was proven ahead is used where it is of this very payment, out of the very same pieces
+        let ahead = self.ahead.borrow_mut().take();
+        let ahead = ahead.filter(|ahead| {
+            let same = ahead.key == ahead_key(&from, to.as_deref(), &amount)
+                && ahead.plans.len() == plans.len()
+                && ahead.plans.iter().zip(&plans).all(|(one, other)| one.same_as(other));
+            if !same {
+                ahead.wanted.set(false);
+            }
+            same
+        });
         let mut first = None;
         for (done, plan) in plans.iter().enumerate() {
-            let id = self.send_plan(plan).await.map_err(|err| match done {
+            let sent = match &ahead {
+                Some(ahead) => self.send_ahead(ahead, done, plan).await,
+                None => self.send_plan(plan).await,
+            };
+            let id = sent.map_err(|err| match done {
                 0 => err,
                 done => format!("{done} of {} transactions were sent, then: {err}", plans.len()),
             })?;
@@ -971,7 +1418,8 @@ impl Inner {
         let tokens =
             markets.iter().map(|(id, descriptor, market)| TokenRow::of(wallet, *id, descriptor, market, held(*id), self.network));
         let coins = format_amount(wallet.balance().public_spendable);
-        Ok(TokensAnswer { on: wallet.tokens_on(), network: network_name(self.network), coins, tokens: tokens.collect() })
+        let first_address = wallet.first_public_address().to_string();
+        Ok(TokensAnswer { on: wallet.tokens_on(), network: network_name(self.network), coins, first_address, tokens: tokens.collect() })
     }
 
     /// Works out a trade on the market as the node has it this moment. A buy's amount is in coins,
@@ -1053,6 +1501,171 @@ impl Inner {
         Err(format!("The trade did not go through: {refused}"))
     }
 
+    /// What a swap is of: which side, and how much, in sompi for a buy and in the token's smallest
+    /// unit for a sale
+    async fn trade_of(&self, token: Hash, side: &str, amount: &str) -> CommandResult<Intent> {
+        let amount = match side {
+            "buy" => parse_amount(amount).ok_or("Enter an amount, with at most 8 decimals.")?,
+            "sell" => {
+                let session = self.session.lock().await;
+                let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+                wallet.token(token).and_then(|descriptor| descriptor.parse(amount)).ok_or("Enter an amount of the token.")?
+            }
+            _ => return Err("Choose to buy or to sell.".into()),
+        };
+        Ok(Intent::Trade { token, buy: side == "buy", amount })
+    }
+
+    /// What a payment of a token is of. It is paid to a public address, out of the public holdings.
+    async fn payment_of(&self, token: Hash, to: &str, amount: &str, note: Option<&str>) -> CommandResult<Intent> {
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let amount = wallet.token(token).and_then(|descriptor| descriptor.parse(amount)).ok_or("Enter an amount of the token.")?;
+        let Destination::Public(to) = wallet.parse_destination(to.trim()).map_err(text)? else {
+            return Err("Pay it to a public address.".into());
+        };
+        Ok(Intent::Pay { token, to, amount, note: note.unwrap_or_default().trim().as_bytes().to_vec() })
+    }
+
+    /// What all of it comes to, on the market as the node has it this moment
+    async fn forecast(&self, intent: &Intent) -> CommandResult<Forecast> {
+        self.paying.set(Some(Instant::now()));
+        let feerate = self.feerate().await?;
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        match intent {
+            Intent::Trade { token, buy, amount } => {
+                let newest = wallet.newest_market(&self.rpc, *token).await.map_err(text)?;
+                wallet.forecast_trade(*token, *buy, *amount, newest.as_ref(), feerate)
+            }
+            Intent::Pay { token, to, amount, note } => wallet.forecast_token_payment(*token, to, *amount, note, feerate),
+        }
+        .map_err(text)
+    }
+
+    /// The transaction to send next on the way there
+    async fn next_step(&self, intent: &Intent) -> CommandResult<TokenStep> {
+        self.paying.set(Some(Instant::now()));
+        let feerate = self.feerate().await?;
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        match intent {
+            Intent::Trade { token, buy, amount } => {
+                let newest = wallet.newest_market(&self.rpc, *token).await.map_err(text)?;
+                wallet.next_trade_step(*token, *buy, *amount, newest.as_ref(), feerate)
+            }
+            Intent::Pay { token, to, amount, note } => wallet.next_token_payment_step(*token, to, *amount, note, feerate),
+        }
+        .map_err(text)
+    }
+
+    /// Waits until the wallet has read the block a transaction it sent is in
+    async fn landed(&self, has_landed: impl Fn(&Wallet) -> bool) -> CommandResult<()> {
+        let sent = Instant::now();
+        loop {
+            if has_landed(&self.session.lock().await.as_ref().ok_or(LOCKED)?.wallet) {
+                return Ok(());
+            }
+            if sent.elapsed() > STEP_PATIENCE {
+                return Err("the network is slow. Try again in a moment: what was sent is not lost.".into());
+            }
+            sleep(STEP_LOOKS_EVERY).await;
+        }
+    }
+
+    /// Sends everything a trade or a payment of a token takes, one transaction after the other,
+    /// each once the one before it is in a block. `transactions` is how many were forecast: the
+    /// screen is told how far it is. A trade goes out for as long as it brings at least `least`
+    /// (tokens for a buy, coins for a sale), and one the node refuses is worked out again on the
+    /// market as it is then. Returns the last transaction, which is the trade or the payment.
+    async fn carry_out(&self, intent: &Intent, transactions: usize, least: Option<u64>) -> CommandResult<(TransactionId, TokenPlan)> {
+        let (mut done, mut refused) = (0usize, 0usize);
+        let total = |done: usize| transactions.max(done.saturating_add(1));
+        let after = |done: usize, err: String| match done {
+            0 => err,
+            done => format!("{done} of {} transactions were sent, then: {err}", total(done)),
+        };
+        loop {
+            match self.next_step(intent).await.map_err(|err| after(done, err))? {
+                TokenStep::Coins(plan) => {
+                    self.send_plan(&plan).await.map_err(|err| after(done, err))?;
+                    done = done.saturating_add(1);
+                    self.host.tell(SEND_PROGRESS, &SendProgress { done, total: total(done) });
+                    self.host.changed();
+                    self.landed(|wallet| wallet.has_landed(&plan)).await.map_err(|err| after(done, err))?;
+                }
+                TokenStep::Gather(plan) => {
+                    self.send_token_plan(&plan).await.map_err(|err| after(done, err))?;
+                    done = done.saturating_add(1);
+                    self.host.tell(SEND_PROGRESS, &SendProgress { done, total: total(done) });
+                    self.host.changed();
+                    self.landed(|wallet| wallet.has_landed_token(&plan)).await.map_err(|err| after(done, err))?;
+                }
+                TokenStep::Last(plan) => {
+                    let trade = match plan.market {
+                        Some(MarketMove::Buy(trade)) => Some(trade.tokens),
+                        Some(MarketMove::Sell(trade)) => Some(trade.coins),
+                        _ => None,
+                    };
+                    if trade.zip(least).is_some_and(|(brings, least)| brings < least) {
+                        return Err(after(done, "The price moved past your limit. Nothing was traded.".into()));
+                    }
+                    match self.send_token_plan(&plan).await {
+                        Ok(id) => {
+                            self.host.tell(SEND_PROGRESS, &SendProgress { done: total(done), total: total(done) });
+                            self.host.changed();
+                            return Ok((id, plan));
+                        }
+                        // Another trade took the market first
+                        Err(_) if trade.is_some() && refused.saturating_add(1) < TRADE_TRIES => refused = refused.saturating_add(1),
+                        Err(err) => return Err(after(done, err)),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn swap_quote(&self, token: Hash, side: &str, amount: &str) -> CommandResult<SwapQuote> {
+        let intent = self.trade_of(token, side, amount).await?;
+        let forecast = self.forecast(&intent).await?;
+        let trade = forecast.trade.ok_or("That is no trade.")?;
+        let decimals = forecast.descriptor.decimals;
+        let whole = trade.tokens as f64 / 10f64.powi(i32::from(decimals));
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let market = wallet.market(token).map(|(_, _, market)| market);
+        let in_tokens = trade.next.fees_in_tokens();
+        Ok(SwapQuote {
+            side: if side == "buy" { "buy" } else { "sell" },
+            ticker: forecast.descriptor.ticker.clone(),
+            tokens: forecast.descriptor.format(trade.tokens),
+            coins: format_amount(trade.coins),
+            market_fee: if in_tokens { forecast.descriptor.format(trade.fee) } else { format_amount(trade.fee) },
+            fee_in_tokens: in_tokens,
+            network_fee: format_amount(forecast.fee),
+            transactions: forecast.transactions,
+            under: signed_amount(forecast.under),
+            price_now: market.map_or(0.0, |market| market.price(decimals)),
+            price: if whole > 0.0 { trade.coins as f64 / 100_000_000.0 / whole } else { 0.0 },
+            price_after: trade.next.price(decimals),
+        })
+    }
+
+    /// Swaps coins for a token (a buy, `amount` in coins) or a token for coins (a sale, `amount`
+    /// in tokens), with everything that takes first
+    async fn swap(&self, token: Hash, side: &str, amount: &str, least: Option<&str>) -> CommandResult<Traded> {
+        let intent = self.trade_of(token, side, amount).await?;
+        let forecast = self.forecast(&intent).await?;
+        let least = match (least, side) {
+            (None, _) => None,
+            (Some(least), "buy") => Some(forecast.descriptor.parse(least).ok_or("Enter an amount of the token.")?),
+            (Some(least), _) => Some(parse_amount(least).ok_or("Enter an amount, with at most 8 decimals.")?),
+        };
+        let (id, plan) = self.carry_out(&intent, forecast.transactions, least).await?;
+        let Some(MarketMove::Buy(trade) | MarketMove::Sell(trade)) = plan.market else { return Err("That is no trade.".into()) };
+        Ok(Traded { id: id.to_string(), tokens: plan.descriptor.format(trade.tokens), coins: format_amount(trade.coins) })
+    }
+
     /// Works out a launch into a market on `terms`, and the creator's own first buy for
     /// `buy` coins where one is asked for
     async fn plan_launch(
@@ -1129,9 +1742,14 @@ impl Inner {
     }
 
     /// One step of combining in the background, as in the desktop app. Only with threads: without
-    /// them a proof stops the whole wallet for its length, which is for the user to start.
+    /// them a proof stops the whole wallet for its length, which is for the user to start. A proof
+    /// here takes every core the engine has, so the rest after it is long: a tab left open must
+    /// not keep the computer hot.
     async fn combine_step(&self) -> bool {
         if !self.threads || !self.auto_combine.get() || !self.rpc.is_connected() {
+            return false;
+        }
+        if self.combine_rests.get().0.is_some_and(|until| Instant::now() < until) {
             return false;
         }
         if self.paying.get().is_some_and(|at| at.elapsed() < COMBINE_HOLDS_OFF) {
@@ -1152,8 +1770,13 @@ impl Inner {
         let Ok(plan) = self.plan_combine().await else { return false };
         self.combining.set(true);
         self.host.changed();
+        let started = Instant::now();
         let sent = self.send_plan(&plan).await;
         self.combining.set(false);
+        let refused = if sent.is_ok() { 0 } else { self.combine_rests.get().1.saturating_add(1) };
+        let rest = rest_after_combining(started.elapsed(), rayon::current_num_threads(), processor_cores())
+            .max(rest_after_refusals(refused));
+        self.combine_rests.set((Some(Instant::now() + rest), refused));
         *self.last_combine.borrow_mut() = Some((plan, Instant::now()));
         sent.is_ok()
     }
@@ -1175,18 +1798,288 @@ impl Inner {
     }
 
     /// Brings the unlocked wallet up to date with the chain. Returns whether anything changed.
+    async fn sync(&self) -> bool {
+        let changed = self.read_chain().await;
+        // Told before the second wallet reads on: its first step takes seconds, and until it was
+        // done a wallet that had read everything still said "Syncing"
+        if changed {
+            self.host.changed();
+        }
+        let changed = self.check_rewards().await | changed;
+        self.leave_place().await;
+        changed
+    }
+
+    /// The revision of its API the node says. A node of before a call hangs up when it gets it,
+    /// so every newer call is asked for only where this says the node knows it.
+    async fn node_revision(&self) -> Option<(u16, u16)> {
+        if self.node.get().is_none() {
+            let node = self.rpc.get_server_info().await.ok()?;
+            self.node.set(Some((node.rpc_api_version, node.rpc_api_revision)));
+        }
+        self.node.get()
+    }
+
+    /// A wallet with a long way to read asks the node for its place first: what a wallet of the
+    /// same phrase, here or in another browser, had read of the chain when it was last open. It
+    /// reads on from there. That is what keeps a phrase typed in again from reading everything
+    /// the chain ever held, which only grows. Asked once for a wallet that is opened. Returns
+    /// whether the wallet took a place.
+    async fn look_for_place(&self, newest: u64) -> bool {
+        let (name, cursor) = {
+            let mut held = self.session.lock().await;
+            let Some(session) = held.as_mut() else { return false };
+            let wallet = &session.wallet;
+            let far = newest.saturating_sub(wallet.state.blue_score) >= PASSES_OVER_FROM;
+            // Not a wallet made new, which has nothing to find; nor one whose second wallet is
+            // reading already, from a place of its own
+            let made_new = wallet.begins_where_made() || wallet.passes_to_where_made();
+            if session.place.looked || !far || session.check.is_some() || made_new {
+                return false;
+            }
+            session.place.looked = true;
+            (wallet.place_name(), wallet.state.cursor)
+        };
+        // Asked with the wallet let go, as everything of the node's is
+        if !self.node_revision().await.is_some_and(Wallet::node_knows_places) {
+            return false;
+        }
+        let sealed = match Wallet::ask_for_place(&self.rpc, name).await {
+            Ok(Some(sealed)) => sealed,
+            Ok(None) => return false,
+            Err(_) => {
+                // A node that was lost on the way is asked again; one that keeps no places is not
+                if !self.rpc.is_connected()
+                    && let Some(session) = self.session.lock().await.as_mut()
+                {
+                    session.place.looked = false;
+                }
+                return false;
+            }
+        };
+        let state = {
+            let held = self.session.lock().await;
+            let Some(state) = held.as_ref().and_then(|session| session.wallet.open_place(&sealed)) else { return false };
+            state
+        };
+        if !Wallet::place_holds(&self.rpc, &state).await {
+            return false;
+        }
+        let mut held = self.session.lock().await;
+        let Some(session) = held.as_mut() else { return false };
+        // Locked and opened again meanwhile, or read on: the place was asked for by another wallet
+        if session.wallet.state.cursor != cursor || session.check.is_some() {
+            return false;
+        }
+        session.place.left = Some(state.blue_score);
+        session.wallet.take_place(state);
+        // Saved at once: a page refreshed now would ask again, and until then show nothing
+        session.save_cost = self.save_cache(session).await;
+        session.saved = Instant::now();
+        true
+    }
+
+    /// A wallet made new on a network with tokens begins at the chain's place: what a wallet
+    /// that owns nothing has read up to a block under the one this wallet was made at, which the
+    /// node hands out (see `dahba_wallet::chain_place`). Without one it passes over the chain of
+    /// before, which grows with every payment anybody makes. Asked once for a wallet that is
+    /// opened. Returns whether the wallet took one.
+    async fn begin_at_chain_place(&self) -> bool {
+        let made = {
+            let mut held = self.session.lock().await;
+            let Some(session) = held.as_mut() else { return false };
+            let Some(made) = session.wallet.made_block().filter(|_| !session.place.looked) else { return false };
+            session.place.looked = true;
+            made
+        };
+        // Asked with the wallet let go, as everything of the node's is
+        if !self.node_revision().await.is_some_and(Wallet::node_knows_chain_places) {
+            return false;
+        }
+        let Some((place, under)) = Wallet::ask_for_chain_place(&self.rpc, made).await else {
+            // A node that was lost on the way is asked again
+            if !self.rpc.is_connected()
+                && let Some(session) = self.session.lock().await.as_mut()
+            {
+                session.place.looked = false;
+            }
+            return false;
+        };
+        let mut held = self.session.lock().await;
+        let Some(session) = held.as_mut() else { return false };
+        // Only the wallet it was asked for takes it
+        if !session.wallet.take_chain_place(&place, made, under) {
+            return false;
+        }
+        // Saved at once: a page refreshed now would know nothing of where this wallet began
+        session.save_cost = self.save_cache(session).await;
+        session.saved = Instant::now();
+        true
+    }
+
+    /// Leaves the wallet's place with the node (see `look_for_place`): when the wallet was opened
+    /// and is up to date, and again every few minutes of blocks. Nothing waits for it, and a node
+    /// that does not take it costs the next restore its time and nothing else.
+    async fn leave_place(&self) {
+        let place = {
+            let mut held = self.session.lock().await;
+            let Some(session) = held.as_mut() else { return };
+            if session.place.none || session.read_to.is_none() {
+                return;
+            }
+            let read = session.wallet.state.blue_score;
+            if session.place.left.is_some_and(|left| read < left.saturating_add(PLACE_EVERY)) {
+                return;
+            }
+            match session.wallet.place() {
+                // What the node has already is not sent again: the newest state far enough under
+                // the newest block may be the one that was left last
+                Ok(place) if session.place.left.is_some_and(|left| place.version <= left) => return,
+                Ok(place) => place,
+                Err(NoPlace::NotNow) => return,
+                Err(NoPlace::TooLarge) => {
+                    session.place.none = true;
+                    return;
+                }
+            }
+        };
+        let version = place.version;
+        let left = match self.node_revision().await {
+            Some(revision) if Wallet::node_knows_places(revision) => Wallet::leave_place(&self.rpc, place).await.ok(),
+            // A node that could not be asked is asked again at the next block
+            None => return,
+            Some(_) => None,
+        };
+        let mut held = self.session.lock().await;
+        let Some(session) = held.as_mut() else { return };
+        match left {
+            // What the node holds now: this one, or a newer one of another wallet of the phrase
+            Some(holds) => session.place.left = Some(holds.max(version)),
+            // A node that keeps none, or took none: not asked again until the wallet is opened anew
+            None => session.place.none = self.rpc.is_connected(),
+        }
+    }
+
+    /// A wallet with a long way to read begins to pass over the blocks that hold block rewards
+    /// and nothing else, with a second wallet that reads them all behind it (see [`Check`]). Not
+    /// a wallet that holds rewards: it reads every block itself, as it always did.
+    async fn begin_check(&self, newest: u64) {
+        {
+            let held = self.session.lock().await;
+            let Some(session) = held.as_ref() else { return };
+            let wallet = &session.wallet;
+            let far = newest.saturating_sub(wallet.state.blue_score) >= PASSES_OVER_FROM;
+            if session.check.is_some() || !far || wallet.mined() || wallet.begins_where_made() || wallet.passes_to_where_made() {
+                return;
+            }
+        }
+        // Asked with the wallet let go. A node of before this way is read block by block, once.
+        if !self.node_revision().await.is_some_and(Wallet::node_can_pass_over) {
+            return;
+        }
+        let mut held = self.session.lock().await;
+        let Some(session) = held.as_mut() else { return };
+        if session.check.is_some() || session.wallet.mined() {
+            return;
+        }
+        let check = session.wallet.beside(session.wallet.state.clone());
+        // Saved before the wallet passes over anything: from then on that file is what says so
+        let Ok(save_cost) = self.save_check(&session.vault, &check).await else { return };
+        session.wallet.pass_over_rewards(true);
+        // From here on the wallet on screen keeps what it sees spent, for what the second one finds
+        session.wallet.keep_spends(Some(Default::default()));
+        session.check = Some(Check { wallet: check, saved: Instant::now(), save_cost });
+        self.save_spends(session).await;
+    }
+
+    /// Ends the reading of the second wallet: its file goes last, after what the wallet on
+    /// screen holds was saved
+    async fn end_check(&self, session: &mut Session) {
+        session.check = None;
+        session.wallet.pass_over_rewards(false);
+        session.wallet.keep_spends(None);
+        session.save_cost = self.save_cache(session).await;
+        session.saved = Instant::now();
+        let _ = self.host.remove(&self.check_key()).await;
+        let _ = self.host.remove(&self.spends_key()).await;
+    }
+
+    /// Reads on with the second wallet (see [`Check`]) until it has caught up with the one on
+    /// screen, which then takes over what it has read. The wallet on screen keeps following the
+    /// chain meanwhile. Returns whether anything changed.
+    async fn check_rewards(&self) -> bool {
+        let mut changed = false;
+        let mut looked = Instant::now();
+        loop {
+            let question = {
+                let mut held = self.session.lock().await;
+                let Some(session) = held.as_mut() else { return changed };
+                let Session { wallet, check, .. } = session;
+                let Some(check) = check.as_mut() else { return changed };
+                // The wallet on screen read something that did not hold and reads every block
+                // again itself: nothing is left for a second one to find
+                if !wallet.passes_over_rewards() {
+                    self.end_check(session).await;
+                    return true;
+                }
+                check.wallet.keep_up_with(wallet);
+                check.wallet.sync_question()
+            };
+            let answer = Wallet::sync_ask(&self.rpc, &question).await;
+            let mut held = self.session.lock().await;
+            let Some(session) = held.as_mut() else { return changed };
+            let Some(check) = session.check.as_mut().filter(|check| check.wallet.asks(&question)) else { continue };
+            let Ok((_, more)) = check.wallet.sync_apply(&self.rpc, answer).await else { return changed };
+            if !more {
+                // Caught up. Taken over once it is not behind the wallet on screen, so that
+                // nothing shown goes away for a moment: at the next look if not now.
+                if check.wallet.state.blue_score < session.wallet.state.blue_score {
+                    return changed;
+                }
+                let check = session.check.take().expect("it was there a line ago");
+                session.wallet.take_from(check.wallet);
+                self.end_check(session).await;
+                return true;
+            }
+            // No more often than a save's cost allows: it is the whole of what was found, every time
+            let (took, bytes) = check.save_cost;
+            if check.saved.elapsed() >= between_saves(CACHE_INTERVAL, took, bytes) {
+                if let Ok(cost) = self.save_check(&session.vault, &check.wallet).await {
+                    check.save_cost = cost;
+                }
+                check.saved = Instant::now();
+            }
+            drop(held);
+            if looked.elapsed() >= LOOKS_EVERY {
+                changed |= self.read_chain().await;
+                // How far the second wallet is shows on the screen
+                self.host.changed();
+                looked = Instant::now();
+            }
+        }
+    }
+
+    /// Brings the wallet on screen up to date with the chain. Returns whether anything changed.
     /// A wallet with much to read (one restored from its seed phrase) reads it in steps: between
     /// them the screens can ask for the balances so far, and what was read is saved now and then.
-    async fn sync(&self) -> bool {
+    async fn read_chain(&self) -> bool {
         let mut changed = false;
         let mut told = Instant::now();
         // The node is asked with the wallet let go, here and at every step: a screen asks the same
         // wallet for the balances, and its question must not wait for an answer of the node's
-        let Ok(newest) = self.rpc.get_sink_blue_score().await else { return changed };
+        // Both asked at once: every question is a trip to the node and back
+        let (newest, info, _) =
+            futures::join!(self.rpc.get_sink_blue_score(), self.rpc.get_block_dag_info(), self.node_revision());
+        let Ok(newest) = newest else { return changed };
         self.newest.set(Some(newest));
-        if let Ok(info) = self.rpc.get_block_dag_info().await {
+        if let Ok(info) = info {
             self.blocks.set(info.block_count);
         }
+        if self.look_for_place(newest).await || self.begin_at_chain_place().await {
+            changed = true;
+            self.host.changed();
+        }
+        self.begin_check(newest).await;
         // Whether the chain stands still, asked once and only for a wallet that has no pace yet
         let mut still = None;
         let mut paced = false;
@@ -1217,7 +2110,7 @@ impl Inner {
                     }
                     // Saved at once: a page refreshed before the next save would know nothing of
                     // where this wallet began, and read the whole chain
-                    self.save_cache(session).await;
+                    session.save_cost = self.save_cache(session).await;
                     session.saved = Instant::now();
                     changed = true;
                     continue;
@@ -1246,8 +2139,11 @@ impl Inner {
                 changed |= session.read_to.is_none();
                 session.read_to = Some(newest);
             }
-            if changed && (!more || session.saved.elapsed() >= CACHE_INTERVAL) && session.saved.elapsed() >= SAVE_AT_MOST_EVERY {
-                self.save_cache(session).await;
+            // No more often than a save's cost allows: a wallet that mined a lot can be very large
+            let (took, bytes) = session.save_cost;
+            let rested = session.saved.elapsed() >= between_saves(SAVE_AT_MOST_EVERY, took, bytes);
+            if changed && (!more || session.saved.elapsed() >= CACHE_INTERVAL) && rested {
+                session.save_cost = self.save_cache(session).await;
                 session.saved = Instant::now();
             }
             if !more {
@@ -1268,6 +2164,8 @@ impl Inner {
         loop {
             if !self.rpc.is_connected() {
                 listening = false;
+                // The next connection may be to another node
+                self.node.set(None);
                 sleep(Duration::from_millis(500)).await;
                 continue;
             }
@@ -1284,8 +2182,17 @@ impl Inner {
                 self.host.changed();
             }
             was_behind = behind;
-            sleep(SETTLE).await;
+            // The rest between two looks ends at once for a wallet that was just opened: blocks
+            // come ten a second, so this code is nearly always resting, and a wallet made,
+            // restored or unlocked meanwhile waited out what was left of the second
+            let opened = futures::select_biased! {
+                _ = futures::FutureExt::fuse(self.opened.1.recv()) => true,
+                _ = futures::FutureExt::fuse(sleep(SETTLE)) => false,
+            };
             while blocks.try_recv().is_ok() {}
+            if opened {
+                continue;
+            }
             // Wait for a block, a wallet being opened, or the fallback time
             futures::select_biased! {
                 _ = futures::FutureExt::fuse(blocks.recv()) => {},

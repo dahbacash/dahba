@@ -11,6 +11,7 @@ use dahba_shielded::{
     incrementalmerkletree::Hashable,
     orchard::tree::{MerkleHashOrchard, MerklePath},
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -75,6 +76,26 @@ struct Sibling {
     root: Option<Node>,
 }
 
+/// Parents made ahead of the leaves that will ask for them: by level, left child and right child
+/// (see [`NoteTree::parents_of`])
+#[derive(Default)]
+pub(crate) struct Parents(HashMap<(u8, Node, Node), Node>);
+
+impl Parents {
+    /// How many were made
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn of(&self, level: u8, left: &Node, right: &MerkleHashOrchard) -> Option<MerkleHashOrchard> {
+        if self.0.is_empty() {
+            return None;
+        }
+        decode(self.0.get(&(level, *left, right.to_bytes()))?)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteTree {
     edge: Edge,
@@ -127,9 +148,69 @@ impl NoteTree {
         Some(Self { edge: Edge { size: position.checked_add(1)?, waiting }, ..Default::default() })
     }
 
+    /// The subtrees whose roots a tree of `size` leaves is waiting for, one a level at most: at
+    /// each level the one that holds the next leaf, or is the first after it, where that is a
+    /// right child. Any note of the wallet that still lacks a node beside its path lacks one of
+    /// these, and which they are follows from the size alone: asking a node for them says nothing
+    /// of which notes are the wallet's.
+    ///
+    /// Of those, the levels whose subtree is whole in a tree of `later` leaves, from the leaves up.
+    pub fn completed_between(size: u64, later: u64) -> Vec<(u8, u64)> {
+        kaspa_consensus_core::wallet_skip::waited_for(size, later)
+    }
+
+    /// Moves the tree on to `size` leaves without the leaves between: with the right edge of the
+    /// tree of that size (`edge`: from the leaves up, the root of each full subtree that waits for
+    /// its right neighbour there, one for every bit set in `size`), and the roots that the
+    /// wallet's notes may have been waiting for and that are whole by then (`roots`: those of
+    /// [`Self::completed_between`] this tree's size and `size`, in that order).
+    ///
+    /// None of the leaves passed over may be a note of the wallet: this keeps no path for them.
+    /// What it leaves is the tree that adding every leaf would have left. `None`, with nothing
+    /// changed, if `size` is behind the tree or the nodes are not the ones described.
+    pub fn jump(&mut self, size: u64, edge: &[Node], roots: &[Node]) -> Option<()> {
+        if size < self.edge.size || size >> DEPTH != 0 {
+            return None;
+        }
+        let wanted = Self::completed_between(self.edge.size, size);
+        if edge.len() != size.count_ones() as usize || roots.len() != wanted.len() {
+            return None;
+        }
+        if !edge.iter().chain(roots).all(|node| decode(node).is_some()) {
+            return None;
+        }
+        if size == self.edge.size {
+            return Some(());
+        }
+        for (&(level, index), root) in wanted.iter().zip(roots) {
+            if let Some(sibling) = self.siblings.get_mut(&(level, index)) {
+                sibling.root = Some(*root);
+            }
+        }
+        let mut waiting = vec![[0; 32]; DEPTH as usize];
+        let mut given = edge.iter();
+        for level in 0..DEPTH {
+            if (size >> level) & 1 == 1 {
+                waiting[level as usize] = *given.next()?;
+            }
+        }
+        self.edge = Edge { size, waiting };
+        Some(())
+    }
+
+    /// The right edge of the tree as [`Self::jump`] takes it
+    pub fn edge_nodes(&self) -> Vec<Node> {
+        (0..DEPTH).filter(|&level| self.edge.waits_at(level)).map(|level| self.edge.waiting[level as usize]).collect()
+    }
+
     /// How many leaves the tree has
     pub fn size(&self) -> u64 {
         self.edge.size
+    }
+
+    /// The root of the tree as it is now, to hold against a node's. `None` for a tree with no leaves.
+    pub fn root(&self) -> Option<Node> {
+        self.edge.newest_subtree_root(DEPTH).map(|root| root.to_bytes())
     }
 
     /// How many leaves the newest anchor covers. A note past it cannot be spent yet.
@@ -161,10 +242,47 @@ impl NoteTree {
         }
     }
 
+    /// The parents that adding `leaves` to this tree, one after the other, will make: made here on
+    /// all cores, level by level, where adding makes them one at a time. Making a parent is nearly
+    /// all that a leaf costs the wallet, and a stretch of chain brings thousands.
+    ///
+    /// A parent is what its two children make, whenever and wherever it is made. So what is made
+    /// here is right whatever is added afterwards: leaves other than these find no parent made
+    /// ahead and cost what they always did.
+    pub(crate) fn parents_of(&self, leaves: &[Node]) -> Parents {
+        let mut parents = HashMap::new();
+        // The full subtrees of one level that the leaves make, left to right. The first is at
+        // `size >> level` of its level: a right child exactly where the edge has a node waiting.
+        let mut run: Vec<MerkleHashOrchard> = leaves.iter().map_while(decode).collect();
+        for level in 0..DEPTH {
+            if run.is_empty() {
+                break;
+            }
+            let mut pairs = Vec::with_capacity(run.len() / 2 + 1);
+            let mut rest = run.as_slice();
+            if self.edge.waits_at(level) {
+                pairs.push((self.edge.waiting_at(level), run[0]));
+                rest = &run[1..];
+            }
+            pairs.extend(rest.chunks_exact(2).map(|pair| (pair[0], pair[1])));
+            let made: Vec<MerkleHashOrchard> = pairs.par_iter().map(|(left, right)| combine(level, left, right)).collect();
+            parents.extend(
+                pairs.iter().zip(&made).map(|((left, right), parent)| ((level, left.to_bytes(), right.to_bytes()), parent.to_bytes())),
+            );
+            run = made;
+        }
+        Parents(parents)
+    }
+
     /// Adds the next leaf and returns its position. `own` says that it is a note of the wallet,
     /// whose path is then kept up from here on. `None`, with nothing changed, if the bytes are not a
     /// node or the tree is full.
     pub fn append(&mut self, leaf: &Node, own: bool) -> Option<u64> {
+        self.append_with(leaf, own, &Parents::default())
+    }
+
+    /// [`Self::append`], taking the parents that were made ahead where they are the ones it needs
+    pub(crate) fn append_with(&mut self, leaf: &Node, own: bool, parents: &Parents) -> Option<u64> {
         let position = self.edge.size;
         if position >> DEPTH != 0 {
             return None;
@@ -182,7 +300,10 @@ impl NoteTree {
             if own {
                 self.need(level, (position >> level) ^ 1, Some(&left));
             }
-            node = combine(level, &left, &node);
+            node = match parents.of(level, &self.edge.waiting[level as usize], &node) {
+                Some(parent) => parent,
+                None => combine(level, &left, &node),
+            };
             level += 1;
             self.completed(level, position >> level, &node);
         }
@@ -316,6 +437,169 @@ mod tests {
             if own.is_empty() {
                 assert_eq!(tree.kept(), 0);
             }
+        }
+    }
+
+    /// The root of every whole subtree of `leaves`, by level and index: what a node's index holds
+    fn whole_subtrees(leaves: &[Node]) -> HashMap<(u8, u64), Node> {
+        let mut roots = HashMap::new();
+        let mut row: Vec<MerkleHashOrchard> = leaves.iter().map(|leaf| decode(leaf).unwrap()).collect();
+        for level in 0..DEPTH {
+            for (index, node) in row.iter().enumerate() {
+                roots.insert((level, index as u64), node.to_bytes());
+            }
+            row = row.chunks_exact(2).map(|pair| combine(level, &pair[0], &pair[1])).collect();
+            if row.is_empty() {
+                break;
+            }
+        }
+        roots
+    }
+
+    /// The right edge of the first `size` of the leaves whose whole subtrees are `roots`
+    fn edge_of(roots: &HashMap<(u8, u64), Node>, size: u64) -> Vec<Node> {
+        (0..DEPTH).filter(|level| (size >> level) & 1 == 1).map(|level| roots[&(level, (size >> level) - 1)]).collect()
+    }
+
+    /// Whether two trees are the same tree: as many leaves, the same nodes waiting on the edge
+    /// (what an edge holds at a level where nothing waits is left over and means nothing), the
+    /// same anchor and the same nodes beside the notes' paths
+    fn same(one: &NoteTree, other: &NoteTree) -> bool {
+        let edge = |edge: &Edge| (edge.size, (0..DEPTH).filter(|&level| edge.waits_at(level)).map(|level| edge.waiting[level as usize]).collect::<Vec<_>>());
+        edge(&one.edge) == edge(&other.edge) && edge(&one.anchor) == edge(&other.anchor) && one.siblings == other.siblings
+    }
+
+    /// A wallet that passes over stretches of leaves that hold no note of its own ends with the
+    /// tree of a wallet that added every leaf: the same edge, the same nodes beside its notes'
+    /// paths, and so the same paths, wherever the stretches begin and end.
+    #[test]
+    fn jumping_leaves_the_tree_that_every_leaf_leaves() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..60u64 {
+            let count = 1 + next() % 300;
+            let leaves: Vec<Node> = (0..count).map(|i| leaf(i + round * 1000)).collect();
+            let roots = whole_subtrees(&leaves);
+            // Stretches, by turns read and passed over; a wallet's notes are only in the ones read
+            let mut every = NoteTree::default();
+            let mut jumping = NoteTree::default();
+            let mut own = vec![];
+            let mut at = 0u64;
+            let mut reads = next() % 2 == 0;
+            while at < count {
+                let end = (at + 1 + next() % (1 + count / 4)).min(count);
+                if reads {
+                    for position in at..end {
+                        let is_own = next() % 3 == 0;
+                        assert_eq!(every.append(&leaves[position as usize], is_own), Some(position));
+                        assert_eq!(jumping.append(&leaves[position as usize], is_own), Some(position));
+                        if is_own {
+                            own.push(position);
+                        }
+                    }
+                } else {
+                    for position in at..end {
+                        assert_eq!(every.append(&leaves[position as usize], false), Some(position));
+                    }
+                    let wanted = NoteTree::completed_between(at, end);
+                    let given: Vec<Node> = wanted.iter().map(|key| roots[key]).collect();
+                    assert_eq!(jumping.jump(end, &edge_of(&roots, end), &given), Some(()), "round {round}, {at} to {end}");
+                }
+                // A note is spent now and then, and an anchor made
+                if next() % 7 == 0 && !own.is_empty() {
+                    let spent = own.swap_remove((next() % own.len() as u64) as usize);
+                    every.forget(spent);
+                    jumping.forget(spent);
+                }
+                if next() % 3 == 0 {
+                    every.set_anchor();
+                    jumping.set_anchor();
+                }
+                assert!(same(&jumping, &every), "round {round}, at {end} of {count}");
+                assert!(jumping.edge_nodes() == edge_of(&roots, end), "round {round}, the edge at {end}");
+                at = end;
+                reads = !reads;
+            }
+            every.set_anchor();
+            jumping.set_anchor();
+            for &position in &own {
+                let expected = merkle_path(&leaves, position as usize).unwrap();
+                let own_leaf = &leaves[position as usize];
+                assert_eq!(root_of(&jumping.witness(position).unwrap(), own_leaf), root_of(&expected, own_leaf), "round {round}, note {position}");
+                assert_eq!(Some(root_of(&expected, own_leaf)), jumping.root());
+            }
+        }
+    }
+
+    /// A jump is refused, and changes nothing, when it goes back, or when the nodes given are not
+    /// as many as the two sizes call for
+    #[test]
+    fn a_jump_takes_only_what_its_sizes_call_for() {
+        let leaves: Vec<Node> = (0..40).map(leaf).collect();
+        let roots = whole_subtrees(&leaves);
+        let mut tree = NoteTree::default();
+        for leaf in &leaves[..10] {
+            tree.append(leaf, true);
+        }
+        let before = tree.clone();
+        let wanted: Vec<Node> = NoteTree::completed_between(10, 40).iter().map(|key| roots[key]).collect();
+        assert_eq!(tree.jump(9, &edge_of(&roots, 9), &[]), None);
+        assert_eq!(tree.jump(40, &edge_of(&roots, 39), &wanted), None);
+        assert_eq!(tree.jump(40, &edge_of(&roots, 40), &wanted[1..]), None);
+        assert_eq!(tree.jump(40, &[[0xff; 32], [0xff; 32]], &wanted), None);
+        assert!(tree == before);
+        assert_eq!(tree.jump(10, &edge_of(&roots, 10), &[]), Some(()));
+        assert!(tree == before);
+        assert_eq!(tree.jump(40, &edge_of(&roots, 40), &wanted), Some(()));
+        assert_eq!(tree.size(), 40);
+    }
+
+    /// Leaves added with their parents made ahead make the tree that leaves added one by one
+    /// make, from any size on, the wallet's own among them, and when other leaves come than the
+    /// ones the parents were made for. Every parent the leaves need is among those made ahead.
+    #[test]
+    fn parents_made_ahead_make_the_same_tree() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..40u64 {
+            let (before, count) = (next() % 90, 1 + next() % 150);
+            let mut one_by_one = NoteTree::default();
+            for i in 0..before {
+                one_by_one.append(&leaf(i), next() % 4 == 0).unwrap();
+            }
+            one_by_one.set_anchor();
+            let mut ahead = one_by_one.clone();
+            let leaves: Vec<Node> = (before..before + count).map(leaf).collect();
+            let own: Vec<bool> = leaves.iter().map(|_| next() % 4 == 0).collect();
+            let parents = ahead.parents_of(&leaves);
+            // As many parents as the leaves complete subtrees: at each level, the full ones after less the full ones before
+            let completed: u64 = (1..=DEPTH).map(|level| ((before + count) >> level) - (before >> level)).sum();
+            assert_eq!(parents.0.len() as u64, completed, "round {round}: {count} leaves on {before}");
+            for (leaf, own) in leaves.iter().zip(&own) {
+                assert_eq!(ahead.append_with(leaf, *own, &parents), one_by_one.append(leaf, *own));
+            }
+            assert_eq!(ahead, one_by_one, "round {round}: {count} leaves on {before}");
+
+            // Other leaves than the parents were made for: one more in between
+            let mut other = one_by_one.clone();
+            let parents = other.parents_of(&leaves);
+            for (i, (leaf_, own)) in leaves.iter().zip(&own).enumerate() {
+                if i as u64 == count / 2 {
+                    assert_eq!(other.append_with(&leaf(1_000_000 + round), false, &parents), one_by_one.append(&leaf(1_000_000 + round), false));
+                }
+                assert_eq!(other.append_with(leaf_, *own, &parents), one_by_one.append(leaf_, *own));
+            }
+            assert_eq!(other, one_by_one);
         }
     }
 

@@ -29,6 +29,7 @@ impl From<Version> for protowire::VersionMessage {
             services: item.services,
             timestamp: item.timestamp as i64,
             address: item.address.map(|x| x.into()),
+            onion: item.onion.map(|(key, port)| protowire::OnionAddress { key: key.0.to_vec(), port: port as u32 }),
             id: item.id.as_bytes().to_vec(),
             user_agent: item.user_agent,
             disable_relay_tx: item.disable_relay_tx,
@@ -53,6 +54,8 @@ impl TryFrom<protowire::VersionMessage> for Version {
             services: msg.services,
             timestamp: msg.timestamp as u64,
             address: msg.address.map(TryInto::try_into).transpose()?,
+            // One that cannot be read is as good as none: the peer is still a peer
+            onion: msg.onion.and_then(onion_address),
             id: PeerId::from_slice(&msg.id)?,
             user_agent,
             disable_relay_tx: msg.disable_relay_tx,
@@ -211,6 +214,12 @@ impl TryFrom<protowire::BlockLocatorMessage> for Vec<Hash> {
     }
 }
 
+/// A peer's onion service as it came over the wire, if it is one: a key of the right length and a port
+pub fn onion_address(address: protowire::OnionAddress) -> Option<(kaspa_utils::onion::OnionKey, u16)> {
+    let port = u16::try_from(address.port).ok().filter(|port| *port != 0)?;
+    Some((kaspa_utils::onion::OnionKey::from_slice(&address.key)?, port))
+}
+
 impl TryFrom<protowire::AddressesMessage> for Vec<(IpAddress, u16)> {
     type Error = ConversionError;
 
@@ -306,5 +315,27 @@ mod tests {
     fn test_block_with_trusted_data_v4_missing_block_returns_none_value() {
         let msg = protowire::BlockWithTrustedDataV4Message { block: None, daa_window_indices: vec![], ghostdag_data_indices: vec![] };
         assert!(matches!(TrustedDataEntry::try_from(msg), Err(ConversionError::NoneValue)));
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Fixed points
+// ----------------------------------------------------------------------------
+
+impl From<&kaspa_consensus_core::fixed_point::FixedPoint> for protowire::FixedPointMessage {
+    fn from(point: &kaspa_consensus_core::fixed_point::FixedPoint) -> Self {
+        Self { serial: point.serial, block: Some(point.block.into()), signature: point.signature.to_vec() }
+    }
+}
+
+impl TryFrom<protowire::FixedPointMessage> for kaspa_consensus_core::fixed_point::FixedPoint {
+    type Error = ConversionError;
+
+    fn try_from(message: protowire::FixedPointMessage) -> Result<Self, Self::Error> {
+        Ok(Self {
+            serial: message.serial,
+            block: message.block.map(Hash::try_from).transpose()?.unwrap_or(kaspa_hashes::ZERO_HASH),
+            signature: message.signature.as_slice().try_into()?,
+        })
     }
 }

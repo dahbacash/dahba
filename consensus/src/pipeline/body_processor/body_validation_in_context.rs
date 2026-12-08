@@ -220,6 +220,54 @@ mod tests {
 
     /// From the rule's DAA score on, a block carrying anything after its reward script is refused.
     /// Below it, where the main network's first blocks carry the node's version, that is allowed.
+    /// From the DAA score of `Params::lower_reward_activation` on a block pays the lower reward and no
+    /// other: a block that names the reward of the first table is refused from there, and one that
+    /// names the lower reward is refused before.
+    #[tokio::test]
+    async fn a_block_pays_the_lower_reward_from_the_switch() {
+        const LAUNCH: u64 = 665_000_000_000_000;
+        const FIRST: u64 = 538_803_331;
+        const LOWER: u64 = 179_487_291;
+        let config = ConfigBuilder::new(MAINNET_PARAMS)
+            .skip_proof_of_work()
+            .edit_consensus_params(|p| {
+                p.deflationary_phase_daa_score = p.genesis.daa_score + 2;
+                p.lower_reward_activation = ForkActivation::new(p.genesis.daa_score + 4);
+            })
+            .build();
+        let consensus = TestConsensus::new(&config);
+        let wait_handles = consensus.init();
+
+        // A chain of blocks, each on the one before
+        let mut parent = config.genesis.hash;
+        let mut paid = Vec::new();
+        for i in 1..=7u64 {
+            let mut wrong = consensus.build_block_with_parents_and_transactions((200 + i).into(), vec![parent], vec![]);
+            let expected = match wrong.header.daa_score {
+                score if score < 2 => LAUNCH,
+                score if score < 4 => FIRST,
+                _ => LOWER,
+            };
+            // What the block would say under the other table
+            let other = if expected == LOWER { FIRST } else { LOWER };
+            wrong.transactions[0].payload[8..16].copy_from_slice(&other.to_le_bytes());
+            wrong.header.hash_merkle_root = calc_hash_merkle_root(wrong.transactions.iter());
+            assert_match!(
+                consensus.validate_and_insert_block(wrong.to_immutable()).virtual_state_task.await,
+                Err(RuleError::WrongSubsidy(right, said)) if right == expected && said == other
+            );
+
+            let block = consensus.build_block_with_parents_and_transactions((100 + i).into(), vec![parent], vec![]);
+            assert_eq!(u64::from_le_bytes(block.transactions[0].payload[8..16].try_into().unwrap()), expected);
+            consensus.validate_and_insert_block(block.to_immutable()).virtual_state_task.await.unwrap();
+            paid.push(expected);
+            parent = (100 + i).into();
+        }
+        assert_eq!(paid, [LAUNCH, LAUNCH, FIRST, FIRST, LOWER, LOWER, LOWER]);
+
+        consensus.shutdown(wait_handles);
+    }
+
     #[tokio::test]
     async fn tagged_blocks_are_refused_from_the_rule_on() {
         let config = ConfigBuilder::new(MAINNET_PARAMS)

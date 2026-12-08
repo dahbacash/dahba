@@ -25,6 +25,7 @@ pub mod config;
 pub mod constants;
 pub mod daa_score_timestamp;
 pub mod errors;
+pub mod fixed_point;
 pub mod hashing;
 pub mod header;
 pub mod mass;
@@ -39,6 +40,9 @@ pub mod subnets;
 pub mod trusted;
 pub mod tx;
 pub mod utxo;
+pub mod wallet_chain;
+pub mod wallet_place;
+pub mod wallet_skip;
 
 /// Integer type for accumulated PoW of blue blocks. We expect no more than
 /// 2^128 work in a single block (btc has ~2^80), and no more than 2^64

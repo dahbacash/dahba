@@ -210,6 +210,30 @@ pub trait ConsensusApi: Send + Sync {
         unimplemented!()
     }
 
+    /// What a wallet reads of the chain from `low` on (see [`crate::wallet_chain`]): whether blocks
+    /// from `low` on have left the chain, and the records of the chain blocks after `low`, encoded,
+    /// with how many there are. Up to a stretch of the size `get_virtual_chain_from_block` is
+    /// served in. With a confirmation count, the newest blocks that have not got that many yet
+    /// are left out.
+    fn get_wallet_chain(&self, low: Hash, min_confirmation_count: Option<u64>) -> ConsensusResult<(bool, Vec<u8>, u64)> {
+        unimplemented!()
+    }
+
+    /// What a wallet that has read the chain up to `low` needs to pass over the blocks that hold
+    /// nothing for it (see [`crate::wallet_skip`]): whether `low` has left the chain, and the
+    /// answer, encoded: in the short form where `short`. With a confirmation count, the wallet is
+    /// left that far below the newest block.
+    fn get_wallet_skip(&self, low: Hash, min_confirmation_count: Option<u64>, short: bool) -> ConsensusResult<(bool, Vec<u8>)> {
+        unimplemented!()
+    }
+
+    /// Brings the tree kept for wallets (see [`crate::wallet_skip`]) up to the chain, for a few
+    /// seconds at most. Whether it is level with the chain now; `None` on a node that keeps
+    /// none, because no wallet ever asked it to pass over.
+    fn keep_wallet_tree_level(&self) -> ConsensusResult<Option<bool>> {
+        unimplemented!()
+    }
+
     fn get_sink_daa_score_timestamp(&self) -> DaaScoreTimestamp {
         unimplemented!()
     }

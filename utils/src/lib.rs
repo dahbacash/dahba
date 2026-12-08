@@ -28,6 +28,7 @@ pub mod iter;
 #[cfg(feature = "mem_size")]
 pub mod mem_size;
 pub mod networking;
+pub mod onion;
 pub mod refs;
 
 pub mod as_slice;

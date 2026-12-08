@@ -2,12 +2,15 @@
 //! `cargo test -p kaspa-testing-integration --release wallet`
 
 use crate::{
-    common::daemon::Daemon,
+    common::{
+        daemon::{ClientManager, Daemon},
+        utils::wait_for,
+    },
     shielded_tests::daemons::{args, connect, mine},
 };
 use dahba_wallet::{
-    Balance, Destination, Error, Kind, MAX_SPENDS, Pace, RewardAddresses, Source, State, Vault, Wallet, format_amount, new_phrase,
-    parse_amount,
+    Balance, Destination, Error, Kind, MAX_SPENDS, NoPlace, Pace, RewardAddresses, Source, State, SteppedBack, Vault, Wallet, Why,
+    format_amount, new_phrase, parse_amount,
 };
 use kaspa_addresses::{Address, Version};
 use kaspa_consensus::params::SIMNET_PARAMS;
@@ -17,11 +20,13 @@ use kaspa_consensus_core::{
 };
 use kaspa_grpc_client::GrpcClient;
 use kaspa_hashes::Hash;
-use kaspa_rpc_core::api::rpc::RpcApi;
+use kaspa_rpc_core::{WalletPlaceRequest, api::rpc::RpcApi};
+use kaspa_wrpc_server::address::WrpcNetAddress;
 use kaspa_txscript::pay_to_address_script;
 use kaspad_lib::args::Args;
 use std::{
     collections::HashSet,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -255,8 +260,165 @@ async fn wallet_public_and_private_payments() {
     kaspad.shutdown();
 }
 
+/// Blocks a wallet has read leave the chain. It goes back to what it knew a little while ago and
+/// reads on from there, not from the first block, and ends where a wallet that reads the whole
+/// chain ends, with funds it can spend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_goes_back_a_little_when_blocks_leave_the_chain() {
+    kaspa_core::log::try_init_logger("INFO");
+    let params_path = std::env::temp_dir().join(format!("dahba-goes-back-{}.json", std::process::id()));
+    std::fs::write(&params_path, r#"{"public_rewards": false}"#).unwrap();
+    let args = Args { override_params_file: Some(params_path.to_string_lossy().to_string()), ..args() };
+    let mut first = Daemon::new_random_with_args(args.clone(), 10);
+    let client1 = first.start().await;
+    let mut second = Daemon::new_random_with_args(args, 10);
+    let client2 = second.start().await;
+    // Not for good, as `connect` does it: a node does not turn away a peer it was told to keep
+    let join = || async {
+        client2.add_peer(format!("127.0.0.1:{}", first.p2p_port).try_into().unwrap(), false).await.unwrap();
+        let joined = || async { client1.get_connected_peer_info().await.unwrap().peer_info.len() == 1 };
+        wait_for(50, 200, joined, "the nodes did not connect").await;
+    };
+    join().await;
+
+    let alice_phrase = new_phrase(12).unwrap();
+    let mut alice = Wallet::new(&alice_phrase, NetworkType::Simnet, State::default()).unwrap();
+    let nobody = Wallet::new(&new_phrase(12).unwrap(), NetworkType::Simnet, State::default()).unwrap();
+    let (alice_rewards, blank) = (alice.reward_addresses(), nobody.reward_addresses());
+    // The wallet it is held against reads the general way, every leaf of the tree its own work;
+    // Alice's reads the lean way, with the leaves the node gives (`get_wallet_chain`)
+    let read_whole = || async {
+        let mut wallet = Wallet::new(&alice_phrase, NetworkType::Simnet, State::default()).unwrap();
+        wallet.ask_the_general_way();
+        wallet.sync(&client1).await.unwrap();
+        wallet
+    };
+    let same = |one: &Wallet, other: &Wallet| {
+        assert!(one.asks_lean() && !other.asks_lean());
+        assert_eq!(one.state.cursor, other.state.cursor);
+        assert_eq!(one.balance(), other.balance());
+        assert_eq!((one.state.tree.size(), one.state.tree.anchored()), (other.state.tree.size(), other.state.tree.anchored()));
+        assert_eq!(one.state.tree.root(), other.state.tree.root());
+        assert_eq!(one.state.notes.keys().collect::<HashSet<_>>(), other.state.notes.keys().collect::<HashSet<_>>());
+        assert_eq!(one.state.activity.len(), other.state.activity.len());
+        assert_eq!(*one.state.payments, *other.state.payments);
+    };
+
+    // On both nodes Alice mines five blocks, and the chain goes on until she can spend the rewards.
+    // Her wallet reads that, and puts it aside as the first of what it can go back to.
+    for _ in 0..5 {
+        mine(&client1, &[&client2], &alice_rewards.next(), 1).await;
+    }
+    for _ in 0..REWARD_ANCHOR_INTERVAL {
+        mine(&client1, &[&client2], &blank.next(), 1).await;
+    }
+    alice.sync(&client1).await.unwrap();
+    let (common, before) = (alice.state.cursor, alice.balance());
+    assert!(before.private_spendable > 0);
+
+    // The nodes part. On the first, the one her wallet asks, Alice mines three more blocks; the
+    // second makes a longer chain without them.
+    client1.ban("127.0.0.1".parse::<std::net::IpAddr>().unwrap().into()).await.unwrap();
+    let apart = || async { client2.get_connected_peer_info().await.unwrap().peer_info.is_empty() };
+    wait_for(50, 200, apart, "the nodes did not part").await;
+    mine_privately(&client1, &alice_rewards, 3).await;
+    mine_privately(&client1, &blank, 2).await;
+    alice.sync(&client1).await.unwrap();
+    assert!(alice.balance().private > before.private && alice.state.cursor != common);
+    let left = alice.state.cursor.unwrap();
+    // What an app has on its disk were it closed at this moment: what the wallet has read, which
+    // stands on blocks that are about to leave the chain, and the state it wrote down from deeper
+    // in the chain, the one the wallet put aside five blocks ago
+    let closed = bincode::serialize(&alice.state).unwrap();
+    let (settled_at, settled) = alice.settled(5).map(|(at, saved)| (at, saved.to_vec())).expect("a state from five blocks under the newest");
+    assert_eq!(settled_at + 5, alice.state.blue_score);
+    assert!(alice.settled(6).is_none(), "nothing was put aside deeper than that");
+    mine_privately(&client2, &blank, 12).await;
+
+    // They meet again, and the longer chain is the chain
+    client1.unban("127.0.0.1".parse::<std::net::IpAddr>().unwrap().into()).await.unwrap();
+    join().await;
+    mine(&client2, &[&client1], &blank.next(), 1).await;
+    assert!(!client1.get_block(left, false).await.unwrap().verbose_data.unwrap().is_chain_block, "the blocks did not leave the chain");
+
+    // An app that was closed before the blocks left and is opened after has a wallet with nothing
+    // put aside. Without the state that was written down it reads the chain from its first block,
+    // which is minutes for a wallet that mines.
+    let opened = || Wallet::new(&alice_phrase, NetworkType::Simnet, bincode::deserialize(&closed).unwrap()).unwrap();
+    let mut without = opened();
+    assert_eq!(without.sync_step(&client1).await.unwrap(), (true, true));
+    assert_eq!(without.state.cursor, None);
+    assert_eq!(without.stepped_back(), vec![SteppedBack { why: Why::BlockLeft, from: settled_at + 5, to: 0 }]);
+    // With it, it goes back to that state and reads on, and ends where a wallet that reads the
+    // whole chain ends
+    let mut with = opened();
+    let written = settled.clone();
+    with.go_back_to_saved(Box::new(move || Some(written.clone())));
+    assert_eq!(with.sync_step(&client1).await.unwrap(), (true, true));
+    assert_eq!(with.state.cursor, common, "back to what was written down, not to the first block");
+    assert_eq!(with.balance(), before);
+    assert_eq!(with.stepped_back(), vec![SteppedBack { why: Why::BlockLeft, from: settled_at + 5, to: settled_at }]);
+    assert!(with.stepped_back().is_empty() && !with.saved_is_stale());
+    with.sync(&client1).await.unwrap();
+    same(&with, &read_whole().await);
+    // A written down state the wallet stands on already is of no use to it when its block is
+    // not the chain's: it says so, once, and reads the chain from its first block
+    let mut on_it = Wallet::new(&alice_phrase, NetworkType::Simnet, bincode::deserialize(&settled).unwrap()).unwrap();
+    let written = settled.clone();
+    on_it.go_back_to_saved(Box::new(move || Some(written.clone())));
+    on_it.state.cursor = Some(Hash::from_u64_word(9));
+    assert_eq!(on_it.sync_step(&client1).await.unwrap(), (true, true));
+    assert_eq!(on_it.state.cursor, None);
+    assert_eq!(on_it.stepped_back(), vec![SteppedBack { why: Why::BlockUnknown, from: settled_at, to: 0 }]);
+    assert!(on_it.saved_is_stale());
+    on_it.forget_saved();
+    assert!(!on_it.saved_is_stale());
+    // And one that reads back nothing, or what is no state, is no state to go back to
+    for nothing in [None, Some(vec![7u8; 40])] {
+        let mut wallet = opened();
+        wallet.go_back_to_saved(Box::new(move || nothing.clone()));
+        assert_eq!(wallet.sync_step(&client1).await.unwrap(), (true, true));
+        assert!(wallet.state.cursor.is_none() && wallet.saved_is_stale());
+    }
+
+    // The wallet's next look takes it back to what it had put aside
+    assert_eq!(alice.sync_step(&client1).await.unwrap(), (true, true));
+    assert_eq!(alice.state.cursor, common, "back to what was put aside, not to the first block");
+    assert_eq!(alice.balance(), before);
+    alice.sync(&client1).await.unwrap();
+    same(&alice, &read_whole().await);
+
+    // Its paths in the tree are those of the chain as it is now: what it holds can be spent
+    for _ in 0..REWARD_ANCHOR_INTERVAL {
+        mine(&client1, &[&client2], &blank.next(), 1).await;
+    }
+    alice.sync(&client1).await.unwrap();
+    let feerate = client1.get_fee_estimate().await.unwrap().priority_bucket.feerate;
+    let plan = alice.plan(Source::Private, alice.own_destination(Source::Private), COIN, feerate).unwrap();
+    alice.send(&client1, &plan).await.unwrap();
+    for _ in 0..2 {
+        mine(&client1, &[&client2], &blank.next(), 1).await;
+    }
+    alice.sync(&client1).await.unwrap();
+    assert!(alice.has_landed(&plan), "the payment out of what it went back to did not go through");
+    same(&alice, &read_whole().await);
+
+    // A wallet on a block the node does not have at all goes back the same way, to the same
+    // place or a later one (this test may have run long enough for a second to be put aside)
+    alice.state.cursor = Some(Hash::from_u64_word(7));
+    assert_eq!(alice.sync_step(&client1).await.unwrap(), (true, true));
+    assert!(alice.state.cursor.is_some() && alice.state.cursor != Some(Hash::from_u64_word(7)));
+    alice.sync(&client1).await.unwrap();
+    same(&alice, &read_whole().await);
+
+    client1.disconnect().await.unwrap();
+    client2.disconnect().await.unwrap();
+    first.shutdown();
+    second.shutdown();
+}
+
 /// Mines `count` blocks, each naming a new address for its reward
-async fn mine_privately(client: &GrpcClient, rewards: &RewardAddresses, count: u64) {
+pub(crate) async fn mine_privately(client: &GrpcClient, rewards: &RewardAddresses, count: u64) {
     for _ in 0..count {
         mine(client, &[], &rewards.next(), 1).await;
     }
@@ -462,6 +624,534 @@ async fn wallet_private_rewards() {
     client2.disconnect().await.unwrap();
     kaspad.shutdown();
     kaspad2.shutdown();
+    let _ = std::fs::remove_file(params_path);
+}
+
+/// A wallet leaves its place with the node: what it has read of the chain, sealed with a key of
+/// its phrase. The same phrase typed in elsewhere asks for it and reads on from there, and not
+/// from the first block. Held against the wallet that read every block: the same funds, history
+/// and tree, block by block and by passing over, and it proves and spends. The node takes a place
+/// only from who has its secret, keeps the newest, and hands it to anybody: it opens for the
+/// phrase alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_reads_on_from_the_place_it_left_with_the_node() {
+    kaspa_core::log::try_init_logger("INFO");
+    let params_path = std::env::temp_dir().join(format!("dahba-place-{}.json", std::process::id()));
+    std::fs::write(&params_path, r#"{"public_rewards": false}"#).unwrap();
+    let args = Args { override_params_file: Some(params_path.to_string_lossy().to_string()), wallet_places: true, ..args() };
+    let mut kaspad = Daemon::new_random_with_args(args, 10);
+    let client = kaspad.start().await;
+
+    let open = |phrase: &str, state: State| Wallet::new_without_tokens(phrase, NetworkType::Simnet, state).unwrap();
+    let alice_phrase = new_phrase(12).unwrap();
+    let bob_phrase = new_phrase(12).unwrap();
+    let mut alice = open(&alice_phrase, State::default());
+    let mut bob = open(&bob_phrase, State::default());
+    let nobody = open(&new_phrase(12).unwrap(), State::default());
+    let (alice_rewards, blank) = (alice.reward_addresses(), nobody.reward_addresses());
+
+    mine_privately(&client, &alice_rewards, 8).await;
+    mine_privately(&client, &blank, REWARD_ANCHOR_INTERVAL).await;
+    alice.sync(&client).await.unwrap();
+    let unit = alice.balance().private_spendable / 40;
+    assert!(unit > 0, "Alice has nothing to pay with");
+    let feerate = client.get_fee_estimate().await.unwrap().priority_bucket.feerate;
+    let pay = async |from: &mut Wallet, to: Destination, amount: u64| {
+        let plan = from.plan(Source::Private, to, amount, feerate).unwrap();
+        from.send(&client, &plan).await.unwrap();
+        mine_privately(&client, &blank, 2).await;
+        from.sync(&client).await.unwrap();
+    };
+    let to_bob_privately = alice.parse_destination(&bob.private_address()).unwrap();
+    let to_alice_privately = bob.parse_destination(&alice.private_address()).unwrap();
+    let same = |one: &Wallet, other: &Wallet| {
+        assert_eq!(one.state.cursor, other.state.cursor);
+        assert_eq!(one.balance(), other.balance());
+        assert_eq!((one.state.tree.size(), one.state.tree.anchored()), (other.state.tree.size(), other.state.tree.anchored()));
+        assert_eq!(one.state.tree.root(), other.state.tree.root());
+        assert_eq!(one.state.notes.keys().collect::<HashSet<_>>(), other.state.notes.keys().collect::<HashSet<_>>());
+        assert_eq!(*one.state.payments, *other.state.payments);
+        assert_eq!((one.state.blue_score, one.state.daa_score), (other.state.blue_score, other.state.daa_score));
+    };
+
+    // A wallet that has read nothing leaves none, and the node keeps none for it yet
+    assert_eq!(bob.place().err(), Some(NoPlace::NotNow));
+    assert_eq!(Wallet::ask_for_place(&client, bob.place_name()).await.unwrap(), None);
+
+    // Bob is paid twice and is open: his wallet leaves its place
+    pay(&mut alice, to_bob_privately.clone(), 6 * unit).await;
+    mine_privately(&client, &blank, 150).await;
+    pay(&mut alice, Destination::Public(bob.public_address()), 2 * unit).await;
+    mine_privately(&client, &blank, 2 * REWARD_ANCHOR_INTERVAL).await;
+    bob.sync(&client).await.unwrap();
+    assert_eq!((bob.balance().private_spendable, bob.balance().public), (6 * unit, 2 * unit));
+    // What he has read stands on the newest blocks, which may still leave the chain: no place yet
+    assert_eq!(bob.place().err(), Some(NoPlace::NotNow));
+    mine_privately(&client, &blank, 110).await;
+    bob.sync(&client).await.unwrap();
+    let place = bob.place().unwrap();
+    let (name, secret, version, sealed) = (place.name, place.secret, place.version, place.sealed.clone());
+    assert_eq!(name, bob.place_name());
+    assert!(version > 0 && version <= bob.state.blue_score);
+    assert_eq!(Wallet::leave_place(&client, place).await.unwrap(), version);
+
+    // What the node takes and what it does not
+    let other_secret = Hash::from_bytes([3; 32]);
+    assert!(client.put_wallet_place(name, other_secret, version + 100, vec![1; 64]).await.is_err(), "not the secret of the name");
+    assert!(client.put_wallet_place(name, secret, version + 100, vec![]).await.is_err(), "an empty place");
+    assert!(client.put_wallet_place(name, secret, version + 100, vec![1; 300 * 1024]).await.is_err(), "over what a node keeps");
+    // An older one, and the same again, leave the newest in its place
+    assert_eq!(client.put_wallet_place(name, secret, version - 1, vec![1; 64]).await.unwrap().version, version);
+    assert_eq!(client.put_wallet_place(name, secret, version, vec![1; 64]).await.unwrap().version, version);
+    let kept = client.get_wallet_place(name).await.unwrap();
+    assert_eq!((kept.version, &kept.place), (version, &sealed));
+
+    // Bob is away. He is paid again, and the chain goes a long way on.
+    pay(&mut alice, to_bob_privately.clone(), 3 * unit).await;
+    mine_privately(&client, &blank, 180).await;
+    pay(&mut alice, Destination::Public(bob.public_address()), unit).await;
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+
+    // His phrase is typed in elsewhere. The place opens for it, and for nobody else.
+    let handed = Wallet::ask_for_place(&client, bob.place_name()).await.unwrap().expect("the node kept it");
+    assert!(nobody.open_place(&handed).is_none());
+    assert!(alice.open_place(&handed).is_none());
+    let mut restored = open(&bob_phrase, State::default());
+    let state = restored.open_place(&handed).expect("it opens for the phrase");
+    assert_eq!(state.blue_score, version);
+    assert!(Wallet::place_holds(&client, &state).await);
+    // A place that stands on a block the node's chain does not have is not read on from
+    assert!(!Wallet::place_holds(&client, &State { cursor: Some(Hash::from_bytes([5; 32])), ..State::default() }).await);
+    restored.take_place(state.clone());
+    assert_eq!((restored.balance().private, restored.balance().public), (6 * unit, 2 * unit));
+    restored.sync(&client).await.unwrap();
+    bob.sync(&client).await.unwrap();
+    same(&restored, &bob);
+    assert_eq!((restored.balance().private_spendable, restored.balance().public), (9 * unit, 3 * unit));
+    // A wallet that is further than the place has no use for it
+    assert!(restored.open_place(&handed).is_none());
+
+    // The same by passing over the blocks that hold nothing for it
+    let mut passing = open(&bob_phrase, State::default());
+    passing.take_place(state);
+    passing.pass_over_rewards(true);
+    assert_eq!(passing.place().err(), Some(NoPlace::NotNow), "it may lack block rewards, and nobody reads on from that");
+    passing.sync(&client).await.unwrap();
+    assert!(passing.passed_over() > 100, "{} leaves passed over", passing.passed_over());
+    same(&passing, &bob);
+
+    // It proves and spends: a coin of before the place and one of after it, in one payment
+    let before = alice.balance().private;
+    let plan = restored.plan(Source::Private, to_alice_privately, 8 * unit, feerate).unwrap();
+    restored.send(&client, &plan).await.unwrap();
+    assert_eq!(restored.private_pieces(), 0);
+    mine_privately(&client, &blank, 2).await;
+    for wallet in [&mut alice, &mut restored, &mut bob] {
+        wallet.sync(&client).await.unwrap();
+    }
+    assert_eq!(alice.balance().private, before + 8 * unit);
+    same(&restored, &bob);
+
+    // The wallet that read on leaves a newer place, which takes the older one's, once what it
+    // read stands deep enough. Before that it has none to leave: the node has the one it took.
+    assert_eq!(restored.place().err(), Some(NoPlace::NotNow));
+    mine_privately(&client, &blank, 110).await;
+    restored.sync(&client).await.unwrap();
+    let newer = restored.place().unwrap();
+    assert!(newer.version > version);
+    let newer_version = newer.version;
+    assert_eq!(Wallet::leave_place(&client, newer).await.unwrap(), newer_version);
+    assert_eq!(client.get_wallet_place(name).await.unwrap().version, newer_version);
+
+    client.disconnect().await.unwrap();
+    kaspad.shutdown();
+    let _ = std::fs::remove_file(params_path);
+}
+
+/// Several nodes stand behind one address, and a wallet reaches whichever answers. A place left
+/// with one is passed on to the others, and one asked for is looked for with the others too.
+/// Each node's own address is among the ones it is given, as the name of them all stands for it
+/// too. A node that is gone is done without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn nodes_share_the_places_wallets_leave() {
+    kaspa_core::log::try_init_logger("INFO");
+    let mut args_of = [Args { wallet_places: true, ..args() }, Args { wallet_places: true, ..args() }];
+    for args in &mut args_of {
+        Daemon::fill_args_with_random_ports(args);
+    }
+    let json: Vec<String> = args_of
+        .iter()
+        .map(|args| match args.rpclisten_json.clone().unwrap() {
+            WrpcNetAddress::Custom(address) => format!("127.0.0.1:{}", address.normalize(0).port),
+            _ => panic!("the daemon was given a port"),
+        })
+        .collect();
+    for args in &mut args_of {
+        args.wallet_places_with = json.clone();
+    }
+    let [first_args, second_args] = args_of;
+    let mut first = Daemon::with_manager(Arc::new(ClientManager::new(first_args)), 10);
+    let mut second = Daemon::with_manager(Arc::new(ClientManager::new(second_args)), 10);
+    let (at_first, at_second) = (first.start().await, second.start().await);
+
+    // The nodes keep whatever is left under a name by who has its secret
+    let secret = Hash::from_bytes([7; 32]);
+    let name = kaspa_consensus_core::wallet_place::place_name(&secret);
+    // What a node holds itself, asked the way another node asks: it then asks nobody on
+    let held = async |node: &GrpcClient| {
+        let request = WalletPlaceRequest { name, secret: None, version: 0, place: vec![], relay: 2 };
+        node.wallet_place_call(None, request).await.unwrap()
+    };
+    assert!(held(&at_first).await.place.is_empty() && held(&at_second).await.place.is_empty());
+    assert!(at_first.get_wallet_place(name).await.unwrap().place.is_empty());
+
+    // Left with the first: the second has it a moment later
+    assert_eq!(at_first.put_wallet_place(name, secret, 10, vec![1; 5000]).await.unwrap().version, 10);
+    let began = Instant::now();
+    while held(&at_second).await.version != 10 {
+        assert!(began.elapsed() < Duration::from_secs(10), "the place was not passed on");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(held(&at_second).await.place, vec![1; 5000]);
+
+    // Left with the second by a node that passes nothing on (as when the first was away): the
+    // first does not have it, finds it when a wallet asks, and keeps it from then on
+    let quietly = WalletPlaceRequest { name, secret: Some(secret), version: 20, place: vec![2; 9000], relay: 2 };
+    assert_eq!(at_second.wallet_place_call(None, quietly).await.unwrap().version, 20);
+    assert_eq!(held(&at_first).await.version, 10);
+    let found = at_first.get_wallet_place(name).await.unwrap();
+    assert_eq!((found.version, found.place), (20, vec![2; 9000]));
+    assert_eq!(held(&at_first).await.version, 20);
+
+    // The second is gone: the first answers with what it has, and still takes places
+    at_second.disconnect().await.unwrap();
+    second.shutdown();
+    let began = Instant::now();
+    assert_eq!(at_first.get_wallet_place(name).await.unwrap().version, 20);
+    assert!(began.elapsed() < Duration::from_secs(3), "the answer waited {:?} for a node that is gone", began.elapsed());
+    assert_eq!(at_first.put_wallet_place(name, secret, 30, vec![3; 100]).await.unwrap().version, 30);
+    assert_eq!(at_first.get_wallet_place(name).await.unwrap().version, 30);
+
+    at_first.disconnect().await.unwrap();
+    first.shutdown();
+}
+
+/// A wallet that no block reward can be for does not read the blocks that hold rewards and nothing
+/// else. It asks the node for the others, and for what takes its tree past the rest
+/// (`get_wallet_skip`). Held against a wallet of the same phrase that reads every block: the same
+/// funds, the same history, the same tree, and it proves and spends, the coins it held before a
+/// stretch it passed over as well as the ones paid to it within one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_passes_over_blocks_that_hold_nothing_for_it() {
+    kaspa_core::log::try_init_logger("INFO");
+    let params_path = std::env::temp_dir().join(format!("dahba-passes-over-{}.json", std::process::id()));
+    std::fs::write(&params_path, r#"{"public_rewards": false}"#).unwrap();
+    let args = Args { override_params_file: Some(params_path.to_string_lossy().to_string()), ..args() };
+    let mut kaspad = Daemon::new_random_with_args(args, 10);
+    let client = kaspad.start().await;
+
+    // Tokens have trees of their own, which a wallet reads from their first block: a wallet that
+    // follows them passes over nothing. The main network has none.
+    let open = |phrase: &str, state: State| Wallet::new_without_tokens(phrase, NetworkType::Simnet, state).unwrap();
+    let alice_phrase = new_phrase(12).unwrap();
+    let bob_phrase = new_phrase(12).unwrap();
+    let mut alice = open(&alice_phrase, State::default());
+    // Bob's addresses. This one reads nothing.
+    let bob = open(&bob_phrase, State::default());
+    let nobody = open(&new_phrase(12).unwrap(), State::default());
+    let (alice_rewards, blank) = (alice.reward_addresses(), nobody.reward_addresses());
+
+    // Alice mines, and the chain goes on until it has recorded a tree root that covers her rewards
+    mine_privately(&client, &alice_rewards, 8).await;
+    mine_privately(&client, &blank, REWARD_ANCHOR_INTERVAL).await;
+    alice.sync(&client).await.unwrap();
+    let unit = alice.balance().private_spendable / 40;
+    assert!(unit > 0, "Alice has nothing to pay with");
+    let feerate = client.get_fee_estimate().await.unwrap().priority_bucket.feerate;
+    let pay = async |from: &mut Wallet, to: Destination, amount: u64| {
+        let plan = from.plan(Source::Private, to, amount, feerate).unwrap();
+        from.send(&client, &plan).await.unwrap();
+        mine_privately(&client, &blank, 2).await;
+        from.sync(&client).await.unwrap();
+    };
+    let to_bob_privately = alice.parse_destination(&bob.private_address()).unwrap();
+    let to_alice_privately = bob.parse_destination(&alice.private_address()).unwrap();
+
+    // Bob is paid three times, with long stretches of nothing but rewards between and after
+    pay(&mut alice, to_bob_privately.clone(), 6 * unit).await;
+    mine_privately(&client, &blank, 150).await;
+    pay(&mut alice, Destination::Public(bob.public_address()), 2 * unit).await;
+    mine_privately(&client, &blank, 150).await;
+    pay(&mut alice, to_bob_privately.clone(), unit).await;
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+
+    let same = |one: &Wallet, other: &Wallet| {
+        assert_eq!(one.state.cursor, other.state.cursor);
+        assert_eq!(one.balance(), other.balance());
+        assert_eq!((one.state.tree.size(), one.state.tree.anchored()), (other.state.tree.size(), other.state.tree.anchored()));
+        assert_eq!(one.state.tree.root(), other.state.tree.root());
+        assert_eq!(one.state.notes.keys().collect::<HashSet<_>>(), other.state.notes.keys().collect::<HashSet<_>>());
+        assert_eq!(one.state.activity.len(), other.state.activity.len());
+        assert_eq!(*one.state.payments, *other.state.payments);
+        assert_eq!((one.state.blue_score, one.state.daa_score), (other.state.blue_score, other.state.daa_score));
+    };
+
+    // The same phrase, read block by block and read by passing over
+    let mut whole = open(&bob_phrase, State::default());
+    whole.sync(&client).await.unwrap();
+    assert_eq!(whole.passed_over(), 0);
+    let mut passing = open(&bob_phrase, State::default());
+    passing.pass_over_rewards(true);
+    passing.sync(&client).await.unwrap();
+    let leaves = passing.state.tree.size();
+    assert!(passing.passed_over() > 500 && passing.passed_over() < leaves, "{} of {leaves} leaves passed over", passing.passed_over());
+    same(&passing, &whole);
+    assert_eq!((passing.balance().private, passing.balance().public), (7 * unit, 2 * unit));
+    assert_eq!(passing.balance().private_spendable, 7 * unit);
+    assert_eq!(passing.private_pieces(), 2);
+
+    // It proves and spends what it found on the way: more than either coin alone
+    let before = alice.balance().private;
+    let plan = passing.plan(Source::Private, to_alice_privately.clone(), 6 * unit + unit / 2, feerate).unwrap();
+    let fee = plan.fee;
+    passing.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    for wallet in [&mut alice, &mut passing, &mut whole] {
+        wallet.sync(&client).await.unwrap();
+    }
+    assert_eq!(alice.balance().private, before + 6 * unit + unit / 2);
+    assert_eq!(passing.balance().private, unit / 2 - fee);
+    same(&passing, &whole);
+
+    // Bob is away. He is paid twice more, and the chain goes a long way on.
+    pay(&mut alice, to_bob_privately.clone(), 3 * unit).await;
+    mine_privately(&client, &blank, 180).await;
+    pay(&mut alice, Destination::Public(bob.public_address()), unit).await;
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+
+    // His wallet is opened again with what it had saved. The coin it held before (the change of
+    // its payment) has a path that ended at the old tree's edge: what the node gives brings it up
+    // to the new one.
+    let passed_before = passing.passed_over();
+    let mut reopened = open(&bob_phrase, passing.state.clone());
+    reopened.pass_over_rewards(true);
+    reopened.sync(&client).await.unwrap();
+    whole.sync(&client).await.unwrap();
+    // Of some 490 new leaves: the last two anchor intervals are read block by block
+    assert!(reopened.passed_over() > 250, "{} leaves passed over, {passed_before} the first time", reopened.passed_over());
+    same(&reopened, &whole);
+    assert_eq!(reopened.private_pieces(), 2);
+    let held = reopened.balance().private_spendable;
+    assert_eq!(held, 3 * unit + unit / 2 - fee);
+
+    // Both coins in one payment: the old one and the new one
+    let before = alice.balance().private;
+    let plan = reopened.plan(Source::Private, to_alice_privately, 3 * unit + unit / 4, feerate).unwrap();
+    reopened.send(&client, &plan).await.unwrap();
+    assert_eq!(reopened.private_pieces(), 0, "the payment spends the coin of before the stretch and the one within it");
+    mine_privately(&client, &blank, 2).await;
+    for wallet in [&mut alice, &mut reopened, &mut whole] {
+        wallet.sync(&client).await.unwrap();
+    }
+    assert_eq!(alice.balance().private, before + 3 * unit + unit / 4);
+    same(&reopened, &whole);
+
+    // A wallet that is level with the chain is told there is nothing to pass over, and reads on
+    let mut level = open(&bob_phrase, reopened.state.clone());
+    level.pass_over_rewards(true);
+    mine_privately(&client, &blank, 3).await;
+    level.sync(&client).await.unwrap();
+    whole.sync(&client).await.unwrap();
+    assert_eq!(level.passed_over(), 0);
+    same(&level, &whole);
+
+    // A phrase that mined in another app, restored in an app that cannot know: Carol's wallet
+    // shows what she was paid at once, by passing over, and a second wallet of her phrase reads
+    // every block behind it. What that one has read is taken over when it has caught up.
+    let carol_phrase = new_phrase(12).unwrap();
+    let carol = open(&carol_phrase, State::default());
+    mine_privately(&client, &carol.reward_addresses(), 6).await;
+    mine_privately(&client, &blank, 40).await;
+    let to_carol = alice.parse_destination(&carol.private_address()).unwrap();
+    pay(&mut alice, to_carol, 2 * unit).await;
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+
+    let mut shown = open(&carol_phrase, State::default());
+    let mut behind = shown.beside(shown.state.clone());
+    shown.pass_over_rewards(true);
+    shown.sync(&client).await.unwrap();
+    assert!(shown.passed_over() > 0);
+    assert_eq!(shown.balance().private, 2 * unit, "the payment shows before the rewards are found");
+    assert!(!shown.mined());
+    // She hands out a new address and pays Alice while the second wallet is still reading
+    let handed_out = shown.next_public_address().unwrap();
+    let before = alice.balance().private;
+    let plan = shown.plan(Source::Private, alice.parse_destination(&alice.private_address()).unwrap(), unit, feerate).unwrap();
+    let fee = plan.fee;
+    shown.send(&client, &plan).await.unwrap();
+    assert_eq!(shown.balance().private_spendable, 0, "what the payment uses is put aside");
+
+    behind.keep_up_with(&shown);
+    behind.sync(&client).await.unwrap();
+    assert!(behind.mined());
+    assert_eq!(behind.passed_over(), 0);
+    let rewards = behind.balance().private - 2 * unit;
+    assert!(rewards > 0);
+    shown.take_from(behind);
+    shown.pass_over_rewards(false);
+    assert!(shown.mined());
+    assert_eq!(shown.public_address(), handed_out, "the address handed out meanwhile stays the one shown");
+    assert_eq!(shown.balance().private, rewards + 2 * unit);
+    assert_eq!(shown.balance().private_spendable, rewards, "the payment on its way still holds what it uses");
+
+    mine_privately(&client, &blank, 2).await;
+    alice.sync(&client).await.unwrap();
+    shown.sync(&client).await.unwrap();
+    assert_eq!(alice.balance().private, before + unit);
+    assert_eq!(shown.balance().private, rewards + unit - fee);
+    let mut carol = open(&carol_phrase, State::default());
+    carol.sync(&client).await.unwrap();
+    assert_eq!(carol.balance(), shown.balance());
+    assert_eq!((carol.state.tree.size(), carol.state.tree.root()), (shown.state.tree.size(), shown.state.tree.root()));
+    assert_eq!(carol.state.notes.keys().collect::<HashSet<_>>(), shown.state.notes.keys().collect::<HashSet<_>>());
+    // And it spends a reward with what is left of the payment
+    let before = alice.balance().private;
+    let amount = rewards / 6 + unit / 4;
+    let plan = shown.plan(Source::Private, alice.parse_destination(&alice.private_address()).unwrap(), amount, feerate).unwrap();
+    shown.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    alice.sync(&client).await.unwrap();
+    assert_eq!(alice.balance().private, before + amount);
+
+    // A phrase that mined more than its app keeps notes for. Dave mined in an app that holds a
+    // note for every block he found, and combined and paid out of them. Restored where few notes
+    // are kept, his rewards past those are only counted: the wallet shown passes over, the second
+    // one reads every block behind it, and what that one has found so far shows in the balance
+    // as it goes, never more than the chain holds for him and all of it once it has caught up.
+    let dave_phrase = new_phrase(12).unwrap();
+    let mut dave = open(&dave_phrase, State::default());
+    mine_privately(&client, &dave.reward_addresses(), 30).await;
+    mine_privately(&client, &blank, REWARD_ANCHOR_INTERVAL).await;
+    dave.sync(&client).await.unwrap();
+    assert_eq!(dave.state.notes.len(), 30);
+    let plan = dave.plan_combine(feerate).unwrap();
+    dave.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    dave.sync(&client).await.unwrap();
+    let to_alice = alice.parse_destination(&alice.private_address()).unwrap();
+    let third = dave.balance().private_spendable / 3;
+    pay(&mut dave, to_alice.clone(), third).await;
+    mine_privately(&client, &dave.reward_addresses(), 10).await;
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+    dave.sync(&client).await.unwrap();
+    let held = dave.balance().private;
+
+    let mut shown = open(&dave_phrase, State::default());
+    shown.keep_awake_at_most(Some(4));
+    let mut behind = shown.beside(shown.state.clone());
+    shown.pass_over_rewards(true);
+    shown.keep_spends(Some(Default::default()));
+    shown.sync(&client).await.unwrap();
+    assert!(shown.passed_over() > 0);
+    let at_once = shown.balance().private;
+    assert!(at_once > 0 && at_once < held, "what he combined and got back shows at once: {at_once} of {held}");
+    assert_eq!(shown.found_beside(&behind), Some(0));
+    let mut found = 0;
+    loop {
+        behind.keep_up_with(&shown);
+        let (_, more) = behind.sync_step(&client).await.unwrap();
+        let now = shown.found_beside(&behind).unwrap();
+        assert!(now >= found && at_once + now <= held, "{at_once} and {now} found, {found} before, of {held}");
+        found = now;
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(at_once + found, held, "all of it once every block was read");
+    // The coins he holds, each as a note or counted: never more notes than it keeps, but for
+    // the ones his payments made
+    let coins = |wallet: &Wallet| wallet.state.notes.keys().chain(wallet.state.dormant.nullifiers()).copied().collect::<HashSet<[u8; 32]>>();
+    assert_eq!(coins(&behind), coins(&dave));
+    assert!(behind.counted_only() > 0 && dave.counted_only() == 0, "{} coins counted", behind.counted_only());
+    assert!(behind.state.notes.len() <= 6, "{} notes kept", behind.state.notes.len());
+    assert_eq!(behind.balance().private, held);
+    shown.take_from(behind);
+    shown.pass_over_rewards(false);
+    shown.keep_spends(None);
+    assert_eq!(shown.found_beside(&dave), None);
+    assert_eq!((shown.balance().private, shown.state.tree.root()), (held, dave.state.tree.root()));
+    // What it can pay with is the notes it keeps
+    assert!(shown.balance().private_spendable < held && shown.balance().private_spendable > 0);
+    // No place is left by a wallet that only counts some of its coins: a wallet of before would
+    // read on from it without them
+    assert_eq!(shown.place().err(), Some(NoPlace::TooLarge));
+
+    // Dave combines and pays again in the other app, out of coins this one only counts, and
+    // mines on. Both read on, and hold the same.
+    let counted = shown.counted_only();
+    let plan = dave.plan_combine(feerate).unwrap();
+    dave.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    dave.sync(&client).await.unwrap();
+    let quarter = dave.balance().private_spendable / 4;
+    pay(&mut dave, to_alice.clone(), quarter).await;
+    mine_privately(&client, &dave.reward_addresses(), 5).await;
+    mine_privately(&client, &blank, REWARD_ANCHOR_INTERVAL).await;
+    dave.sync(&client).await.unwrap();
+    shown.sync(&client).await.unwrap();
+    assert_eq!((shown.balance().private, shown.state.tree.root()), (dave.balance().private, dave.state.tree.root()));
+    assert_eq!(coins(&shown), coins(&dave));
+    assert!(shown.counted_only() <= counted, "{} counted, {counted} before: the ones he spent are gone", shown.counted_only());
+    // Saved and opened again, it still counts them
+    let mut reopened_counting = open(&dave_phrase, bincode::deserialize(&bincode::serialize(&shown.state).unwrap()).unwrap());
+    reopened_counting.keep_awake_at_most(Some(4));
+    assert_eq!(reopened_counting.balance().private, dave.balance().private);
+    // And it pays with a note it keeps: both see it leave
+    alice.sync(&client).await.unwrap();
+    let before = alice.balance().private;
+    let amount = shown.balance().private_spendable / 2;
+    let plan = shown.plan(Source::Private, to_alice, amount, feerate).unwrap();
+    shown.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    for wallet in [&mut alice, &mut shown, &mut dave, &mut reopened_counting] {
+        wallet.sync(&client).await.unwrap();
+    }
+    assert_eq!(alice.balance().private, before + amount);
+    assert_eq!(shown.balance().private, dave.balance().private);
+    assert_eq!(reopened_counting.balance().private, dave.balance().private);
+
+    // Since Bob looked last, others paid each other. Of a block that holds payments and no note
+    // of his, his wallet adds no leaf: the node tells it the tree after the block, and with it
+    // what the block made of the path of the coin he holds. The same for his phrase restored
+    // now, which passes over those blocks and adds the leaves of the ones that hold his notes.
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+    whole.sync(&client).await.unwrap();
+    let before = reopened.passed_over();
+    reopened.pass_over_rewards(true);
+    reopened.sync(&client).await.unwrap();
+    assert!(reopened.passed_over() > before);
+    same(&reopened, &whole);
+    assert_eq!(reopened.private_pieces(), 1);
+    let mut restored = open(&bob_phrase, State::default());
+    restored.pass_over_rewards(true);
+    restored.sync(&client).await.unwrap();
+    same(&restored, &whole);
+    // Each pays with a coin whose path went through blocks it added no leaf of: the first with
+    // that coin, the second with what the first got back
+    for mut bob in [reopened, restored] {
+        bob.sync(&client).await.unwrap();
+        let before = alice.balance().private;
+        let amount = bob.balance().private_spendable / 2;
+        assert!(amount > 0);
+        let plan = bob.plan(Source::Private, alice.parse_destination(&alice.private_address()).unwrap(), amount, feerate).unwrap();
+        bob.send(&client, &plan).await.unwrap();
+        mine_privately(&client, &blank, 2 * REWARD_ANCHOR_INTERVAL).await;
+        alice.sync(&client).await.unwrap();
+        assert_eq!(alice.balance().private, before + amount);
+    }
+
+    client.disconnect().await.unwrap();
+    kaspad.shutdown();
     let _ = std::fs::remove_file(params_path);
 }
 

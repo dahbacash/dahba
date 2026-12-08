@@ -1512,3 +1512,130 @@ async fn daemon_hides_peers_test() {
     other_node.shutdown();
     public_node.shutdown();
 }
+
+/// The fixed points over real connections (see `kaspa_consensus_core::fixed_point`): a node that
+/// signs, a node that only listens, and a miner who mines a longer chain where nobody sees it and
+/// then shows it. The listening node stores the longer chain and stays where it was; once the key
+/// ends the fixed points, it follows the most work like any node.
+///
+/// `cargo test --release --package kaspa-testing-integration --lib -- daemon_integration_tests::a_longer_chain_mined_in_private_is_not_followed`
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_longer_chain_mined_in_private_is_not_followed() {
+    use kaspa_consensus_core::{config::params::LOCAL_FIXED_POINT_SECRET, fixed_point::FixedPointSigning};
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("INFO");
+
+    let args = Args { simnet: true, unsafe_rpc: true, enable_unsynced_mining: true, disable_upnp: true, ..Default::default() };
+    let signing = |off| Args { fixed_point_signing: Some(FixedPointSigning { secret: LOCAL_FIXED_POINT_SECRET, off }), ..args.clone() };
+    let total_fd_limit = 10;
+    let address = Address::new(SIMNET_PARAMS.net.into(), kaspa_addresses::Version::PubKey, &[0; 32]);
+
+    /// Mines `blocks` blocks on the node, one on the other, and says which the last one is
+    async fn mine(client: &GrpcClient, address: &Address, blocks: usize) -> Hash {
+        let mut last = Hash::default();
+        for _ in 0..blocks {
+            let template = client.get_block_template(address.clone(), vec![]).await.unwrap();
+            last = Header::try_from(&template.block.header).unwrap().hash;
+            client.submit_block(template.block, false).await.unwrap();
+        }
+        wait_until_sink(client, last, "the miner's own node did not get to its last block").await;
+        last
+    }
+    async fn wait_until_sink(client: &GrpcClient, sink: Hash, otherwise: &'static str) {
+        let client = client.clone();
+        wait_for(100, 600, move || {
+            let client = client.clone();
+            Box::pin(async move { client.get_block_dag_info().await.unwrap().sink == sink })
+        }, otherwise)
+        .await;
+    }
+    let connect = |from: &GrpcClient, to: &Daemon| {
+        let (from, address) = (from.clone(), format!("127.0.0.1:{}", to.p2p_port));
+        async move { from.add_peer(address.as_str().try_into().unwrap(), false).await.unwrap() }
+    };
+
+    // The network: the node that signs and a node beside it. A minute and more of blocks, so that
+    // there is a block old enough to sign.
+    let mut signer = Daemon::new_random_with_args(signing(false), total_fd_limit);
+    let mut node = Daemon::new_random_with_args(args.clone(), total_fd_limit);
+    let signer_client = signer.start().await;
+    let node_client = node.start().await;
+    connect(&node_client, &signer).await;
+    let chain_tip = mine(&signer_client, &address, 700).await;
+    wait_until_sink(&node_client, chain_tip, "the node did not get the network's chain").await;
+    // The signing node looks every few seconds until it has signed once; the node is told at once
+    tokio::time::sleep(Duration::from_secs(12)).await;
+
+    // The other miner: more than twice the blocks, from the same first block, on a machine of its own
+    let other_dir = tempfile::tempdir().unwrap();
+    let mut other = Daemon::new_in_dir(args.clone(), other_dir.path(), total_fd_limit);
+    let other_client = other.start().await;
+    let other_tip = mine(&other_client, &address, 1500).await;
+
+    // It shows its chain. The node fetches all of it.
+    connect(&node_client, &other).await;
+    {
+        let node_client = node_client.clone();
+        wait_for(200, 600, move || {
+            let node_client = node_client.clone();
+            Box::pin(async move { node_client.get_block(other_tip, false).await.is_ok_and(|block| !block.verbose_data.unwrap().is_header_only) })
+        }, "the node did not fetch the other chain")
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The other miner's own node is this program too: it is told the fixed point as it connects,
+    // fetches the network's chain and comes over to it, leaving its own longer one
+    wait_until_sink(&other_client, chain_tip, "the other miner's node did not come over to the network's chain").await;
+    other_client.disconnect().await.unwrap();
+    other.shutdown();
+
+    let on_node = |hash: Hash| {
+        let node_client = node_client.clone();
+        async move { node_client.get_block(hash, false).await.unwrap() }
+    };
+    let (ours, theirs) = (on_node(chain_tip).await, on_node(other_tip).await);
+    assert!(theirs.header.blue_work > ours.header.blue_work, "the other chain has more work in it");
+    assert_eq!(node_client.get_block_dag_info().await.unwrap().sink, chain_tip, "and the node stays on the chain of the fixed point");
+    assert!(ours.verbose_data.unwrap().is_chain_block && !theirs.verbose_data.unwrap().is_chain_block);
+
+    // The network goes on
+    let chain_tip = mine(&signer_client, &address, 3).await;
+    wait_until_sink(&node_client, chain_tip, "the node did not follow the network's next blocks").await;
+
+    // The key ends the fixed points: the signing node is stopped and started to say so. (Here another
+    // node says it, which is the same to those who listen: the key speaks, not a machine.)
+    signer_client.disconnect().await.unwrap();
+    signer.shutdown();
+    let mut ender = Daemon::new_random_with_args(signing(true), total_fd_limit);
+    let ender_client = ender.start().await;
+    connect(&ender_client, &node).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    // The other miner is back, and now its chain is the one to follow: the most work. Its node
+    // looks at its chains again with the first block it sees, so its first block here may still
+    // stand on the network's chain; the next one stands on its own.
+    let mut other = Daemon::new_in_dir(args.clone(), other_dir.path(), total_fd_limit);
+    let other_client = other.start().await;
+    connect(&node_client, &other).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut other_tip = Hash::default();
+    for _ in 0..5 {
+        let template = other_client.get_block_template(address.clone(), vec![]).await.unwrap();
+        let header = Header::try_from(&template.block.header).unwrap();
+        other_client.submit_block(template.block, false).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if header.blue_score > 1500 {
+            other_tip = header.hash;
+            break;
+        }
+    }
+    assert_ne!(other_tip, Hash::default(), "the other miner's node did not go back to its own chain");
+    wait_until_sink(&node_client, other_tip, "with the fixed points ended the node did not follow the chain with the most work").await;
+
+    for client in [node_client, other_client, ender_client] {
+        client.disconnect().await.unwrap();
+    }
+    node.shutdown();
+    other.shutdown();
+    ender.shutdown();
+}

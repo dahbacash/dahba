@@ -738,6 +738,44 @@ async fn sanity_test() {
                 })
             }
 
+            KaspadPayloadOps::GetWalletChain => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    // The node tells how many records it sends, and they read back as records
+                    let response = rpc_client.get_wallet_chain(SIMNET_GENESIS.hash, None).await.unwrap();
+                    let blocks = kaspa_consensus_core::wallet_chain::decode(&response.blocks).unwrap();
+                    assert_eq!(response.block_count, blocks.len() as u64);
+                })
+            }
+
+            KaspadPayloadOps::GetWalletSkip => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    // From the first block of a chain that has no other: nothing to pass over,
+                    // and the answer reads back as one
+                    let response = rpc_client.get_wallet_skip(SIMNET_GENESIS.hash, None).await.unwrap();
+                    assert!(!response.removed);
+                    let skip = kaspa_consensus_core::wallet_skip::decode(&response.skip).unwrap();
+                    assert!(skip.steps.is_empty() && skip.end.is_none());
+                    // And in the short form
+                    let response = rpc_client.get_wallet_skip_short(SIMNET_GENESIS.hash, None).await.unwrap();
+                    assert!(!response.removed);
+                    let skip = kaspa_consensus_core::wallet_skip::decode_short(&response.skip).unwrap();
+                    assert!(skip.steps.is_empty() && skip.end.is_none());
+                })
+            }
+
+            KaspadPayloadOps::WalletPlace => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    // A node that was not started to keep places says so, to both calls
+                    let name = SIMNET_GENESIS.hash;
+                    let refused = rpc_client.get_wallet_place(name).await.unwrap_err();
+                    assert!(refused.to_string().contains("keeps no wallet places"), "{refused}");
+                    assert!(rpc_client.put_wallet_place(name, name, 1, vec![1]).await.is_err());
+                })
+            }
+
             KaspadPayloadOps::GetSeqCommitLaneProof => {
                 let rpc_client = client.clone();
                 tst!(op, {

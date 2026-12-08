@@ -70,6 +70,9 @@ message KaspadRequest {
     GetBlockRewardInfoRequestMessage getBlockRewardInfoRequest = 1116;
     GetSeqCommitLaneProofRequestMessage getSeqCommitLaneProofRequest = 1118;
     GetShieldedFrontierRequestMessage getShieldedFrontierRequest = 1120;
+    GetWalletChainRequestMessage getWalletChainRequest = 1122;
+    GetWalletSkipRequestMessage getWalletSkipRequest = 1124;
+    WalletPlaceRequestMessage walletPlaceRequest = 1126;
   }
 }
 
@@ -140,6 +143,9 @@ message KaspadResponse {
     GetBlockRewardInfoResponseMessage getBlockRewardInfoResponse = 1117;
     GetSeqCommitLaneProofResponseMessage getSeqCommitLaneProofResponse = 1119;
     GetShieldedFrontierResponseMessage getShieldedFrontierResponse = 1121;
+    GetWalletChainResponseMessage getWalletChainResponse = 1123;
+    GetWalletSkipResponseMessage getWalletSkipResponse = 1125;
+    WalletPlaceResponseMessage walletPlaceResponse = 1127;
   }
 }
 

@@ -222,6 +222,30 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_wallet_chain_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetWalletChainRequest,
+    ) -> RpcResult<GetWalletChainResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
+    async fn get_wallet_skip_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetWalletSkipRequest,
+    ) -> RpcResult<GetWalletSkipResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
+    async fn wallet_place_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: WalletPlaceRequest,
+    ) -> RpcResult<WalletPlaceResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_subnetwork_call(
         &self,
         _connection: Option<&DynRpcConnection>,

@@ -24,6 +24,8 @@ use crate::{
         utxo_diffs::DbUtxoDiffsStore,
         utxo_multisets::DbUtxoMultisetsStore,
         virtual_state::{LkgVirtualState, VirtualStores},
+        wallet_leaves::DbWalletLeavesStore,
+        wallet_tree::DbWalletTreeStore,
     },
     processes::{ghostdag::ordering::SortableBlock, reachability::inquirer as reachability, relations},
 };
@@ -66,6 +68,8 @@ pub struct ConsensusStorage {
     pub utxo_multisets_store: Arc<DbUtxoMultisetsStore>,
     pub shielded_tips_store: Arc<DbShieldedTipsStore>,
     pub acceptance_data_store: Arc<DbAcceptanceDataStore>,
+    pub wallet_leaves_store: Arc<DbWalletLeavesStore>,
+    pub wallet_tree_store: Arc<DbWalletTreeStore>,
 
     // Block window caches
     pub block_window_cache_for_difficulty: Arc<BlockWindowCacheStore>,
@@ -219,6 +223,9 @@ impl ConsensusStorage {
         let utxo_multisets_store = Arc::new(DbUtxoMultisetsStore::new(db.clone(), block_data_builder.build()));
         let shielded_tips_store = Arc::new(DbShieldedTipsStore::new(db.clone(), block_data_builder.build()));
         let acceptance_data_store = Arc::new(DbAcceptanceDataStore::new(db.clone(), acceptance_data_builder.build()));
+        // A record is a few tens of bytes: the cache is sized as those of the other small per-block records
+        let wallet_leaves_store = Arc::new(DbWalletLeavesStore::new(db.clone(), header_data_builder.build()));
+        let wallet_tree_store = Arc::new(DbWalletTreeStore::new(db.clone()));
 
         // Tips
         let headers_selected_tip_store = Arc::new(RwLock::new(DbHeadersSelectedTipStore::new(db.clone())));
@@ -266,6 +273,8 @@ impl ConsensusStorage {
             virtual_stores,
             selected_chain_store,
             acceptance_data_store,
+            wallet_leaves_store,
+            wallet_tree_store,
             past_pruning_points_store,
             daa_excluded_store,
             depth_store,

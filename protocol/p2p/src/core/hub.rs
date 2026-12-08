@@ -131,6 +131,22 @@ impl Hub {
         }
     }
 
+    /// Broadcast a message to the peers that speak protocol `version` or a later one (except an optional
+    /// filtered peer). For a kind of message that earlier versions do not know: a peer that gets a
+    /// message it has no name for closes the connection.
+    pub async fn broadcast_from_version(&self, msg: KaspadMessage, version: u32, filter_peer: Option<PeerKey>) {
+        let peers = self
+            .peers
+            .read()
+            .values()
+            .filter(|&r| r.properties().protocol_version >= version && filter_peer.is_none_or(|filter_peer| r.key() != filter_peer))
+            .cloned()
+            .collect::<Vec<_>>();
+        for router in peers {
+            let _ = router.enqueue(msg.clone()).await;
+        }
+    }
+
     /// Broadcast a message to only some number of peers
     pub async fn broadcast_to_some_peers(&self, msg: KaspadMessage, num_peers: usize) {
         assert!(num_peers > 0);

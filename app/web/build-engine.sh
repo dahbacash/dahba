@@ -21,6 +21,12 @@ export CC_wasm32_unknown_unknown="$LLVM/clang" AR_wasm32_unknown_unknown="$LLVM/
 unset CC AR
 # Random bytes come from the browser's crypto.getRandomValues; without this the build stops
 RANDOM_FROM_BROWSER='--cfg getrandom_backend="wasm_js"'
+# Nothing of the computer it is built on goes into the engine (app/no-names.sh)
+NO_NAMES_SHARED=1
+. app/no-names.sh
+builder_paths "$PWD"
+RANDOM_FROM_BROWSER="$RANDOM_FROM_BROWSER $REMAP"
+export CFLAGS_wasm32_unknown_unknown="$PREFIX_MAP"
 
 echo "The engine for every browser"
 RUSTFLAGS="$RANDOM_FROM_BROWSER" nice -n 10 wasm-pack build wallet/web --release --target web --no-pack \
@@ -41,6 +47,10 @@ if [ "$1" == "--threads" ]; then
         nice -n 10 wasm-pack build wallet/web --release --target web --no-pack \
         --out-dir ../../app/web/pkg-threads --out-name dahba_web_wallet -- -j "$JOBS" --features threads -Z build-std=panic_abort,std
 fi
+
+for built in app/web/pkg app/web/pkg-threads; do
+    [ ! -d "$built" ] || no_names "$built"
+done
 
 # The thread pool's helper asks for "the engine's folder"; this is what a bundler finds there
 if [ -d app/web/pkg-threads ]; then

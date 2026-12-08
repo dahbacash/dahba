@@ -81,6 +81,29 @@ impl Adaptor {
         Ok(adaptor)
     }
 
+    /// A node that reaches its peers through Tor and takes connections all the same: its Tor runs
+    /// an onion service which hands what arrives to the server at `serve_address`, an address of
+    /// this machine alone
+    pub fn bidirectional_via(
+        serve_address: NetAddress,
+        hub: Hub,
+        initializer: Arc<dyn ConnectionInitializer>,
+        counters: Arc<TowerConnectionCounters>,
+        outbound: Outbound,
+    ) -> Result<Arc<Self>, ConnectionError> {
+        let (hub_sender, hub_receiver) = mpsc_channel(Self::hub_channel_size());
+        let connection_handler = ConnectionHandler::new(hub_sender, initializer, counters, outbound);
+        let server_termination = connection_handler.serve(serve_address)?;
+        let adaptor = Arc::new(Adaptor::new(Some(server_termination), connection_handler, hub));
+        adaptor.hub.clone().start_event_loop(hub_receiver);
+        Ok(adaptor)
+    }
+
+    /// Whether this node can connect to peers that are Tor onion services
+    pub fn reaches_onions(&self) -> bool {
+        self.connection_handler.reaches_onions()
+    }
+
     /// Connect to a new peer (no retries)
     pub async fn connect_peer(&self, peer_address: String) -> Result<PeerKey, ConnectionError> {
         self.connection_handler.connect_with_retry(peer_address, 1, Default::default()).await.map(|r| r.key())

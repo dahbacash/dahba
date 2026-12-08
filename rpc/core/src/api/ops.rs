@@ -12,7 +12,13 @@ use workflow_core::enums::Describe;
 pub const RPC_API_VERSION: u16 = 1;
 /// API revision. Change in this value denotes
 /// backwards-compatible changes.
-pub const RPC_API_REVISION: u16 = 0;
+///
+/// 1: `GetWalletChain`. A wallet asks for it only where the node says at least this
+/// (`get_server_info`): a node of before hangs up at a call it does not know.
+/// 2: `GetWalletSkip`, asked for the same way.
+/// 3: `GetWalletSkip` in the short form, for a wallet that asks for it.
+/// 4: `WalletPlace`.
+pub const RPC_API_REVISION: u16 = 4;
 
 #[derive(Describe, Clone, Copy, Debug, PartialEq, Eq, Hash, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +152,12 @@ pub enum RpcApiOps {
     GetSeqCommitLaneProof = 153,
     /// Get the shielded pool's tree edge as of a chain block
     GetShieldedFrontier = 154,
+    /// Get what a wallet reads of the chain after a block
+    GetWalletChain = 155,
+    /// Get what a wallet needs to pass over the blocks that hold nothing for it
+    GetWalletSkip = 156,
+    /// Keep a wallet's place, or hand out the one kept
+    WalletPlace = 157,
 }
 
 impl RpcApiOps {

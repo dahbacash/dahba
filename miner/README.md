@@ -42,6 +42,16 @@ the miner looks for the plugin beside itself.
 
 It is a workspace of its own, apart from the node's, with its own `Cargo.lock` and `target`.
 
+Nothing of OpenCL is needed to build it. The plugin looks for the system's OpenCL library when it
+runs (`OpenCL.dll` on Windows, `libOpenCL.so.1` on Linux, Apple's framework on a Mac) and says so
+when there is none. That is what lets the Windows and Linux programs be built on another kind of computer.
+
+## The kit
+
+The miner and the bridge are handed out together for Windows x64 and Linux x64, each as one
+download with a README, the bridge's settings and two start scripts: https://dahba.cash/mining.
+A rig runs two programs: the bridge, which has a node inside it, and the miner.
+
 ## Run
 
 Start the node and the bridge as in `DESIGN.md` ("Mining"), without the bridge's own processor

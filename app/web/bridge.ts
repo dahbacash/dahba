@@ -3,6 +3,7 @@
  * only ever gets what the screens show.
  */
 
+import { DATABASE, STORE, WALLET } from "./files";
 import { autoLockMinutes } from "./lock-time";
 import { OVERVIEW, SET_TEST_NETWORK, type Target, pickTestNetwork, target as pickedTarget, withNetwork } from "./network";
 
@@ -26,6 +27,9 @@ function target(): Target {
 }
 
 const running = target();
+
+/** What the first screen asks */
+const STATUS = "status";
 
 const waiting = new Map<number, Waiting>();
 const listeners = new Map<string, Set<(payload: unknown) => void>>();
@@ -59,6 +63,35 @@ const ready = new Promise<void>((resolve, reject) => {
 // Whoever asks first hears of a failed start; nothing is thrown at nobody
 ready.catch(() => undefined);
 
+// The engine is five megabytes and takes a second to arrive on a fast line, several on a phone.
+// The first screen asks one thing, whether this browser has a wallet, and for a newcomer the page
+// can say no by itself: it looks whether the wallet file is there. So "Create a new wallet" stands
+// at once, and the engine arrives while it is read. Anything else, and anything unsure, waits for
+// the engine as before.
+let started = false;
+ready.then(() => void (started = true)).catch(() => undefined);
+const noWallet = new Promise<boolean>((resolve) => {
+  try {
+    const opening = indexedDB.open(DATABASE, 1);
+    // Whichever of the page and the worker opens the database first makes the store
+    opening.onupgradeneeded = () => opening.result.createObjectStore(STORE);
+    opening.onerror = () => resolve(false);
+    opening.onsuccess = () => {
+      const db = opening.result;
+      try {
+        const asked = db.transaction(STORE, "readonly").objectStore(STORE).getKey(WALLET);
+        asked.onsuccess = () => resolve(asked.result === undefined);
+        asked.onerror = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+      db.close();
+    };
+  } catch {
+    resolve(false);
+  }
+});
+
 worker.postMessage({ type: "start", ...running, threads, cores: navigator.hardwareConcurrency || 1, keep: autoLockMinutes() });
 
 // The wallet stays open for a time without use (./lock): a press or a key is use
@@ -84,6 +117,9 @@ export async function call<T>(command: string, args?: Record<string, unknown>): 
     pickTestNetwork(Boolean(args?.on));
     location.reload();
     return new Promise<T>(() => undefined);
+  }
+  if (command === STATUS && !started && (await noWallet) && !started) {
+    return { has_wallet: false, unlocked: false, has_password: true } as T;
   }
   await ready;
   const answer = await new Promise<T>((resolve, reject) => {

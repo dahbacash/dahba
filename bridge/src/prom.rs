@@ -364,18 +364,26 @@ fn try_read_static_file(url_path: &str) -> Option<(String, Vec<u8>)> {
         return Some((rel, f.contents().to_vec()));
     }
 
+    // The disk fallback is for a debug build only: a release build would carry the path of the
+    // folder it was built in, which names the computer and the person who built it.
+    #[cfg(not(debug_assertions))]
+    return None;
+
     // The disk fallback is restricted to files beneath the canonicalized
     // static root, so a symlinked asset inside the static tree cannot make
     // the read escape it either.
-    let static_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static");
-    let file_path = static_root.join(&rel);
-    let canonical_root = std::fs::canonicalize(&static_root).ok()?;
-    let canonical_file = std::fs::canonicalize(&file_path).ok()?;
-    if !canonical_file.starts_with(&canonical_root) {
-        return None;
+    #[cfg(debug_assertions)]
+    {
+        let static_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static");
+        let file_path = static_root.join(&rel);
+        let canonical_root = std::fs::canonicalize(&static_root).ok()?;
+        let canonical_file = std::fs::canonicalize(&file_path).ok()?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return None;
+        }
+        let bytes = std::fs::read(&canonical_file).ok()?;
+        Some((rel, bytes))
     }
-    let bytes = std::fs::read(&canonical_file).ok()?;
-    Some((rel, bytes))
 }
 
 async fn write_response(

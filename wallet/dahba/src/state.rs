@@ -1,19 +1,20 @@
 //! What the wallet knows from the chain, and how one more chain block changes it.
 
 use dahba_shielded::{
-    encoding::decode,
     orchard::{
         self,
         note::{ExtractedNoteCommitment, RandomSeed, Rho},
         value::NoteValue,
     },
     pool_version,
-    reward::reward_note,
+    reward::{reward_address, reward_note},
+    scan,
 };
 use kaspa_consensus_core::{
-    shielded::{crosses_reward_anchor_interval, is_shielded_reward, payload_bundles},
+    shielded::{ShieldedPayload, crosses_reward_anchor_interval, is_shielded_reward, payload_bundles},
     subnets::{SUBNETWORK_ID_COINBASE, SUBNETWORK_ID_SHIELDED, SUBNETWORK_ID_SHIELDED_POOLS},
     tx::{ScriptPublicKey, TransactionId, TransactionOutpoint},
+    wallet_skip::{ShortAction, ShortPayment, WalletSkipTree},
 };
 use kaspa_hashes::Hash;
 use kaspa_rpc_core::{RpcOptionalHeader, RpcOptionalTransaction};
@@ -22,12 +23,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     ops::{Deref, DerefMut},
+    sync::Mutex,
 };
 
 use crate::{
     keys::{HashBasedKey, KeyPath, Keys},
     tokens::{Moved, Owners, Tokens},
-    tree::NoteTree,
+    tree::{NoteTree, Parents},
 };
 
 /// How many mining rewards the history keeps. A wallet that mines gets one with every block it finds.
@@ -47,6 +49,59 @@ pub struct Utxo {
     pub daa_score: u64,
     pub is_coinbase: bool,
     pub path: KeyPath,
+}
+
+/// The mined coins a wallet only counts: for each, the nullifier that spending it reveals, its
+/// place in the tree and its amount.
+///
+/// Every block pays its miner a coin of its own, ten a second on the whole network, and a wallet
+/// that keeps each as a note with its path keeps some 350 bytes for it and twice that in memory.
+/// A browser holds a few hundred thousand of those and then no more.
+/// So past a number of notes (`Rewards::awake_at_most`, which the app sets) a reward of the
+/// wallet's is no note: it is counted here. It is part of the balance, it leaves the balance
+/// when the chain shows its nullifier, and it cannot be paid from this wallet as it is, which
+/// keeps no path for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dormant {
+    pieces: HashMap<[u8; 32], (u64, u64)>,
+    total: u64,
+}
+
+impl Dormant {
+    pub fn len(&self) -> usize {
+        self.pieces.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    /// What they are worth together
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// What the one with this nullifier is worth, if it is here
+    pub fn value_of(&self, nullifier: &[u8; 32]) -> Option<u64> {
+        self.pieces.get(nullifier).map(|(_, value)| *value)
+    }
+
+    pub fn nullifiers(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.pieces.keys()
+    }
+
+    fn add(&mut self, nullifier: [u8; 32], position: u64, value: u64) {
+        if self.pieces.insert(nullifier, (position, value)).is_none() {
+            self.total = self.total.saturating_add(value);
+        }
+    }
+
+    /// Takes out the one that was spent, and returns what it was worth
+    fn spend(&mut self, nullifier: &[u8; 32]) -> Option<u64> {
+        let (_, value) = self.pieces.remove(nullifier)?;
+        self.total = self.total.saturating_sub(value);
+        Some(value)
+    }
 }
 
 /// A shielded note this wallet can spend, in plain serializable parts
@@ -295,6 +350,8 @@ pub struct State {
     /// What the wallet knows of tokens (see [`Tokens`]). It came after `payments`, which wallets
     /// already save, so it stays after it.
     pub tokens: Added<Tokens>,
+    /// The mined coins the wallet only counts (see [`Dormant`]). It came after `tokens`.
+    pub dormant: Added<Dormant>,
 }
 
 impl State {
@@ -378,40 +435,231 @@ impl State {
     }
 }
 
-/// A block reward as the wallet needs it: its note, and whether the note is the wallet's
-type Reward = Option<(orchard::Note, bool, [u8; 32])>;
+/// A block reward as the wallet needs it: its note, the nullifier of a note that is the wallet's,
+/// and the note's commitment. The nullifier is made here and not while the block is applied: it
+/// takes several times as long as everything else a reward costs there, and a wallet that mines
+/// owns a reward in a great many blocks.
+///
+/// For a reward that is the wallet's: the note and its nullifier. For any reward: the commitment.
+type Reward = Option<(Option<(orchard::Note, [u8; 32])>, [u8; 32])>;
 
 /// The rewards of coinbase transactions, by transaction and output. Making a reward's note takes
 /// most of a millisecond and every block pays one, so the wallet makes those of a stretch of chain
 /// ahead of applying it, on all cores.
+///
+/// And with them what the stretch's leaves make of the tree's inner nodes ([`Rewards::with_tree`]):
+/// the other thing that every block costs.
+///
+/// Where the stretch is one the wallet passes over what holds nothing for it
+/// (`kaspa_consensus_core::wallet_skip`), its private payments are read ahead as well
+/// ([`Rewards::with_payments`]), and the blocks of which the wallet adds no leaf are told apart
+/// ([`Rewards::pass`]).
 #[derive(Default)]
-pub(crate) struct Rewards(HashMap<(TransactionId, u32), Reward>);
+pub(crate) struct Rewards {
+    made: HashMap<(TransactionId, u32), Reward>,
+    parents: Parents,
+    /// The private payments that were read ahead, by transaction
+    paid: HashMap<TransactionId, Paid>,
+    /// The tree after a chain block that adds no leaf of the wallet's, as the node gave it
+    passed: HashMap<Hash, WalletSkipTree>,
+    /// How many notes the wallet keeps before a reward of its own is only counted (see
+    /// [`Dormant`]). `None`: every reward is kept as a note.
+    pub(crate) awake_at_most: Option<usize>,
+    /// The nullifiers of the private payments that were applied with these rewards, where the
+    /// wallet asked for them (`Wallet::keep_spends`)
+    pub(crate) spent: Option<Mutex<Vec<[u8; 32]>>>,
+}
+
+/// A private payment as the wallet reads it: what it spends, the leaves it adds to the tree, and
+/// which of those are notes of the wallet's
+pub(crate) struct Paid {
+    /// What the coin's pool lost to it
+    left_pool: i64,
+    nullifiers: Vec<[u8; 32]>,
+    commitments: Vec<[u8; 32]>,
+    /// The outputs that are notes of the wallet's, by action: the note and the address it was sent to
+    own: HashMap<usize, (orchard::Note, orchard::Address)>,
+}
+
+/// How many outputs are held against the wallet's keys at a time. They share work, and a batch
+/// goes to one core: small enough that every core gets some of a stretch's.
+const READ_AT_A_TIME: usize = 64;
+
+impl Paid {
+    /// What finds the notes of these actions. `None` for bytes consensus would not have taken.
+    fn outputs(actions: &[ShortAction]) -> Option<Vec<scan::Output>> {
+        actions.iter().map(|action| scan::output(action.nullifier, action.commitment, action.ephemeral_key, action.note)).collect()
+    }
+
+    fn new(
+        left_pool: i64,
+        actions: &[ShortAction],
+        read: impl IntoIterator<Item = Option<(orchard::Note, orchard::Address)>>,
+    ) -> Self {
+        Self {
+            left_pool,
+            nullifiers: actions.iter().map(|action| *action.nullifier).collect(),
+            commitments: actions.iter().map(|action| *action.commitment).collect(),
+            own: read.into_iter().enumerate().filter_map(|(action, read)| Some((action, read?))).collect(),
+        }
+    }
+
+    /// A payment as a transaction carries it
+    fn of_whole(payload: &ShieldedPayload, keys: &Keys) -> Option<Self> {
+        let actions: Vec<ShortAction> = ShortAction::of_whole(payload.actions()).collect();
+        let read = scan::read(&keys.incoming_viewing_keys(), &Self::outputs(&actions)?);
+        Some(Self::new(payload.value_balance(), &actions, read))
+    }
+}
 
 fn reward(transaction_id: TransactionId, index: u32, script: &[u8], amount: u64, keys: &Keys) -> Reward {
     // Consensus pays no reward it cannot make a note of
     let note = reward_note(transaction_id, index, script, amount)?;
-    Some((note, keys.owns(&note.recipient()), ExtractedNoteCommitment::from(note.commitment()).to_bytes()))
+    let own = keys.owns(&note.recipient()).then(|| (note, note.nullifier(&keys.viewing_key).to_bytes()));
+    Some((own, ExtractedNoteCommitment::from(note.commitment()).to_bytes()))
+}
+
+/// The same for a reward whose commitment the node gave (see `kaspa_consensus_core::wallet_chain`).
+/// The commitment is most of what a reward costs to make, and for a reward that is somebody
+/// else's it is all the wallet needs. Whether a reward is the wallet's it tells by the address,
+/// and one that is, it makes itself all the same: what the node gave has to be what it finds.
+/// `Err` where it is not: the node is not to be believed, and the wallet reads without its help.
+fn reward_given(
+    transaction_id: TransactionId,
+    index: u32,
+    script: &[u8],
+    amount: u64,
+    keys: &Keys,
+    leaf: [u8; 32],
+) -> Result<Reward, ()> {
+    if !reward_address(script).is_some_and(|address| keys.owns(&address)) {
+        return Ok(Some((None, leaf)));
+    }
+    match reward(transaction_id, index, script, amount, keys) {
+        Some((own, commitment)) if commitment == leaf => Ok(Some((own, commitment))),
+        _ => Err(()),
+    }
+}
+
+/// The block reward outputs of a stretch of transactions: coinbase transaction, output, script, amount
+fn reward_outputs<'a>(
+    transactions: impl Iterator<Item = &'a RpcOptionalTransaction>,
+) -> Vec<(TransactionId, u32, &'a ScriptPublicKey, u64)> {
+    transactions
+        .filter(|transaction| transaction.subnetwork_id == Some(SUBNETWORK_ID_COINBASE))
+        .filter_map(|transaction| Some((transaction.verbose_data.as_ref()?.transaction_id?, &transaction.outputs)))
+        .flat_map(|(id, outputs)| outputs.iter().enumerate().map(move |(index, output)| (id, index, output)))
+        .filter_map(|(id, index, output)| Some((id, u32::try_from(index).ok()?, output.script_public_key.as_ref()?, output.value?)))
+        .filter(|(_, _, script_public_key, _)| is_shielded_reward(script_public_key))
+        .collect()
 }
 
 impl Rewards {
     pub(crate) fn of<'a>(transactions: impl Iterator<Item = &'a RpcOptionalTransaction>, keys: &Keys) -> Self {
-        let outputs: Vec<_> = transactions
-            .filter(|transaction| transaction.subnetwork_id == Some(SUBNETWORK_ID_COINBASE))
-            .filter_map(|transaction| Some((transaction.verbose_data.as_ref()?.transaction_id?, &transaction.outputs)))
-            .flat_map(|(id, outputs)| outputs.iter().enumerate().map(move |(index, output)| (id, index, output)))
-            .filter_map(|(id, index, output)| {
-                Some((id, u32::try_from(index).ok()?, output.script_public_key.as_ref()?, output.value?))
-            })
-            .filter(|(_, _, script_public_key, _)| is_shielded_reward(script_public_key))
+        let made = reward_outputs(transactions)
+            .par_iter()
+            .map(|&(id, index, script_public_key, amount)| ((id, index), reward(id, index, script_public_key.script(), amount, keys)))
             .collect();
-        Self(
-            outputs
-                .par_iter()
-                .map(|&(id, index, script_public_key, amount)| {
-                    ((id, index), reward(id, index, script_public_key.script(), amount, keys))
-                })
-                .collect(),
-        )
+        Self { made, ..Default::default() }
+    }
+
+    /// Makes ahead, on all cores, the inner nodes that the leaves of `transactions` (the stretch
+    /// these rewards are of, in the order it is applied) add to `tree`: a leaf for every reward,
+    /// and for every output of a private transaction.
+    pub(crate) fn with_tree<'a>(mut self, tree: &NoteTree, transactions: impl Iterator<Item = &'a RpcOptionalTransaction>) -> Self {
+        let mut leaves = vec![];
+        for transaction in transactions {
+            let (Some(id), Some(subnetwork_id)) = (transaction.verbose_data.as_ref().and_then(|data| data.transaction_id), transaction.subnetwork_id)
+            else {
+                break;
+            };
+            if subnetwork_id == SUBNETWORK_ID_COINBASE {
+                let outputs = (0u32..).zip(&transaction.outputs);
+                leaves.extend(outputs.filter_map(|(index, _)| Some(self.made.get(&(id, index))?.as_ref()?.1)));
+            } else if let Some(payload) = transaction.payload.as_ref() {
+                let bundles = payload_bundles(&subnetwork_id, payload).unwrap_or_default();
+                if let Some(bundle) = bundles.iter().find(|bundle| bundle.is_coin()) {
+                    leaves.extend(bundle.payload.commitments().copied());
+                }
+            }
+        }
+        self.parents = tree.parents_of(&leaves);
+        self
+    }
+
+    /// The same where the node gave the rewards' commitments, by coinbase transaction and output.
+    /// A reward it gave none for is made as ever. `None` where a commitment it gave for a reward
+    /// of this wallet is not the reward's.
+    pub(crate) fn of_given<'a>(
+        transactions: impl Iterator<Item = &'a RpcOptionalTransaction>,
+        keys: &Keys,
+        leaves: &HashMap<(TransactionId, u32), [u8; 32]>,
+    ) -> Option<Self> {
+        reward_outputs(transactions)
+            .par_iter()
+            .map(|&(id, index, script_public_key, amount)| {
+                let made = match leaves.get(&(id, index)) {
+                    Some(leaf) => reward_given(id, index, script_public_key.script(), amount, keys, *leaf).ok()?,
+                    None => reward(id, index, script_public_key.script(), amount, keys),
+                };
+                Some(((id, index), made))
+            })
+            .collect::<Option<HashMap<_, _>>>()
+            .map(|made| Self { made, ..Default::default() })
+    }
+
+    /// Reads ahead, on all cores, the private payments of `transactions`, which a node gave in
+    /// the short form (`kaspa_consensus_core::wallet_skip::ShortPayment`): every one of them is
+    /// held against the wallet's keys, which is nearly all that a payment costs the wallet.
+    /// `None` where one of them is no such payment.
+    pub(crate) fn with_payments<'a>(
+        mut self,
+        transactions: impl Iterator<Item = &'a RpcOptionalTransaction>,
+        keys: &Keys,
+    ) -> Option<Self> {
+        let payments: Vec<(TransactionId, ShortPayment)> = transactions
+            .filter(|transaction| transaction.subnetwork_id == Some(SUBNETWORK_ID_SHIELDED))
+            .map(|transaction| {
+                let id = transaction.verbose_data.as_ref()?.transaction_id?;
+                Some((id, ShortPayment::parse(transaction.payload.as_ref()?)?))
+            })
+            .collect::<Option<_>>()?;
+        // The outputs of them all, one after the other
+        let actions: Vec<ShortAction> = payments.iter().flat_map(|(_, payment)| payment.actions()).collect();
+        let outputs = Paid::outputs(&actions)?;
+        let keys = keys.incoming_viewing_keys();
+        let read: Vec<Vec<_>> = outputs.par_chunks(READ_AT_A_TIME).map(|outputs| scan::read(&keys, outputs)).collect();
+        let mut read = read.into_iter().flatten();
+        let mut actions = actions.as_slice();
+        for (id, payment) in payments {
+            let (own, rest) = actions.split_at(payment.actions().len());
+            self.paid.insert(id, Paid::new(payment.value_balance(), own, read.by_ref().take(own.len())));
+            actions = rest;
+        }
+        Some(self)
+    }
+
+    /// Whether a chain block of the stretch adds a leaf that is a note of the wallet's: a reward,
+    /// or an output of a payment that was read ahead
+    pub(crate) fn hold_a_note(&self, transactions: &[RpcOptionalTransaction]) -> bool {
+        transactions.iter().any(|transaction| {
+            // A transaction that moves the pools of tokens was not read ahead: whether a note of
+            // its bundle for the coin's pool is the wallet's is seen when it is applied, with its leaves
+            if transaction.subnetwork_id == Some(SUBNETWORK_ID_SHIELDED_POOLS) {
+                return true;
+            }
+            let Some(id) = transaction.verbose_data.as_ref().and_then(|data| data.transaction_id) else { return true };
+            let rewards =
+                (0u32..).zip(&transaction.outputs).any(|(index, _)| matches!(self.made.get(&(id, index)), Some(Some((Some(_), _)))));
+            rewards || self.paid.get(&id).is_some_and(|paid| !paid.own.is_empty())
+        })
+    }
+
+    /// The wallet adds no leaf of the chain block `hash`: its tree is taken to `after`, the tree
+    /// as the node says that block left it. Only for a block that holds no note of the wallet's
+    /// ([`Self::hold_a_note`]).
+    pub(crate) fn pass(&mut self, hash: Hash, after: WalletSkipTree) {
+        self.passed.insert(hash, after);
     }
 }
 
@@ -441,10 +689,23 @@ impl State {
         let payments_before = self.payments.len();
         let mut took_private_transaction = false;
         let mut token_pools = HashSet::new();
+        // A block of which the wallet adds no leaf: none is a note of its own, and the node gave
+        // the tree after it
+        let after = rewards.passed.get(&hash);
+        let mut leaves = 0u64;
         for transaction in transactions {
-            match self.apply_transaction(transaction, daa_score, time, keys, scripts, owners, rewards, &mut token_pools) {
+            let leaves = after.is_some().then_some(&mut leaves);
+            match self.apply_transaction(transaction, daa_score, time, keys, scripts, owners, rewards, &mut token_pools, leaves) {
                 Some(is_private) => took_private_transaction |= is_private,
                 None => return false,
+            }
+        }
+        if let Some(after) = after {
+            // As many leaves as the block has, or the tree is not this block's
+            if self.tree.size().checked_add(leaves) != Some(after.size)
+                || self.tree.jump(after.size, &after.edge, &after.roots).is_none()
+            {
+                return false;
             }
         }
         // The pool of a token gets an anchor from every chain block in which it took a bundle
@@ -468,6 +729,10 @@ impl State {
     /// Applies one accepted transaction. Returns whether it carries a bundle for the coin's own pool,
     /// or `None` if the node's answer lacks a field. The pools of tokens it carries a bundle for are
     /// added to `token_pools`.
+    ///
+    /// `passed`: the wallet adds no leaf of this block (`Rewards::pass`); the leaves the
+    /// transaction has are counted there instead. `None` then for a transaction with a note of
+    /// the wallet's, whose leaf it has to add.
     #[allow(clippy::too_many_arguments)]
     fn apply_transaction(
         &mut self,
@@ -479,6 +744,7 @@ impl State {
         owners: Option<&Owners>,
         rewards: &Rewards,
         token_pools: &mut HashSet<Hash>,
+        mut passed: Option<&mut u64>,
     ) -> Option<bool> {
         let transaction_id = transaction.verbose_data.as_ref()?.transaction_id?;
         let subnetwork_id = transaction.subnetwork_id?;
@@ -499,18 +765,30 @@ impl State {
             // says. Whoever it is for, its commitment is the next leaf of the tree.
             if is_coinbase && is_shielded_reward(&script_public_key) {
                 let index = u32::try_from(index).ok()?;
-                let reward = match rewards.0.get(&(transaction_id, index)) {
+                let reward = match rewards.made.get(&(transaction_id, index)) {
                     Some(reward) => *reward,
                     None => reward(transaction_id, index, script_public_key.script(), amount, keys),
                 };
                 // No note, no leaf
-                let Some((note, own, commitment)) = reward else { continue };
-                let position = self.tree.append(&commitment, own)?;
-                if own {
-                    let nullifier = note.nullifier(&keys.viewing_key).to_bytes();
-                    let recipient = note.recipient().to_raw_address_bytes().to_vec();
-                    let (rho, rseed) = (note.rho().to_bytes(), *note.rseed().as_bytes());
-                    self.notes.insert(nullifier, OwnedNote { recipient, value: amount, rho, rseed, position, nullifier });
+                let Some((own, commitment)) = reward else { continue };
+                // A wallet with this many notes only counts the next reward of its own: no path is kept for it
+                let counted = own.is_some() && rewards.awake_at_most.is_some_and(|most| self.notes.len() >= most);
+                let position = match passed.as_deref_mut() {
+                    None => self.tree.append_with(&commitment, own.is_some() && !counted, &rewards.parents)?,
+                    Some(passed) => {
+                        *passed = passed.checked_add(1)?;
+                        // A note of the wallet's has a place in the tree
+                        own.is_none().then_some(0)?
+                    }
+                };
+                if let Some((note, nullifier)) = own {
+                    if counted {
+                        self.dormant.add(nullifier, position, amount);
+                    } else {
+                        let recipient = note.recipient().to_raw_address_bytes().to_vec();
+                        let (rho, rseed) = (note.rho().to_bytes(), *note.rseed().as_bytes());
+                        self.notes.insert(nullifier, OwnedNote { recipient, value: amount, rho, rseed, position, nullifier });
+                    }
                     private = private.checked_add_unsigned(amount)?;
                 }
                 continue;
@@ -528,7 +806,7 @@ impl State {
         // The public side of tokens: the holdings this spends and the ones it makes
         let mut moved = Moved::default();
         if let Some(owners) = owners {
-            let paid = self.tokens.apply_public(transaction, transaction_id, daa_score, owners, &mut moved)?;
+            let paid = self.tokens.apply_public(transaction, transaction_id, daa_score, time, owners, &mut moved)?;
             self.paid_receive_index = self.paid_receive_index.max(paid);
         }
 
@@ -536,7 +814,9 @@ impl State {
         // list of a transaction that also moves the pools of tokens. Those hold no coins and their
         // notes are in trees of their own.
         let is_private = subnetwork_id == SUBNETWORK_ID_SHIELDED || subnetwork_id == SUBNETWORK_ID_SHIELDED_POOLS;
-        let bundles = match is_private {
+        // A payment that was read ahead of the stretch: the payload it came in is not looked at again
+        let ahead = rewards.paid.get(&transaction_id);
+        let bundles = match is_private && ahead.is_none() {
             // Consensus only accepts well-formed bundles
             true => payload_bundles(&subnetwork_id, transaction.payload.as_ref()?).ok()?,
             false => Default::default(),
@@ -555,26 +835,35 @@ impl State {
         let mut left_pool = None;
         // How many of its notes are the wallet's
         let mut own_notes = 0usize;
-        if let Some(payload) = coin_bundle.map(|bundle| bundle.payload) {
-            let bundle = decode(&payload).ok()?;
-            left_pool = Some(payload.value_balance());
+        let read = match (ahead, coin_bundle) {
+            (None, Some(bundle)) => Some(Paid::of_whole(&bundle.payload, keys)?),
+            _ => None,
+        };
+        if let Some(paid) = ahead.or(read.as_ref()) {
+            left_pool = Some(paid.left_pool);
 
-            for nullifier in payload.nullifiers() {
+            if let Some(spent) = &rewards.spent {
+                spent.lock().expect("nothing fails with it held").extend(paid.nullifiers.iter().copied());
+            }
+            for nullifier in &paid.nullifiers {
                 if let Some(note) = self.notes.remove(nullifier) {
                     self.tree.forget(note.position);
                     private = private.checked_sub_unsigned(note.value)?;
+                } else if let Some(value) = self.dormant.spend(nullifier) {
+                    private = private.checked_sub_unsigned(value)?;
                 }
             }
 
             // Every output is a leaf, and the wallet's own are kept track of from here on
-            let mut own: HashMap<usize, _> = bundle
-                .decrypt_outputs_with_keys(&keys.incoming_viewing_keys())
-                .into_iter()
-                .map(|(action, _, note, recipient, _)| (action, (note, recipient)))
-                .collect();
-            for (action, commitment) in payload.commitments().enumerate() {
-                let own = own.remove(&action);
-                let position = self.tree.append(commitment, own.is_some())?;
+            for (action, commitment) in paid.commitments.iter().enumerate() {
+                let own = paid.own.get(&action).copied();
+                let position = match passed.as_deref_mut() {
+                    None => self.tree.append_with(commitment, own.is_some(), &rewards.parents)?,
+                    Some(passed) => {
+                        *passed = passed.checked_add(1)?;
+                        own.is_none().then_some(0)?
+                    }
+                };
                 if let Some((note, recipient)) = own {
                     let (value, nullifier) = (note.value().inner(), note.nullifier(&keys.viewing_key).to_bytes());
                     let recipient = recipient.to_raw_address_bytes().to_vec();
@@ -601,7 +890,7 @@ impl State {
             self.payments.push(Payment { transaction_id, time, daa_score, public, private, combining });
         }
         // Whether the coin's pool took a bundle, which is what makes its new tree root an anchor
-        Some(coin_bundle.is_some())
+        Some(ahead.is_some() || coin_bundle.is_some())
     }
 }
 
@@ -636,6 +925,256 @@ mod tests {
             state.trim_history(was_paid);
         }
         state
+    }
+
+    /// Prints what reading a stretch of chain costs a wallet that mined every block of it. A
+    /// measurement, not a test:
+    /// `cargo test --release -p dahba-wallet reading_own_rewards_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, run by name"]
+    fn reading_own_rewards_cost() {
+        use kaspa_consensus_core::{network::NetworkType, shielded::reward_script};
+        use kaspa_rpc_core::{RpcOptionalTransactionOutput, RpcOptionalTransactionVerboseData};
+        const PHRASE: &str = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+        let keys = Keys::from_phrase(PHRASE, NetworkType::Mainnet).unwrap();
+        let mining = keys.mining_key();
+        let count = 3_000u64;
+        let transactions: Vec<RpcOptionalTransaction> = (1..=count)
+            .map(|block| RpcOptionalTransaction {
+                version: None,
+                inputs: vec![],
+                outputs: vec![RpcOptionalTransactionOutput {
+                    value: Some(500_000_000),
+                    script_public_key: Some(reward_script(&mining.fresh_address().to_raw_address_bytes())),
+                    verbose_data: None,
+                    covenant: None,
+                }],
+                lock_time: None,
+                subnetwork_id: Some(SUBNETWORK_ID_COINBASE),
+                gas: None,
+                payload: None,
+                storage_mass: None,
+                verbose_data: Some(RpcOptionalTransactionVerboseData {
+                    transaction_id: Some(Hash::from_u64_word(block)),
+                    hash: None,
+                    compute_mass: None,
+                    block_hash: None,
+                    block_time: None,
+                }),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let rewards = Rewards::of(transactions.iter(), &keys);
+        let ahead = started.elapsed();
+        let mut state = State::default();
+        let started = std::time::Instant::now();
+        for (block, transaction) in (1..=count).zip(&transactions) {
+            let header = RpcOptionalHeader {
+                hash: Some(Hash::from_u64_word(block)),
+                daa_score: Some(block),
+                timestamp: Some(block),
+                blue_score: Some(block),
+                ..Default::default()
+            };
+            assert!(state.apply_block(&header, std::slice::from_ref(transaction), &keys, &Scripts::new(), None, &rewards));
+        }
+        let applied = started.elapsed();
+        assert_eq!(state.notes.len() as u64, count);
+        let per_block = |time: std::time::Duration| time.as_secs_f64() * 1e6 / count as f64;
+        println!(
+            "{count} blocks, every reward the wallet's: {:.0} microseconds a block ahead on all cores, {:.0} one after another; {:.0} blocks a second; {} KB to save",
+            per_block(ahead),
+            per_block(applied),
+            count as f64 / (ahead + applied).as_secs_f64(),
+            bincode::serialize(&state).unwrap().len() / 1024
+        );
+    }
+
+    /// A coinbase transaction that pays one reward to `address`, as the wallet reads it
+    fn coinbase(block: u64, address: &orchard::Address) -> RpcOptionalTransaction {
+        use kaspa_consensus_core::shielded::reward_script;
+        use kaspa_rpc_core::{RpcOptionalTransactionOutput, RpcOptionalTransactionVerboseData};
+        RpcOptionalTransaction {
+            version: None,
+            inputs: vec![],
+            outputs: vec![RpcOptionalTransactionOutput {
+                value: Some(500_000_000),
+                script_public_key: Some(reward_script(&address.to_raw_address_bytes())),
+                verbose_data: None,
+                covenant: None,
+            }],
+            lock_time: None,
+            subnetwork_id: Some(SUBNETWORK_ID_COINBASE),
+            gas: None,
+            payload: None,
+            storage_mass: None,
+            verbose_data: Some(RpcOptionalTransactionVerboseData {
+                transaction_id: Some(Hash::from_u64_word(block)),
+                hash: None,
+                compute_mass: None,
+                block_hash: None,
+                block_time: None,
+            }),
+        }
+    }
+
+    /// The leaves a node gives for the rewards of `transactions` (`get_wallet_chain`)
+    fn leaves_of(transactions: &[RpcOptionalTransaction]) -> HashMap<(TransactionId, u32), [u8; 32]> {
+        transactions
+            .iter()
+            .map(|transaction| {
+                let id = transaction.verbose_data.as_ref().unwrap().transaction_id.unwrap();
+                let output = &transaction.outputs[0];
+                let script = output.script_public_key.as_ref().unwrap().script();
+                ((id, 0), dahba_shielded::reward::reward_commitment(id, 0, script, output.value.unwrap()).unwrap())
+            })
+            .collect()
+    }
+
+    fn read(transactions: &[RpcOptionalTransaction], keys: &Keys, rewards: &Rewards) -> State {
+        let mut state = State::default();
+        for (block, transaction) in (1u64..).zip(transactions) {
+            let header = RpcOptionalHeader {
+                hash: Some(Hash::from_u64_word(block)),
+                daa_score: Some(block),
+                timestamp: Some(block),
+                blue_score: Some(block),
+                ..Default::default()
+            };
+            assert!(state.apply_block(&header, std::slice::from_ref(transaction), keys, &Scripts::new(), None, rewards));
+        }
+        state
+    }
+
+    const ONE: &str = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+    const OTHER: &str = "letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless";
+
+    /// Rewards read with the leaves a node gave end as rewards the wallet made itself: the same
+    /// tree, the same notes. A leaf that is not the reward's is found out: at once for a reward
+    /// of the wallet's own, by the tree for anybody else's.
+    #[test]
+    fn rewards_read_with_the_nodes_leaves() {
+        use kaspa_consensus_core::network::NetworkType;
+        let keys = Keys::from_phrase(ONE, NetworkType::Mainnet).unwrap();
+        let (own, others) = (keys.mining_key(), Keys::from_phrase(OTHER, NetworkType::Mainnet).unwrap().mining_key());
+        let transactions: Vec<RpcOptionalTransaction> =
+            (1..=40u64).map(|block| coinbase(block, &if block % 4 == 0 { own.fresh_address() } else { others.fresh_address() })).collect();
+        let leaves = leaves_of(&transactions);
+
+        let made = read(&transactions, &keys, &Rewards::of(transactions.iter(), &keys));
+        let given = read(&transactions, &keys, &Rewards::of_given(transactions.iter(), &keys, &leaves).unwrap());
+        assert_eq!(made.notes.len(), 10);
+        // And with the tree's inner nodes made ahead: every one the stretch needs, and the same tree
+        let ahead = Rewards::of_given(transactions.iter(), &keys, &leaves).unwrap().with_tree(&NoteTree::default(), transactions.iter());
+        assert_eq!(ahead.parents.len(), 38);
+        assert_eq!(read(&transactions, &keys, &ahead).tree, made.tree);
+        assert_eq!(given.notes.keys().collect::<HashSet<_>>(), made.notes.keys().collect::<HashSet<_>>());
+        assert_eq!((given.tree.size(), given.tree.root()), (made.tree.size(), made.tree.root()));
+        assert_eq!(given.tree.anchored(), made.tree.anchored());
+
+        // A reward the node gave no leaf for is made as ever
+        let some: HashMap<_, _> = leaves.iter().filter(|((id, _), _)| *id != Hash::from_u64_word(4)).map(|(key, leaf)| (*key, *leaf)).collect();
+        let partly = read(&transactions, &keys, &Rewards::of_given(transactions.iter(), &keys, &some).unwrap());
+        assert_eq!(partly.tree.root(), made.tree.root());
+
+        // A wrong leaf for a reward of the wallet's own
+        let mut wrong = leaves.clone();
+        wrong.insert((Hash::from_u64_word(4), 0), leaves[&(Hash::from_u64_word(5), 0)]);
+        assert!(Rewards::of_given(transactions.iter(), &keys, &wrong).is_none());
+
+        // A wrong leaf for somebody else's: read, and the tree is not the chain's
+        let mut wrong = leaves.clone();
+        wrong.insert((Hash::from_u64_word(5), 0), leaves[&(Hash::from_u64_word(6), 0)]);
+        let misled = read(&transactions, &keys, &Rewards::of_given(transactions.iter(), &keys, &wrong).unwrap());
+        assert_eq!(misled.tree.size(), made.tree.size());
+        assert_ne!(misled.tree.root(), made.tree.root());
+    }
+
+    /// A wallet that keeps so many notes only counts the rewards of its own past them: they are
+    /// in what it holds to the coin, they add the same leaves to the tree, no path is kept for
+    /// them, and one that is spent is taken out. What it saves for one is a seventh of a note.
+    #[test]
+    fn rewards_past_the_notes_a_wallet_keeps_are_counted() {
+        use kaspa_consensus_core::network::NetworkType;
+        let keys = Keys::from_phrase(ONE, NetworkType::Mainnet).unwrap();
+        let (own, others) = (keys.mining_key(), Keys::from_phrase(OTHER, NetworkType::Mainnet).unwrap().mining_key());
+        // Three blocks in four are the wallet's
+        let transactions: Vec<RpcOptionalTransaction> =
+            (1..=40u64).map(|block| coinbase(block, &if block % 4 == 0 { others.fresh_address() } else { own.fresh_address() })).collect();
+        let worth = |state: &State| state.notes.values().map(|note| note.value).sum::<u64>() + state.dormant.total();
+
+        let every = read(&transactions, &keys, &Rewards::of(transactions.iter(), &keys));
+        assert_eq!((every.notes.len(), every.dormant.len()), (30, 0));
+        let few = Rewards { awake_at_most: Some(4), ..Rewards::of(transactions.iter(), &keys) };
+        let mut counting = read(&transactions, &keys, &few);
+        assert_eq!((counting.notes.len(), counting.dormant.len()), (4, 26));
+        assert_eq!((worth(&counting), counting.dormant.total()), (worth(&every), 26 * 500_000_000));
+        // The same tree, and what is kept of it is the paths of four notes
+        assert_eq!((counting.tree.size(), counting.tree.root()), (every.tree.size(), every.tree.root()));
+        assert!(counting.tree.kept() < every.tree.kept() / 2, "{} of {} kept", counting.tree.kept(), every.tree.kept());
+        // The first four are the notes, and every other one is counted by the nullifier it has as a note
+        let notes: HashSet<[u8; 32]> = counting.notes.keys().copied().collect();
+        let counted: HashSet<[u8; 32]> = counting.dormant.nullifiers().copied().collect();
+        assert!(notes.is_disjoint(&counted));
+        assert_eq!(notes.union(&counted).copied().collect::<HashSet<_>>(), every.notes.keys().copied().collect::<HashSet<_>>());
+        assert!(notes.iter().all(|nullifier| every.notes[nullifier].position < 6));
+        let one = *counted.iter().next().unwrap();
+        assert_eq!(counting.dormant.value_of(&one), Some(500_000_000));
+
+        // Saved, and read back as it was
+        let saved = bincode::serialize(&counting).unwrap();
+        let back: State = bincode::deserialize(&saved).unwrap();
+        assert_eq!((back.dormant.len(), back.dormant.total(), back.notes.len()), (26, counting.dormant.total(), 4));
+        assert_eq!(*back.dormant, *counting.dormant);
+        // 48 bytes for one, where a note with its path is some 350
+        assert_eq!(bincode::serialize(&*counting.dormant).unwrap().len() / 26, 48);
+        // What a wallet of before saved has none, and is read as ever
+        let before = &bincode::serialize(&every).unwrap();
+        let before: State = bincode::deserialize(&before[..before.len() - 16]).unwrap();
+        assert_eq!((before.notes.len(), before.dormant.len()), (30, 0));
+
+        // One that is spent leaves what the wallet holds, once
+        assert_eq!(counting.dormant.spend(&one), Some(500_000_000));
+        assert_eq!(counting.dormant.spend(&one), None);
+        assert_eq!((counting.dormant.len(), worth(&counting)), (25, worth(&every) - 500_000_000));
+        // And one that is counted twice is counted once
+        counting.dormant.add(one, 7, 500_000_000);
+        counting.dormant.add(one, 7, 500_000_000);
+        assert_eq!(worth(&counting), worth(&every));
+    }
+
+    /// What reading other people's rewards costs, made by the wallet and with the node's leaves:
+    /// `cargo test --release -p dahba-wallet reading_others_rewards_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, run by name"]
+    fn reading_others_rewards_cost() {
+        use kaspa_consensus_core::network::NetworkType;
+        let keys = Keys::from_phrase(ONE, NetworkType::Mainnet).unwrap();
+        let others = Keys::from_phrase(OTHER, NetworkType::Mainnet).unwrap().mining_key();
+        let count = 20_000u64;
+        let transactions: Vec<RpcOptionalTransaction> = (1..=count).map(|block| coinbase(block, &others.fresh_address())).collect();
+        let leaves = leaves_of(&transactions);
+        for given in [false, true] {
+            let started = std::time::Instant::now();
+            let rewards = match given {
+                true => Rewards::of_given(transactions.iter(), &keys, &leaves).unwrap(),
+                false => Rewards::of(transactions.iter(), &keys),
+            };
+            let rewards = rewards.with_tree(&NoteTree::default(), transactions.iter());
+            let ahead = started.elapsed();
+            let started = std::time::Instant::now();
+            let state = read(&transactions, &keys, &rewards);
+            let applied = started.elapsed();
+            assert_eq!(state.tree.size(), count);
+            let per_block = |time: std::time::Duration| time.as_secs_f64() * 1e6 / count as f64;
+            println!(
+                "{count} blocks, no reward the wallet's, leaves {}: {:.1} microseconds a block ahead on all cores, {:.1} one after another; {:.0} blocks a second",
+                if given { "from the node" } else { "made by the wallet" },
+                per_block(ahead),
+                per_block(applied),
+                count as f64 / (ahead + applied).as_secs_f64(),
+            );
+        }
     }
 
     #[test]

@@ -56,12 +56,19 @@ impl P2pService {
         }
     }
 
-    /// Makes the node reach its peers through a proxy or Tor. It then takes no connections from
-    /// outside, whatever its inbound limit says: a peer connecting in would see its address.
+    /// Makes the node reach its peers through a proxy or Tor. It then takes no connections at its
+    /// own address, whatever its inbound limit says: a peer connecting in would see that address.
+    /// With Tor inside the node and an inbound limit above zero it takes them as a Tor onion
+    /// service instead, which shows no address of the machine.
     pub fn with_outbound(mut self, outbound: OutboundChoice) -> Self {
         self.outbound = outbound;
         self
     }
+}
+
+/// An address of this machine alone with a port nothing listens on
+fn free_local_address() -> Option<std::net::SocketAddr> {
+    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).and_then(|listener| listener.local_addr()).ok()
 }
 
 impl AsyncService for P2pService {
@@ -75,10 +82,31 @@ impl AsyncService for P2pService {
         // Prepare a shutdown signal receiver
         let shutdown_signal = self.shutdown.listener.clone();
 
+        // An app starts a node again in the same process when its network is changed: the onion
+        // service of the node before is not this node's
+        kaspa_utils::onion::set_own(None);
+
         let p2p_adaptor = if self.outbound.is_private() {
             // Never fall back to plain connections: a node asked to hide its address either does or does not run
-            let outbound = self.outbound.start().unwrap_or_else(|err| panic!("cannot reach peers through {:?}: {err}", self.outbound));
-            Adaptor::client_only_via(self.flow_context.hub().clone(), self.flow_context.clone(), self.counters.clone(), outbound)
+            // What arrives at the onion service is handed to a server of the node that only this machine reaches
+            let listener = (self.inbound_limit > 0 && self.outbound.runs_tor()).then(free_local_address).flatten();
+            let outbound = self
+                .outbound
+                .start_serving(listener.map(|listener| (self.default_port, listener)))
+                .unwrap_or_else(|err| panic!("cannot reach peers through {:?}: {err}", self.outbound));
+            match listener {
+                Some(listener) => Adaptor::bidirectional_via(
+                    listener.into(),
+                    self.flow_context.hub().clone(),
+                    self.flow_context.clone(),
+                    self.counters.clone(),
+                    outbound,
+                )
+                .unwrap(),
+                None => {
+                    Adaptor::client_only_via(self.flow_context.hub().clone(), self.flow_context.clone(), self.counters.clone(), outbound)
+                }
+            }
         } else if self.inbound_limit == 0 {
             Adaptor::client_only(self.flow_context.hub().clone(), self.flow_context.clone(), self.counters.clone())
         } else {

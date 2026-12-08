@@ -47,9 +47,20 @@ export PATH="$TOOLS/bin:$TOOLCHAIN/bin:$HOME/.cargo/bin:$LLVM:$PATH"
 # The workspace links the whole C runtime in (.cargo/config.toml); Tauri's half-static runtime must
 # stay off or the two fight at link time. A build script that already ran with it on has to run again.
 export STATIC_VCRUNTIME=false
+# Nothing of the computer it is built on goes into the program (app/no-names.sh). Flags given
+# here stand in place of the ones .cargo/config.toml has for this target, so its one is repeated.
+NO_NAMES_SHARED=1
+. $HERE/no-names.sh
+builder_paths ${HERE:h}
+export RUSTFLAGS="$REMAP -C target-feature=+crt-static"
+# With DAHBA_SCREENS_BUILT=1 the screens in dist/ are taken as they are (see app/mac-download.sh)
+SCREENS=()
+[[ -n ${DAHBA_SCREENS_BUILT:-} ]] && SCREENS=(--config '{"build":{"beforeBuildCommand":""}}')
 touch $HERE/src-tauri/build.rs
 cd $HERE
-EXE=$HERE/../target/x86_64-pc-windows-msvc/release/dahba.exe
+# CARGO_TARGET_DIR names another build folder (see app/mac-download.sh)
+BUILT=${CARGO_TARGET_DIR:-$HERE/../target}/x86_64-pc-windows-msvc/release
+EXE=$BUILT/dahba.exe
 
 # With DAHBA_TEST_COPY=<folder>, the copy the window tests drive is built first and left there with
 # the key its updates are signed with (as the Windows run builds it: an older version number, the
@@ -66,16 +77,18 @@ if [[ -n ${DAHBA_TEST_COPY:-} ]]; then
       endpoints: ["http://127.0.0.1:8765/latest.json"],
       dangerousInsecureTransportProtocol: true,
     } } }));' $DAHBA_TEST_COPY
-  env -u AR -u CC -u CXX pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --features e2e --no-bundle --config $DAHBA_TEST_COPY/test.conf.json -- "$@"
+  env -u AR -u CC -u CXX pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --features e2e --no-bundle --config $DAHBA_TEST_COPY/test.conf.json $SCREENS -- "$@"
   strings $EXE | grep -q DAHBA_E2E || { print "the test copy has no test hook"; exit 1; }
+  no_names $EXE
   cp $EXE $DAHBA_TEST_COPY/dahba-test.exe
   touch $HERE/src-tauri/build.rs
 fi
 
-env -u AR -u CC -u CXX pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc -- "$@"
+env -u AR -u CC -u CXX pnpm tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc $SCREENS -- "$@"
 
 if strings $EXE | grep -q DAHBA_E2E; then print "the test hook is in this build"; exit 1; fi
+no_names $EXE
 # Only DLLs that come with Windows may be needed: no Visual C++ package
 NEEDS=$($LLVM/llvm-objdump -p $EXE | sed -n 's/.*DLL Name: //p' | tr 'A-Z' 'a-z' | sort -u)
 if print -r -- "$NEEDS" | grep -qE 'vcruntime|msvcp|ucrtbase|api-ms-win-crt'; then print "the program needs a C runtime DLL:\n$NEEDS"; exit 1; fi
-ls -l $HERE/../target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+ls -l $BUILT/bundle/nsis/*-setup.exe

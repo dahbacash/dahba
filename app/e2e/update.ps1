@@ -21,6 +21,11 @@ $body = Get-Content -Raw (Join-Path $PSScriptRoot "wallet.js")
 $wanted = (Get-Content -Raw "$Offer\latest.json" | ConvertFrom-Json).version
 $installed = "$env:LOCALAPPDATA\Dahba\dahba.exe"
 if (Test-Path $installed) { Write-Output "a copy is installed already: this test wants a machine without one"; exit 1 }
+# The old copy runs from the place an installer puts the app, as on a computer that has the app:
+# the installer then meets the very program it replaces, which is still on its way out
+New-Item -ItemType Directory -Force -Path (Split-Path $installed) | Out-Null
+Copy-Item $Exe $installed
+$Exe = $installed
 
 $server = Start-Process python -ArgumentList @("-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", $Offer) -PassThru -WindowStyle Hidden -RedirectStandardError "$Work\server.log" -RedirectStandardOutput "$Work\server.out"
 Start-Sleep -Seconds 2
@@ -30,7 +35,10 @@ function Fail($why) {
   foreach ($file in $out, "$Work\server.log", "$Work\app.err.txt", "$Work\app.out.txt") {
     if ((Test-Path $file) -and (Get-Item $file).Length -gt 0) { Write-Output "--- $file"; Get-Content $file -Tail 40 }
   }
-  Get-Process dahba -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "running: $($_.Id) $($_.Path)" }
+  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "dahba|installer|setup" } | ForEach-Object { Write-Output "running: $($_.Id) $($_.Name) $($_.Path) window: $($_.MainWindowTitle)" }
+  # What an installer that gave up says is on the screen and nowhere else
+  if ($env:E2E_SHOT) { & (Join-Path $PSScriptRoot "shot.ps1") ($env:E2E_SHOT -replace "\.png$", "-failed.png") }
+  Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "installer|setup" } | Stop-Process -Force -ErrorAction SilentlyContinue
   Get-Process dahba -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
   Forget
@@ -57,14 +65,20 @@ if (Test-Path $out) { Get-Content $out }
 if (-not ((Test-Path $out) -and (Select-String -Path $out -Pattern '^PRESSING' -Quiet))) { Fail "Update now was not pressed" }
 
 # The old copy closes, the installer runs without questions, and the installed copy opens
+function Now { (Get-Date).ToString("HH:mm:ss") }
+Write-Output "$(Now) pressed; old copy is process $($app.Id)"
 $new = $null
 for ($i = 0; $i -lt 300; $i++) {
+  if ($i % 15 -eq 0) {
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "dahba|installer|setup" } | ForEach-Object { Write-Output "$(Now)   $($_.Id) $($_.Name) window: $($_.MainWindowTitle)" }
+  }
   if ($app.HasExited -and (Test-Path $installed)) {
-    $new = Get-Process dahba -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed } | Select-Object -First 1
+    $new = Get-Process dahba -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed -and $_.Id -ne $app.Id } | Select-Object -First 1
     if ($new) { break }
   }
   Start-Sleep -Seconds 1
 }
+Write-Output "$(Now) waited; old copy gone: $($app.HasExited); a new one open: $($null -ne $new)"
 if (-not $app.HasExited) { Fail "the old copy is still running" }
 if (-not (Test-Path $installed)) { Fail "nothing was installed" }
 if (-not $new) { Fail "the installed copy did not open" }
@@ -82,6 +96,25 @@ Get-Content "$Work\server.log" -ErrorAction SilentlyContinue | Select-String "GE
 $written = @(Get-ChildItem -Recurse -File "$Work\data" -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -gt $opened }).Count
 Write-Output "files the installed copy wrote in the old copy's data folder: $written"
 Write-Output "PASS taken: the installed copy is version $version, process $($new.Id), wallet file kept: $(Test-Path "$Work\data\wallet.dahba")"
+
+# An update also gets through over a copy that does not close: the installer waits for it, ends it
+# and opens the app again (src-tauri/windows/hooks.nsh). Started the way the app starts it.
+$setup = Get-ChildItem "$Offer\*-setup.exe" | Select-Object -First 1
+$began = Get-Date
+$again = Start-Process $setup.FullName -ArgumentList "/P", "/R", "/UPDATE" -PassThru
+if (-not $again.WaitForExit(180000)) { Fail "the installer did not finish over a copy that stays open" }
+if ($again.ExitCode -ne 0) { Fail "the installer gave up over a copy that stays open, exit code $($again.ExitCode)" }
+if (-not $new.HasExited) { Fail "the copy that stayed open is still running after the installer" }
+$after = $null
+for ($i = 0; $i -lt 60; $i++) {
+  $after = Get-Process dahba -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed -and $_.Id -ne $new.Id } | Select-Object -First 1
+  if ($after) { break }
+  Start-Sleep -Seconds 1
+}
+if (-not $after) { Fail "the app did not open again after the installer ended the copy that stayed open" }
+Write-Output "PASS over a copy that stays open: the installer took $([int]((Get-Date) - $began).TotalSeconds) s and opened process $($after.Id)"
+$new = $after
+Start-Sleep -Seconds 5
 $new.CloseMainWindow() | Out-Null
 if (-not $new.WaitForExit(30000)) { Stop-Process -Id $new.Id -Force }
 Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue

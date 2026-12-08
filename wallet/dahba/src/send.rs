@@ -76,6 +76,22 @@ pub struct Plan {
 }
 
 /// The standard "no memo" memo of a shielded output
+impl Plan {
+    /// Whether `other` is the same payment out of the same coins and pieces: a transaction built
+    /// from the one is the transaction the other would build
+    pub fn same_as(&self, other: &Plan) -> bool {
+        let same_destination = match (&self.destination, &other.destination) {
+            (Destination::Public(one), Destination::Public(two)) => one == two,
+            (Destination::Private(one), Destination::Private(two)) => one == two,
+            _ => false,
+        };
+        same_destination
+            && (self.source, self.amount, self.fee, self.change) == (other.source, other.amount, other.fee, other.change)
+            && self.utxos.iter().map(|(outpoint, _)| outpoint).eq(other.utxos.iter().map(|(outpoint, _)| outpoint))
+            && self.notes.iter().map(|note| note.nullifier).eq(other.notes.iter().map(|note| note.nullifier))
+    }
+}
+
 pub(crate) fn no_memo() -> [u8; 512] {
     let mut memo = [0; 512];
     memo[0] = 0xf6;
@@ -226,12 +242,19 @@ impl Wallet {
     /// Works out a payment of the wallet to itself that turns up to [`MAX_SPENDS`] pieces of private
     /// funds into one, smallest first. A wallet that mines does this to be able to send more at once.
     pub fn plan_combine(&self, feerate: f64) -> Result<Plan, Error> {
-        let mut notes: Vec<_> = self.spendable_notes().cloned().collect();
+        // A wallet that mines can hold a great many pieces: only the few that are
+        // combined are copied out
+        let mut notes: Vec<&OwnedNote> = self.spendable_notes().collect();
         if notes.len() < 2 {
             return Err(Error::NothingToCombine);
         }
-        notes.sort_by_key(|note| (note.value, note.position));
-        notes.truncate(MAX_SPENDS);
+        let smallest_first = |note: &&OwnedNote| (note.value, note.position);
+        if notes.len() > MAX_SPENDS {
+            notes.select_nth_unstable_by_key(MAX_SPENDS.saturating_sub(1), smallest_first);
+            notes.truncate(MAX_SPENDS);
+        }
+        notes.sort_by_key(smallest_first);
+        let notes: Vec<OwnedNote> = notes.into_iter().cloned().collect();
         let total = notes.iter().fold(0u64, |total, note| total.saturating_add(note.value));
         let destination = Destination::Private(self.keys.private_address());
         let mut plan = Plan { source: Source::Private, destination, amount: total, fee: 0, change: 0, utxos: vec![], notes };

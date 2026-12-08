@@ -7,25 +7,33 @@
 //! Tokens are held by the same phrase, on the same two sides: [`token`] is the rules every token
 //! follows, [`tokens`] what the wallet reads of them from the chain, [`token_send`] their payments.
 
+mod chain_place;
+mod earlier;
 mod keys;
+mod lean;
 pub mod market;
 mod pace;
+mod place;
 mod send;
 mod state;
+mod steps;
 pub mod token;
 mod token_send;
 mod tokens;
 mod tree;
 mod vault;
 
+pub use chain_place::ChainPlaceLeft;
 pub use keys::{HashBasedKey, KeyPath, new_phrase};
 pub use market::{Market, Payout, Terms, Trade};
-pub use pace::Pace;
+pub use pace::{Pace, between_saves, rest_after_combining, rest_after_refusals};
+pub use place::{NoPlace, Place};
 pub use send::{Destination, MAX_SPENDS, MAX_TRANSACTIONS, Plan, Source, Unsealed};
-pub use state::{Activity, Added, Kind, Line, OwnedNote, Payment, State, Utxo};
+pub use state::{Activity, Added, Dormant, Kind, Line, OwnedNote, Payment, State, Utxo};
+pub use steps::{Forecast, TokenStep};
 pub use token_send::{CARRY, MAX_TOKEN_SPENDS, MarketMove, RESERVE_COINS, TokenPlan};
-pub use tokens::{Holding, MarketAt, TokenActivity, TokenBalance, TokenPool, Tokens};
-pub use vault::{OneTimeKey, Vault};
+pub use tokens::{Holding, MarketAt, MarketStep, Noted, TokenActivity, TokenBalance, TokenPool, Tokens};
+pub use vault::Vault;
 
 use dahba_shielded::{address::MiningKey, orchard::circuit::ProvingKey};
 use kaspa_addresses::{Address, Version};
@@ -33,15 +41,20 @@ use kaspa_consensus_core::{
     config::params::Params,
     network::{NetworkId, NetworkType},
     tx::TransactionOutpoint,
+    wallet_skip::{self, WalletSkipEnd, WalletSkipShort, WalletSkipTree},
 };
-use kaspa_rpc_core::{GetVirtualChainFromBlockV2Response, RpcDataVerbosityLevel, RpcError, RpcOptionalTransaction, api::rpc::RpcApi};
+use kaspa_rpc_core::{
+    GetVirtualChainFromBlockV2Response, GetWalletChainResponse, GetWalletSkipResponse, RpcChainBlockAcceptedTransactions, RpcDataVerbosityLevel, RpcError,
+    RpcOptionalTransaction, api::rpc::RpcApi,
+};
 use kaspa_txscript::{extract_script_pub_key_address, pay_to_address_script, pay_to_script_hash_script, quantum::Scheme};
+use earlier::Earlier;
 use keys::Keys;
 use rayon::prelude::*;
 use state::{Rewards, Scripts};
 use std::{
     collections::{HashMap, HashSet},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use thiserror::Error;
@@ -57,6 +70,11 @@ use web_time::Instant;
 const LOOKAHEAD: u32 = 20;
 /// How long funds used by a payment stay set aside while it has not shown up on the chain
 const PENDING_TIMEOUT: Duration = Duration::from_secs(120);
+/// How many nullifiers a wallet keeps at most where it was asked to keep those of every payment
+/// it applies (`Wallet::keep_spends`): 64 MB of them. It is what a wallet restored from its
+/// phrase keeps for the minutes its mined coins are counted, and every private payment the
+/// chain ever took adds to it.
+const SPENDS_AT_MOST: usize = 2_000_000;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -124,12 +142,18 @@ pub enum Error {
     NoMarket,
     #[error("That is too little to trade.")]
     TradeTooSmall,
+    #[error("The pool holds no {0} yet. It gets some when {0} is swapped the other way.")]
+    MarketHoldsNone(String),
     #[error("There are no fees to pay out yet.")]
     NoFeesOwed,
     #[error("The fees are too small to pay out yet.")]
     FeesTooSmall,
     #[error("This wallet does not know the address of the token's creator.")]
     UnknownCreator,
+    #[error("Only the wallet that launched this market can move what is in it.")]
+    NoKeeper,
+    #[error("That note is empty or too long.")]
+    BadNote,
 }
 
 impl From<token::DescriptorError> for Error {
@@ -158,6 +182,22 @@ fn block_is_gone(err: &RpcError) -> bool {
     text.contains("cannot find header") || text.contains("retention root")
 }
 
+/// Whether a node has the chain from its first block `first` on, so that a wallet with no history
+/// reads all of it there. A node that joined through a later block of the chain (a pruning proof),
+/// or that dropped its old blocks, does not: a wallet restored on it would begin at the node's
+/// oldest block and leave private funds of before unseen (`Wallet::start_late`). `None` where the
+/// node does not say (it is busy, or the connection dropped): asked again later.
+///
+/// For an app that has a second node to ask: it reads through that one where its own falls short.
+pub async fn holds_the_chain_from(rpc: &impl RpcApi, first: kaspa_hashes::Hash) -> Option<bool> {
+    // The question a wallet with no history asks first, without what the blocks hold
+    match rpc.get_virtual_chain_from_block(first, false, None).await {
+        Ok(_) => Some(true),
+        Err(err) if block_is_gone(&err) => Some(false),
+        Err(_) => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Balance {
     pub public: u64,
@@ -174,6 +214,58 @@ enum Reserved {
     Note([u8; 32]),
 }
 
+/// How an app hands back the state it wrote down of this wallet a while ago (see
+/// [`Wallet::settled`]). Asked only when the wallet has to step back and has nothing put aside.
+pub type ReadSaved = Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
+/// Why a wallet stepped back in what it had read of the chain
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// A block it had read left the chain
+    BlockLeft,
+    /// The node does not know the block it had read to, or no longer keeps it
+    BlockUnknown,
+    /// A block came with less than all that is in it
+    HalfABlock,
+    /// Its tree was not the chain's
+    Tree,
+    /// It was saved before the wallet looked for tokens
+    Tokens,
+    /// A saved key was not the one the phrase gives
+    Keys,
+    /// It was paid at an address it did not watch yet
+    Address,
+    /// The app asked for it
+    Asked,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::BlockLeft => "a block it had read left the chain",
+            Self::BlockUnknown => "the node does not have the block it had read to",
+            Self::HalfABlock => "a block came with less than all that is in it",
+            Self::Tree => "its tree was not the chain's",
+            Self::Tokens => "it was saved before the wallet looked for tokens",
+            Self::Keys => "a saved key was not the one the phrase gives",
+            Self::Address => "it was paid at an address it did not watch yet",
+            Self::Asked => "the app asked for it",
+        })
+    }
+}
+
+/// A step back in what a wallet had read of the chain: why, the blue score it had read to, and
+/// the one it reads on from. Zero: it reads the chain from its first block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SteppedBack {
+    pub why: Why,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// How many steps back a wallet notes for whoever follows it ([`Wallet::stepped_back`])
+const STEPS_NOTED: usize = 16;
+
 /// See [`Wallet::reward_addresses`]
 pub struct RewardAddresses {
     key: MiningKey,
@@ -184,6 +276,12 @@ impl RewardAddresses {
     /// A private address of the wallet that no block has named yet
     pub fn next(&self) -> Address {
         Address::new(self.network.into(), Version::Shielded, &self.key.fresh_address().to_raw_address_bytes())
+    }
+
+    /// As many such addresses at once. They tell nobody whose they are and show nobody anything,
+    /// unlike the key that makes them: they can be kept where the key must not be.
+    pub fn many(&self, count: usize) -> Vec<Address> {
+        (0..count).into_par_iter().map(|_| self.next()).collect()
     }
 }
 
@@ -201,6 +299,35 @@ pub struct Wallet {
     /// For a wallet made new that has read nothing yet: the node's newest block when its seed
     /// phrase was made (see [`Wallet::made_new`]), and how often the node failed to say where to begin
     made_at: Option<(kaspa_hashes::Hash, u8)>,
+    /// For a wallet made new, for as long as it is open: the block that was newest when its
+    /// phrase was made ([`Self::made_new`]), or the one it began at ([`Self::begin_below`]).
+    /// Nothing under it is this wallet's, so a wallet that has to go back with nothing put aside
+    /// gets past the chain of before once more, in place of reading it from its first block
+    began: Option<kaspa_hashes::Hash>,
+    /// What the wallet knew a little while ago, to go back to when blocks it read leave the chain
+    earlier: Earlier,
+    /// Whether the node is asked the lean way (see [`Lean`])
+    lean: Lean,
+    /// Whether the blocks that hold nothing for the wallet are passed over (see [`Skip`])
+    skip: Skip,
+    /// How many notes the wallet keeps before a reward of its own is only counted (see
+    /// [`Self::keep_awake_at_most`])
+    awake_at_most: Option<usize>,
+    /// The nullifiers of every private payment the wallet has applied since it was asked to
+    /// keep them (see [`Self::keep_spends`])
+    spends: Option<HashSet<[u8; 32]>>,
+    /// What the wallet was told to keep of tokens: payments with a note, and the moves of markets
+    /// (`keep_noted`, `keep_steps`). Said here and not in the state alone: a state that takes the
+    /// place of the one before (a step back when a block left the chain, a reading anew) does not
+    /// carry it, and a keeper that forgot it would never hear of a payout it was asked for.
+    keeps: (bool, bool),
+    /// Reads back the state the app wrote down a while ago, from deep in the chain: what the
+    /// wallet goes back to when it has nothing put aside (see [`Self::go_back_to_saved`])
+    saved: Option<ReadSaved>,
+    /// Whether what `saved` reads back is of no use any more: the app throws it away
+    saved_is_stale: bool,
+    /// The last steps back, oldest first (see [`Self::stepped_back`])
+    stepped: Vec<SteppedBack>,
 }
 
 impl Wallet {
@@ -208,6 +335,17 @@ impl Wallet {
     const CHANGE: KeyPath = KeyPath { change: true, index: 0 };
 
     pub fn new(phrase: &str, network: NetworkType, state: State) -> Result<Self, Error> {
+        Self::open(phrase, network, state, true)
+    }
+
+    /// As [`Self::new`], for a wallet that looks for no tokens, as on the main network. For tests
+    /// of what a wallet does there: they run on test networks, and every one of those has tokens.
+    #[doc(hidden)]
+    pub fn new_without_tokens(phrase: &str, network: NetworkType, state: State) -> Result<Self, Error> {
+        Self::open(phrase, network, state, false)
+    }
+
+    fn open(phrase: &str, network: NetworkType, state: State, tokens: bool) -> Result<Self, Error> {
         let keys = Keys::from_phrase(phrase, network)?;
         // What an earlier session made (see `watch_addresses`)
         for (path, key) in &state.hash_based_keys {
@@ -218,14 +356,42 @@ impl Wallet {
             NetworkType::Testnet => NetworkId::with_suffix(network, 10),
             _ => NetworkId::new(network),
         };
-        let params = Params::from(network_id);
+        let mut params = Params::from(network_id);
+        if !tokens {
+            params.token_pools_activation = kaspa_consensus_core::config::params::ForkActivation::never();
+        }
         let (scripts, owners) = (Scripts::new(), Owners::new());
-        let mut wallet = Self { keys, params, scripts, owners, state, reserved: HashMap::new(), confirmations: 0, made_at: None };
+        let mut wallet = Self {
+            keys,
+            params,
+            scripts,
+            owners,
+            state,
+            reserved: HashMap::new(),
+            confirmations: 0,
+            made_at: None,
+            began: None,
+            earlier: Earlier::default(),
+            lean: Lean::default(),
+            skip: Skip::default(),
+            awake_at_most: None,
+            spends: None,
+            keeps: (false, false),
+            saved: None,
+            saved_is_stale: false,
+            stepped: Vec::new(),
+        };
         wallet.watch_addresses();
         // What was saved before the wallet looked for tokens, on a network that has them: the
         // chain is read again, once. A wallet that began after the first block cannot (see `tokens_on`).
         if wallet.follows_tokens() && !wallet.state.tokens.followed && wallet.state.cursor.is_some() && !wallet.state.partial {
-            wallet.rescan();
+            if wallet.params.token_pools_activation.is_active(wallet.state.daa_score) {
+                wallet.read_anew(Why::Tokens);
+            } else {
+                // The network has no tokens yet where this wallet has read to, so there was none
+                // to miss: it looks for them from here on, and reads nothing twice
+                wallet.state.tokens.followed = true;
+            }
         }
         Ok(wallet)
     }
@@ -256,7 +422,7 @@ impl Wallet {
             self.keys.forget_recalled();
             self.scripts.clear();
             self.owners.clear();
-            self.rescan();
+            self.read_anew(Why::Keys);
             return self.watch_addresses();
         }
         for path in new {
@@ -284,9 +450,21 @@ impl Wallet {
         self.keys.network
     }
 
+    /// The first block of this wallet's chain, where a wallet with no history begins to read
+    /// (see [`holds_the_chain_from`])
+    pub fn first_block(&self) -> kaspa_hashes::Hash {
+        self.params.genesis.hash
+    }
+
     /// The current public address to receive at
     pub fn public_address(&self) -> Address {
         self.keys.public_address(KeyPath { change: false, index: self.state.receive_index })
+    }
+
+    /// The wallet's first public address: the same in every app that holds the phrase, whatever
+    /// address each of them has moved on to
+    pub fn first_public_address(&self) -> Address {
+        self.keys.public_address(KeyPath { change: false, index: 0 })
     }
 
     /// The current public address as the kinds handed out before: the one with a lattice
@@ -368,6 +546,8 @@ impl Wallet {
         for note in self.state.notes.values() {
             balance.private = balance.private.saturating_add(note.value);
         }
+        // The mined coins the wallet only counts: its own, and not to be paid from here
+        balance.private = balance.private.saturating_add(self.state.dormant.total());
         balance.private_spendable = self.spendable_notes().fold(0, |total, note| total.saturating_add(note.value));
         balance
     }
@@ -395,6 +575,9 @@ impl Wallet {
 
     /// Forgets everything read from the chain, so that the next sync reads it again
     fn rescan(&mut self) {
+        // What was put aside was read the same way, and so was what the app wrote down
+        self.earlier.clear();
+        self.saved_is_stale = self.saved.is_some();
         // Which addresses were paid is read again with the rest
         self.state = State {
             receive_index: self.state.receive_index,
@@ -404,6 +587,118 @@ impl Wallet {
         };
     }
 
+    /// Tells the state what the wallet keeps of tokens, before anything is read into it: whatever
+    /// state it is by now
+    fn keep_what_is_kept(&mut self) {
+        let (noted, steps) = self.keeps;
+        self.state.tokens.keeps_noted = noted;
+        self.state.tokens.keeps_steps = steps;
+    }
+
+    /// Goes back to what the wallet knew a little while ago, and reads on from there: for when
+    /// what it knows now holds a block that left the chain, or half of a block. Only where nothing
+    /// was put aside does it read the chain from its first block (see [`Earlier`]). The addresses
+    /// handed out since then stay handed out.
+    fn go_back(&mut self, why: Why) {
+        let from = self.state.blue_score;
+        match self.earlier.back_from(self.state.cursor).or_else(|| self.saved_before()) {
+            Some(earlier) => {
+                self.state = State {
+                    receive_index: self.state.receive_index,
+                    private_index: self.state.private_index,
+                    hash_based_keys: std::mem::take(&mut self.state.hash_based_keys),
+                    ..earlier
+                };
+            }
+            None => {
+                self.rescan();
+                // A wallet made new, whose first block left the chain before anything deeper
+                // was put aside: it is left `BEGIN_UNDER` blocks under the block it was made at,
+                // a second's worth, and on a network with several miners blocks that deep change
+                // places now and then. Nothing of before is this wallet's, so it is taken to where it was made
+                // once more, as when it was new: by then that is far under the newest block.
+                if let Some(began) = self.began {
+                    self.made_at = Some((began, 0));
+                }
+            }
+        }
+        self.note_step(why, from);
+    }
+
+    /// Forgets everything read from the chain (see `rescan`), and notes why
+    fn read_anew(&mut self, why: Why) {
+        let from = self.state.blue_score;
+        self.rescan();
+        self.note_step(why, from);
+    }
+
+    /// Notes a step back from `from` to where the wallet stands now, for whoever follows it
+    fn note_step(&mut self, why: Why, from: u64) {
+        if self.stepped.len() == STEPS_NOTED {
+            self.stepped.remove(0);
+        }
+        self.stepped.push(SteppedBack { why, from, to: self.state.blue_score });
+    }
+
+    /// The state the app wrote down a while ago ([`Self::go_back_to_saved`]), for a wallet that
+    /// has to go back and has nothing put aside: one that has just opened, or one whose every
+    /// state put aside stood on blocks that left the chain. Only a state that stands under where
+    /// the wallet is, on another block than the one it cannot go on from, and that was read the
+    /// way this wallet reads. Anything else is of no use, and the app is told to throw it away.
+    fn saved_before(&mut self) -> Option<State> {
+        let read = self.saved.as_ref()?;
+        let now = &self.state;
+        let fits = |saved: &State| {
+            saved.cursor.is_some()
+                && saved.cursor != now.cursor
+                && saved.blue_score < now.blue_score
+                && saved.tree.size() <= now.tree.size()
+                && saved.partial == now.partial
+                && saved.tokens.followed == now.tokens.followed
+        };
+        let saved = read().and_then(|bytes| bincode::deserialize::<State>(&bytes).ok()).filter(fits);
+        self.saved_is_stale = saved.is_none();
+        saved
+    }
+
+    /// Hands the wallet the way to read back a state the app wrote down of it a while ago
+    /// ([`Self::settled`]), to go back to when it has nothing put aside. Why: what a wallet puts
+    /// aside is in memory, so one that has just opened has nothing, and the first state it puts
+    /// aside stands right under the newest block. When a block it had read left the chain then,
+    /// it read the whole chain again, which is minutes for a wallet that mines. `read` is asked each time anew, so it gives
+    /// whatever the app has written down by then.
+    pub fn go_back_to_saved(&mut self, read: ReadSaved) {
+        self.saved = Some(read);
+        self.saved_is_stale = false;
+    }
+
+    /// A state of this wallet from at least `under` blocks under where it has read to, as the
+    /// bytes a wallet saves, and the blue score it stands at: deep enough to stay in the chain
+    /// when the newest blocks change places. For the app to write down beside what it saves,
+    /// and to hand back through [`Self::go_back_to_saved`] the next time the wallet opens.
+    /// `None` until the wallet has read on that far from a state it put aside.
+    pub fn settled(&self, under: u64) -> Option<(u64, &[u8])> {
+        self.earlier.settled(self.state.blue_score.saturating_sub(under))
+    }
+
+    /// Whether what the app wrote down ([`Self::settled`]) is of no use any more: the wallet has
+    /// read the chain anew, or has taken over another wallet's reading, or found it unfit. The
+    /// app throws it away and says so ([`Self::forget_saved`]), and writes down the next one
+    /// when there is one.
+    pub fn saved_is_stale(&self) -> bool {
+        self.saved_is_stale
+    }
+
+    /// Says that the app has thrown away what it wrote down (see [`Self::saved_is_stale`])
+    pub fn forget_saved(&mut self) {
+        self.saved_is_stale = false;
+    }
+
+    /// The steps back since this was last asked, oldest first: for the app's log
+    pub fn stepped_back(&mut self) -> Vec<SteppedBack> {
+        std::mem::take(&mut self.stepped)
+    }
+
     /// Says that the wallet's seed phrase was made just now, when `newest` was the node's newest
     /// block. Nothing on the chain up to then can be this wallet's, so it does not read it (see
     /// [`Self::begin_where_made`]). Only ever for a phrase the app made itself and has shown to
@@ -411,6 +706,7 @@ impl Wallet {
     pub fn made_new(&mut self, newest: kaspa_hashes::Hash) {
         if self.state.cursor.is_none() {
             self.made_at = Some((newest, 0));
+            self.began = Some(newest);
         }
     }
 
@@ -419,6 +715,26 @@ impl Wallet {
     /// block, which it knows for the first by having read every block before (see `tokens`).
     pub fn begins_where_made(&self) -> bool {
         self.made_at.is_some() && self.state.cursor.is_none() && !self.follows_tokens()
+    }
+
+    /// The block a wallet made new is to begin under ([`Self::made_new`]), for as long as it has
+    /// not begun: an app whose own node is still fetching the chain waits until the node has it
+    pub fn made_at(&self) -> Option<kaspa_hashes::Hash> {
+        self.made_at.filter(|_| self.begins_where_made()).map(|(newest, _)| newest)
+    }
+
+    /// Gives up beginning where the wallet was made: it reads from the first block like any other
+    pub fn read_everything(&mut self) {
+        self.made_at = None;
+    }
+
+    /// [`Self::begin_where_made`] for a node that may not be able to say yet (one that is still
+    /// fetching the chain): a try that fails is not counted, and is made again later
+    pub async fn try_begin_where_made(&mut self, rpc: &impl RpcApi) -> Result<(), Error> {
+        let Some((newest, _)) = self.made_at.filter(|_| self.begins_where_made()) else { return Ok(()) };
+        self.begin_below(rpc, newest).await?;
+        self.made_at = None;
+        Ok(())
     }
 
     /// Begins a wallet made new where the chain was when its phrase was made, in place of the
@@ -466,6 +782,7 @@ impl Wallet {
                     hash_based_keys: std::mem::take(&mut self.state.hash_based_keys),
                     ..Default::default()
                 };
+                self.began = Some(pool.block_hash);
                 return Ok(true);
             }
             block = data.selected_parent_hash;
@@ -569,7 +886,185 @@ impl Wallet {
     pub fn sync_question(&self) -> SyncQuestion {
         // A wallet with no history starts at the first block
         let start = self.state.cursor.unwrap_or(self.params.genesis.hash);
-        SyncQuestion { cursor: self.state.cursor, start, behind: Some(self.confirmations).filter(|blocks| *blocks > 0) }
+        let behind = Some(self.confirmations).filter(|blocks| *blocks > 0);
+        // Passing over what holds nothing for this wallet: not before a wallet made new has begun
+        // where the chain was. One made new on a network with tokens passes over the chain of
+        // before it was made instead, and that question says up to where.
+        let up_to = self.made_at.filter(|_| self.passes_to_where_made()).map(|(newest, _)| newest);
+        let skip = up_to.is_some() || (self.skip.allowed && self.skip.due && self.made_at.is_none());
+        SyncQuestion { cursor: self.state.cursor, start, behind, lean: self.lean.asks(), skip, up_to }
+    }
+
+    /// Whether this wallet, made new on a network with tokens, still has the chain of before it
+    /// was made to get past. It cannot begin where it was made ([`Self::begins_where_made`]): it
+    /// follows every token's market from the market's first block. Nothing in those blocks can be
+    /// its own, a block reward least of all, so it passes over the ones that hold rewards and
+    /// nothing else, whatever the app said of rewards ([`Self::pass_over_rewards`]), and is left
+    /// under the block it was made at. From there it reads block by block. A node that cannot
+    /// answer that way is read block by block from the first.
+    pub fn passes_to_where_made(&self) -> bool {
+        self.made_at.is_some() && self.follows_tokens()
+    }
+
+    /// Says whether a block reward can be this wallet's. Where none can (`true`: its mining key
+    /// was never given out, and what it has read of the chain paid it none), the wallet does not
+    /// read the blocks that hold rewards and nothing else, which is nearly all of them: it asks
+    /// its node for the others and for what takes its tree past the rest (`wallet_skip`). A
+    /// wallet that passes over a reward of its own does not find it until it reads the chain
+    /// again from its first block, so: only ever where the app knows.
+    pub fn pass_over_rewards(&mut self, yes: bool) {
+        self.skip = Skip { allowed: yes, due: yes, passed: self.skip.passed, refused: 0 };
+    }
+
+    /// Whether a node that says this revision of its API answers a wallet that passes over
+    pub fn node_can_pass_over(revision: (u16, u16)) -> bool {
+        revision >= SKIP_SINCE
+    }
+
+    /// Whether this node answers a wallet that passes over (`get_wallet_skip`)
+    pub async fn node_passes_over(rpc: &impl RpcApi) -> bool {
+        rpc.get_server_info().await.is_ok_and(|node| (node.rpc_api_version, node.rpc_api_revision) >= SKIP_SINCE)
+    }
+
+    /// A second wallet of the same phrase, which holds `state`. For the wallet that reads every
+    /// block while this one passes over block rewards: an app cannot know that no reward is this
+    /// phrase's (it may mine in another app), so it shows the payments at once from the wallet
+    /// that passes over, and has a second one look at every reward behind it (see
+    /// [`Self::take_from`]). Both watch the addresses either has handed out.
+    pub fn beside(&self, mut state: State) -> Wallet {
+        state.receive_index = state.receive_index.max(self.state.receive_index);
+        state.private_index = state.private_index.max(self.state.private_index);
+        for (path, key) in &self.state.hash_based_keys {
+            state.hash_based_keys.entry(*path).or_insert_with(|| key.clone());
+        }
+        let mut wallet = Wallet {
+            keys: self.keys.again(),
+            params: self.params.clone(),
+            scripts: self.scripts.clone(),
+            owners: self.owners.clone(),
+            state,
+            reserved: HashMap::new(),
+            confirmations: self.confirmations,
+            made_at: None,
+            began: None,
+            earlier: Earlier::default(),
+            lean: Lean::default(),
+            skip: Skip::default(),
+            awake_at_most: self.awake_at_most,
+            spends: None,
+            keeps: (false, false),
+            saved: None,
+            saved_is_stale: false,
+            stepped: Vec::new(),
+        };
+        wallet.watch_addresses();
+        wallet
+    }
+
+    /// Watches the addresses another wallet of the same phrase has handed out since, and reads
+    /// as far behind the newest block as it does
+    pub fn keep_up_with(&mut self, other: &Wallet) {
+        self.confirmations = other.confirmations;
+        self.state.private_index = self.state.private_index.max(other.state.private_index);
+        if other.state.receive_index > self.state.receive_index {
+            self.state.receive_index = other.state.receive_index;
+            self.watch_addresses();
+        }
+    }
+
+    /// Takes over what a second wallet of the same phrase has read of the chain (see
+    /// [`Self::beside`]): all of it, block rewards too. What this wallet has sent and is not on
+    /// the chain yet stays put aside, and the addresses it has handed out stay handed out.
+    pub fn take_from(&mut self, other: Wallet) {
+        let Wallet { state, earlier, lean, .. } = other;
+        let mut keys = std::mem::take(&mut self.state.hash_based_keys);
+        keys.extend(state.hash_based_keys.iter().map(|(path, key)| (*path, key.clone())));
+        self.state = State {
+            receive_index: state.receive_index.max(self.state.receive_index),
+            private_index: state.private_index.max(self.state.private_index),
+            hash_based_keys: keys,
+            ..state
+        };
+        // What it put aside to go back to, and what it knows of its node, are of this state.
+        // What the app wrote down is of the one before.
+        self.earlier = earlier;
+        self.saved_is_stale = self.saved.is_some();
+        self.lean = lean;
+        self.skip = Skip { passed: self.skip.passed, ..Skip::default() };
+        self.watch_addresses();
+    }
+
+    /// How many leaves of the tree this wallet passed over since it was opened: block rewards of
+    /// others, which it would have read one by one
+    pub fn passed_over(&self) -> u64 {
+        self.skip.passed
+    }
+
+    /// Whether the wallet passes over the blocks that hold rewards and nothing else
+    pub fn passes_over_rewards(&self) -> bool {
+        self.skip.allowed
+    }
+
+    /// Whether the history the wallet holds has a block reward in it
+    pub fn mined(&self) -> bool {
+        self.state.activity.iter().any(|activity| activity.is_coinbase)
+    }
+
+    /// Has the wallet read the chain again from its first block. The addresses it handed out
+    /// stay handed out, and what it sent and is not on the chain yet stays put aside.
+    pub fn read_again(&mut self) {
+        self.read_anew(Why::Asked);
+        self.lean.owe();
+        self.skip = Skip { allowed: self.skip.allowed, due: self.skip.allowed, passed: self.skip.passed, refused: 0 };
+    }
+
+    /// Has the wallet keep at most this many notes before a reward of its own is only counted
+    /// (see `state::Dormant`): what an app sets whose engine cannot hold a note for every block
+    /// a miner found. The notes it has stay notes. `None`, as a wallet starts: every reward is
+    /// a note.
+    pub fn keep_awake_at_most(&mut self, most: Option<usize>) {
+        self.awake_at_most = most;
+    }
+
+    /// How many mined coins the wallet only counts
+    pub fn counted_only(&self) -> usize {
+        self.state.dormant.len()
+    }
+
+    /// Has the wallet keep the nullifier of every private payment it applies from here on
+    /// (`Some`, with the ones it kept before), or stop keeping them (`None`). They are what
+    /// tells a second wallet of the phrase, which reads every block behind this one (see
+    /// [`Self::beside`]), that a coin it has just found was spent further up the chain: this
+    /// wallet has read those blocks already, without knowing the coin. See [`Self::found_beside`].
+    pub fn keep_spends(&mut self, kept: Option<HashSet<[u8; 32]>>) {
+        self.spends = kept;
+    }
+
+    /// The nullifiers kept (see [`Self::keep_spends`])
+    pub fn spends(&self) -> Option<&HashSet<[u8; 32]>> {
+        self.spends.as_ref()
+    }
+
+    /// What `other`, a second wallet of this phrase that reads every block behind this one,
+    /// has found so far that this wallet does not hold and that nothing on the chain has spent
+    /// since: what this wallet's private balance is short of for now. `None` where this wallet
+    /// has not kept the spends ([`Self::keep_spends`]), which is what makes it exact.
+    ///
+    /// Exact once this wallet has read up to the newest block: every payment above where
+    /// `other` has read to is then one this wallet has applied, with its nullifiers kept; what
+    /// was spent below that, `other` has taken out itself. It never says more than the chain
+    /// holds for the phrase, and it only grows as `other` reads on, but for what is spent
+    /// meanwhile.
+    pub fn found_beside(&self, other: &Wallet) -> Option<u64> {
+        let spends = self.spends.as_ref()?;
+        let theirs = &other.state;
+        let found = theirs.notes.values().fold(theirs.dormant.total(), |total, note| total.saturating_add(note.value));
+        let worth = |nullifier: &[u8; 32]| theirs.notes.get(nullifier).map(|note| note.value).or_else(|| theirs.dormant.value_of(nullifier));
+        // What is spent further up, and what this wallet holds itself. No coin is in both: this
+        // wallet takes out what it sees spent.
+        let known = spends.iter().chain(self.state.notes.keys()).chain(self.state.dormant.nullifiers());
+        let not_new = known.filter_map(worth).fold(0u64, |total, value| total.saturating_add(value));
+        Some(found.saturating_sub(not_new))
     }
 
     /// Whether an answer to this question still fits: the wallet has read no further and has not
@@ -578,24 +1073,120 @@ impl Wallet {
         self.state.cursor == question.cursor
     }
 
-    /// Asks the node a step's question
+    /// Whether the wallet asks its node the lean way (see [`Lean`])
+    pub fn asks_lean(&self) -> bool {
+        !matches!(self.lean, Lean::Off { .. })
+    }
+
+    /// Has the wallet ask the general way alone, as it does of a node from before the lean way
+    pub fn ask_the_general_way(&mut self) {
+        self.lean = Lean::Off { again: None };
+    }
+
+    /// Asks the node a step's question: the lean way where the node knows it, which is a third of
+    /// the bytes and spares the wallet most of its work (see `kaspa_consensus_core::wallet_chain`),
+    /// else the general way, which every node knows.
+    ///
+    /// Which of the two a node knows it says itself (`get_server_info`), and a wallet that does
+    /// not know yet asks that first: a node from before the lean way does not answer a call it
+    /// does not know, it hangs up.
     pub async fn sync_ask(rpc: &impl RpcApi, question: &SyncQuestion) -> SyncAnswer {
-        rpc.get_virtual_chain_from_block_v2(question.start, Some(RpcDataVerbosityLevel::Full), question.behind).await
+        if question.skip {
+            // A node of before the call hangs up at it: asked only where the node says it knows it.
+            // A wallet made new is left under the block it was made at: that far below the newest.
+            // Both asked at once, as every question is a trip to the node and back.
+            let (node, behind) = futures::join!(rpc.get_server_info(), Self::behind_of(rpc, question.up_to, question.behind));
+            let knows = node.is_ok_and(|node| (node.rpc_api_version, node.rpc_api_revision) >= SKIP_SINCE);
+            let answer = match (knows, behind) {
+                (true, Some(behind)) => rpc.get_wallet_skip_short(question.start, behind).await.ok(),
+                _ => None,
+            };
+            return SyncAnswer::Skip(answer);
+        }
+        let (lean, mut found) = match question.lean {
+            Some(lean) => (lean, None),
+            None => match rpc.get_server_info().await {
+                Ok(node) => {
+                    let knows = (node.rpc_api_version, node.rpc_api_revision) >= LEAN_SINCE;
+                    (knows, Some(knows))
+                }
+                // Not told: the general way this once, and asked again at the next step
+                Err(_) => (false, None),
+            },
+        };
+        if lean {
+            match rpc.get_wallet_chain(question.start, question.behind).await {
+                Ok(lean) => return SyncAnswer::Lean(Ok(lean)),
+                // The same news either way of asking
+                Err(err) if block_is_gone(&err) => return SyncAnswer::Lean(Err(err)),
+                // Whatever else went wrong, the general way is asked: if that works, it was the lean way
+                Err(_) => found = None,
+            }
+        }
+        let general = rpc.get_virtual_chain_from_block_v2(question.start, Some(RpcDataVerbosityLevel::Full), question.behind).await;
+        if lean && general.is_ok() {
+            found = Some(false);
+        }
+        SyncAnswer::General { found, answer: general }
+    }
+
+    /// How far below the node's newest block a wallet has to be left: `behind`, and for a wallet
+    /// made new no less than takes it under `made`, the block that was newest when its phrase was
+    /// made. `None` where the node cannot say where that block stands.
+    async fn behind_of(rpc: &impl RpcApi, made: Option<kaspa_hashes::Hash>, behind: Option<u64>) -> Option<Option<u64>> {
+        let Some(made) = made else { return Some(behind) };
+        // Calls every node knows
+        let (made, newest) = futures::join!(rpc.get_block(made, false), rpc.get_sink_blue_score());
+        let (made, newest) = (made.ok()?.header.blue_score, newest.ok()?);
+        let under = newest.saturating_sub(made).saturating_add(u64::from(BEGIN_UNDER));
+        Some(Some(under.max(behind.unwrap_or(0))))
     }
 
     /// Applies the node's answer to the question this wallet asked last ([`Self::asks`] tells
     /// whether it still is that wallet). Returns what [`Self::sync_step`] returns.
     pub async fn sync_apply(&mut self, rpc: &impl RpcApi, answer: SyncAnswer) -> Result<(bool, bool), Error> {
+        self.keep_what_is_kept();
         // A wallet with no history starts at the first block, and from there on looks for tokens
         // where the network has them
         if self.state.cursor.is_none() {
             self.state.tokens.followed = self.follows_tokens();
         }
-        let response = match answer {
-            Ok(response) => response,
-            Err(err) if block_is_gone(&err) => {
+        let (removed, read) = match answer {
+            SyncAnswer::Skip(answer) => return Ok(self.pass_over(answer)),
+            SyncAnswer::Lean(Ok(GetWalletChainResponse { removed, blocks, .. })) => match lean::stretch(&blocks) {
+                Some(stretch) => {
+                    self.lean.answered();
+                    (removed, Read::Lean(stretch))
+                }
+                // Not what a node sends: the general way from here on
+                None => {
+                    self.lean = Lean::Off { again: None };
+                    return Ok((false, true));
+                }
+            },
+            SyncAnswer::Lean(Err(err)) => (false, Read::Failed(err)),
+            SyncAnswer::General { found, answer } => {
+                // The node does not know the lean way. It may be another one later (a server is
+                // brought up to date while a wallet stays open): asked again after a while.
+                if found == Some(false) && self.lean.asks() != Some(false) {
+                    self.lean = Lean::Off { again: Some(Instant::now()) };
+                }
+                match answer {
+                    Ok(GetVirtualChainFromBlockV2Response {
+                        removed_chain_block_hashes, chain_block_accepted_transactions, ..
+                    }) => (!removed_chain_block_hashes.is_empty(), Read::General(chain_block_accepted_transactions)),
+                    Err(err) => (false, Read::Failed(err)),
+                }
+            }
+        };
+        let (blocks, leaves) = match read {
+            Read::Lean(lean::Stretch { blocks, leaves }) => (Arc::new(blocks), Some(leaves)),
+            Read::General(blocks) => (blocks, None),
+            Read::Failed(err) if block_is_gone(&err) => {
                 match self.state.cursor {
-                    Some(_) => self.rescan(),
+                    // A block of the newest few that this node never had, or no longer has. What
+                    // was put aside is deeper in the chain, and any node knows that.
+                    Some(_) => self.go_back(Why::BlockUnknown),
                     // ...or, where the node no longer has that one, at the oldest block it has
                     None => self.start_late(rpc).await?,
                 }
@@ -603,20 +1194,20 @@ impl Wallet {
             }
             // Anything else passes (the node is still catching up, the connection dropped), and
             // what the wallet has read stays good
-            Err(err) => return Err(err.into()),
+            Read::Failed(err) => return Err(err.into()),
         };
-        // The chain moved off blocks the wallet already applied. Rare, and reading again is simple and correct.
-        if !response.removed_chain_block_hashes.is_empty() {
-            self.rescan();
+        // The chain moved off blocks the wallet already applied
+        if removed {
+            self.go_back(Why::BlockLeft);
             return Ok((true, true));
         }
-        if response.added_chain_block_hashes.is_empty() {
+        if blocks.is_empty() {
             let now = Instant::now();
             self.reserved.retain(|_, since| now.duration_since(*since) < PENDING_TIMEOUT);
             return Ok((false, false));
         }
         let before = self.state.cursor;
-        let blocks = &response.chain_block_accepted_transactions;
+        let blocks = blocks.as_slice();
         // A payment to an address past the current one: this wallet was restored from its phrase
         // and had handed out more addresses before. It is looked for before the stretch is applied,
         // and the watch moved up to it and further ahead, until the stretch pays nothing past the
@@ -624,27 +1215,321 @@ impl Wallet {
         // been handed out within `LOOKAHEAD` of one that was paid before, which is what was watched
         // all along, and what this stretch pays is found whatever its order.
         self.move_up_to_what_is_paid(blocks.iter().flat_map(|block| block.accepted_transactions.iter()));
-        let rewards = Rewards::of(blocks.iter().flat_map(|block| block.accepted_transactions.iter()), &self.keys);
+        let transactions = || blocks.iter().flat_map(|block| block.accepted_transactions.iter());
+        let rewards = match &leaves {
+            None => Rewards::of(transactions(), &self.keys),
+            Some(leaves) => match Rewards::of_given(transactions(), &self.keys, leaves) {
+                Some(rewards) => rewards,
+                // The node gave a leaf for a reward of this wallet that is not the reward's. Nothing
+                // of this stretch was applied: it is asked for again, the general way.
+                None => {
+                    self.lean = Lean::Off { again: None };
+                    return Ok((false, true));
+                }
+            },
+        };
+        let rewards = self.told(rewards.with_tree(&self.state.tree, transactions()));
         let owners = self.state.tokens.followed.then_some(&self.owners);
         for block in blocks.iter() {
             let (header, transactions) = (&block.chain_block_header, &block.accepted_transactions);
             if !self.state.apply_block(header, transactions, &self.keys, &self.scripts, owners, &rewards) {
-                self.rescan();
+                self.go_back(Why::HalfABlock);
                 return Err(Error::IncompleteNodeAnswer);
             }
         }
         if self.state.cursor == before {
             return Err(Error::IncompleteNodeAnswer);
         }
+        self.keep_spent(&rewards);
         // Paid past the current address after all: a holding of a token names its owner in a way
         // the look ahead of this stretch does not read. Move up to it, watch further ahead, and read
         // again, since the blocks read so far were not searched for the addresses now watched.
         if let Some(index) = self.state.paid_receive_index.filter(|&index| index > self.state.receive_index) {
             self.state.receive_index = index;
             self.watch_addresses();
-            self.rescan();
+            self.read_anew(Why::Address);
         }
+        // What was read with the node's leaves is held against the chain before it is built on
+        if leaves.is_some() {
+            self.lean.read(blocks.len());
+            // Still far behind after a long stretch: the rest may be passed over
+            if blocks.len() >= Lean::LONG {
+                self.skip.due = self.skip.allowed;
+                self.skip.refused = 0;
+            }
+            if self.lean.check_is_due() && !self.tree_is_the_chains(rpc).await {
+                // The node's leaves, or what it gave to pass over them, made a tree that is not the
+                // chain's. No funds are at stake, a payment proven against it would simply be
+                // turned down; the wallet reads again, every leaf its own work.
+                self.lean = Lean::Off { again: None };
+                self.skip = Skip::default();
+                self.read_anew(Why::Tree);
+                return Ok((true, true));
+            }
+        }
+        self.earlier.keep(&self.state);
         Ok((true, true))
+    }
+
+    /// Takes the node's answer to the question that passes over the blocks which hold nothing for
+    /// this wallet (`kaspa_consensus_core::wallet_skip`). Returns what [`Self::sync_step`] returns.
+    ///
+    /// The blocks it names are applied as any block is, and between them the tree is moved on
+    /// with what the node gave. Their payments come in the short form and are held against the
+    /// wallet's keys all at once, on all cores; and of a block that holds no note of the wallet's
+    /// no leaf is added: the tree is moved past it too. All of it or none: an answer that does
+    /// not hold together leaves the wallet as it was, to read on block by block. What the wallet
+    /// ends with is held against the chain's tree once it has read the last stretch
+    /// (`tree_is_the_chains`).
+    fn pass_over(&mut self, answer: Option<GetWalletSkipResponse>) -> (bool, bool) {
+        // Asked once; again only after another long stretch read block by block
+        self.skip.due = false;
+        // A node that does not know the question, or could not answer now: its tree is a moment
+        // behind the chain (it was just started), or another wallet's question has it. That
+        // passes in a second or two and reading block by block takes many, so it is asked
+        // again at once, a few times.
+        let Some(GetWalletSkipResponse { removed, skip }) = answer else {
+            self.skip.refused = self.skip.refused.saturating_add(1);
+            self.skip.due = self.skip.refused <= Skip::ASKS_AGAIN;
+            if !self.skip.due {
+                // A wallet made new reads on block by block as well
+                self.made_at = None;
+            }
+            return (false, true);
+        };
+        self.skip.refused = 0;
+        if removed {
+            self.go_back(Why::BlockLeft);
+            return (true, true);
+        }
+        // An answer that is not taken ends the passing over of a wallet made new: it reads on
+        // block by block from where it is
+        let made = self.made_at.take();
+        let Some(WalletSkipShort { size, steps, end }) = wallet_skip::decode_short(&skip) else { return (false, true) };
+        if size != self.state.tree.size() || (steps.is_empty() && end.is_none()) {
+            return (false, true);
+        }
+        let mut leaves = HashMap::new();
+        let steps: Vec<(WalletSkipTree, WalletSkipTree, u64, RpcChainBlockAcceptedTransactions)> = steps
+            .into_iter()
+            .map(|step| (step.before, step.after, step.blue_score_before, lean::block(step.block, &mut leaves)))
+            .collect();
+        // Addresses handed out before this wallet was restored, found by what was paid to them.
+        // They stay watched whatever becomes of the answer.
+        self.move_up_to_what_is_paid(steps.iter().flat_map(|(_, _, _, block)| block.accepted_transactions.iter()));
+        let transactions = || steps.iter().flat_map(|(_, _, _, block)| block.accepted_transactions.iter());
+        let passed = (|| {
+            let mut rewards = self.told(Rewards::of_given(transactions(), &self.keys, &leaves)?.with_payments(transactions(), &self.keys)?);
+            let mut state = self.state.clone();
+            let mut passed = 0u64;
+            // Tokens are looked for in the blocks the answer names as in any block: every block
+            // that holds a transaction is one of them
+            let owners = state.tokens.followed.then_some(&self.owners);
+            for (tree, after, blue_score_before, block) in steps.iter() {
+                // The leaves of a block are added only where one of them is a note of this wallet
+                if !rewards.hold_a_note(&block.accepted_transactions) {
+                    passed += after.size.saturating_sub(tree.size);
+                    rewards.pass(block.chain_block_header.hash?, after.clone());
+                }
+                passed += tree.size.saturating_sub(state.tree.size());
+                state.tree.jump(tree.size, &tree.edge, &tree.roots)?;
+                // The anchors of the tree go by the step in blue score from the block before
+                state.blue_score = *blue_score_before;
+                state
+                    .apply_block(&block.chain_block_header, &block.accepted_transactions, &self.keys, &self.scripts, owners, &rewards)
+                    .then_some(())?;
+            }
+            if let Some(WalletSkipEnd { hash, blue_score, daa_score, tree }) = &end {
+                passed += tree.size.saturating_sub(state.tree.size());
+                state.tree.jump(tree.size, &tree.edge, &tree.roots)?;
+                state.cursor = Some(*hash);
+                state.blue_score = *blue_score;
+                state.daa_score = *daa_score;
+            }
+            (state.cursor != self.state.cursor).then_some((state, passed, rewards))
+        })();
+        // Nothing of an answer that does not hold together is taken
+        let Some((state, passed, rewards)) = passed else { return (false, true) };
+        self.state = state;
+        self.keep_spent(&rewards);
+        self.skip.passed += passed;
+        // More of it to come where the answer was cut short
+        self.skip.due = end.is_none();
+        // A wallet made new goes on passing over until it is left under where it was made
+        self.made_at = made.filter(|_| end.is_none());
+        self.lean.owe();
+        // Paid past the current address after all, as in `sync_apply`: a holding of a token names
+        // its owner in a way the look ahead does not read. Watched from here on, and passed over
+        // again from the first block, since what was read was not searched for those addresses.
+        if let Some(index) = self.state.paid_receive_index.filter(|&index| index > self.state.receive_index) {
+            self.state.receive_index = index;
+            self.watch_addresses();
+            self.read_anew(Why::Address);
+            self.skip.due = self.skip.allowed;
+            return (true, true);
+        }
+        // Where the answer ends the wallet stands two anchor intervals under the newest block: the
+        // place to go back to when a block it reads from here on leaves the chain
+        match end {
+            Some(_) => self.earlier.keep_now(&self.state),
+            None => self.earlier.keep(&self.state),
+        }
+        (true, true)
+    }
+
+    /// Tells the rewards of a stretch what the wallet wants of the blocks it applies with them:
+    /// from how many notes on a reward of its own is only counted, and whether the nullifiers of
+    /// the payments are kept
+    fn told(&self, mut rewards: Rewards) -> Rewards {
+        rewards.awake_at_most = self.awake_at_most;
+        rewards.spent = self.spends.is_some().then(Default::default);
+        rewards
+    }
+
+    /// Keeps the nullifiers of the payments of a stretch that was applied (see [`Self::keep_spends`]).
+    /// Past [`SPENDS_AT_MOST`] none are kept any more: whoever asked is told so by [`Self::spends`].
+    fn keep_spent(&mut self, rewards: &Rewards) {
+        let (Some(spends), Some(spent)) = (self.spends.as_mut(), rewards.spent.as_ref()) else { return };
+        spends.extend(spent.lock().expect("nothing fails with it held").drain(..));
+        if spends.len() > SPENDS_AT_MOST {
+            self.spends = None;
+        }
+    }
+
+    /// Whether the note commitment tree the wallet has at the block it has read to is the one the
+    /// chain has there, which every block header commits to and any node can be asked for
+    /// (`get_shielded_frontier`). True as well where the node cannot say for that block (it keeps
+    /// the tree's edge for the last day and a half of blocks): the question then stays due.
+    async fn tree_is_the_chains(&mut self, rpc: &impl RpcApi) -> bool {
+        let Some(same) = self.tree_is_the_chains_now(rpc).await else { return true };
+        self.lean.checked();
+        same
+    }
+
+    /// Whether the note commitment tree the wallet has at the block it has read to is the one
+    /// the chain has there. `None` where the node cannot say for that block, or the wallet has
+    /// read nothing. For who has to know before it hands the tree on: the program that leaves
+    /// the chain's places, which every wallet made new builds on.
+    pub async fn tree_is_the_chains_now(&self, rpc: &impl RpcApi) -> Option<bool> {
+        let cursor = self.state.cursor?;
+        let pool = rpc.get_shielded_frontier(Some(cursor)).await.ok()?;
+        if pool.block_hash != cursor {
+            return None;
+        }
+        let ours = (self.state.tree.size(), self.state.tree.root());
+        Some(NoteTree::from_frontier(&pool.frontier).is_some_and(|theirs| (theirs.size(), theirs.root()) == ours))
+    }
+}
+
+/// What a step of catching up read, whichever way it asked
+enum Read {
+    Lean(lean::Stretch),
+    General(Arc<Vec<RpcChainBlockAcceptedTransactions>>),
+    Failed(RpcError),
+}
+
+/// Whether the wallet asks its node the lean way, and when it last held what it read that way
+/// against the chain.
+///
+/// The lean way takes the leaves of other people's rewards from the node. A node that gave wrong
+/// ones would leave the wallet with a tree that is not the chain's. So the wallet compares its tree
+/// with the chain's: when it has caught up after a long stretch, and now and then while it follows.
+#[derive(Default)]
+enum Lean {
+    /// Not known yet whether the node knows the lean way: it is asked (`sync_ask`)
+    #[default]
+    Unknown,
+    /// Asked the lean way. `owed`: a long stretch was read since the last comparison.
+    On { checked: Option<Instant>, owed: bool, last: usize },
+    /// The general way. `again`: since when, where it is because the node does not know the lean
+    /// way; the node is asked again what it knows after [`Self::AGAIN`]. `None` where the node gave
+    /// something that did not hold: the general way for as long as this wallet is open.
+    Off { again: Option<Instant> },
+}
+
+/// The node's API version and revision from which it knows the lean way (`RPC_API_REVISION`)
+const LEAN_SINCE: (u16, u16) = (1, 1);
+/// The same for the question that passes over the blocks which hold nothing for a wallet
+/// in the short form, which is the one this wallet reads
+const SKIP_SINCE: (u16, u16) = (1, 3);
+
+/// Whether the wallet passes over the blocks that hold block rewards and nothing else
+/// (`kaspa_consensus_core::wallet_skip`)
+#[derive(Clone, Copy, Default)]
+struct Skip {
+    /// No block reward can be this wallet's, the app said ([`Wallet::pass_over_rewards`])
+    allowed: bool,
+    /// The next question is that one: the first of a wallet that was opened, and the one after a
+    /// long stretch read block by block
+    due: bool,
+    /// How many leaves of the tree were passed over since the wallet was opened
+    passed: u64,
+    /// How many times in a row the node gave no answer to the question
+    refused: u8,
+}
+
+impl Skip {
+    /// How many times a node that gave no answer is asked again before the wallet reads on
+    /// block by block
+    const ASKS_AGAIN: u8 = 3;
+}
+
+impl Lean {
+    /// A stretch of this many blocks or more is one of a wallet still catching up
+    const LONG: usize = 500;
+    /// How often a wallet that follows the chain compares
+    const EVERY: Duration = Duration::from_secs(20);
+
+    /// After how long a node that did not know the lean way is asked again what it knows
+    const AGAIN: Duration = Duration::from_secs(600);
+
+    /// Whether the next question is asked the lean way. `None`: what the node knows is asked first.
+    fn asks(&self) -> Option<bool> {
+        match self {
+            Self::Unknown => None,
+            Self::On { .. } => Some(true),
+            Self::Off { again: Some(since) } if since.elapsed() >= Self::AGAIN => None,
+            Self::Off { .. } => Some(false),
+        }
+    }
+
+    /// The node answered the lean way
+    fn answered(&mut self) {
+        if matches!(self, Self::Unknown | Self::Off { again: Some(_) }) {
+            *self = Self::On { checked: None, owed: true, last: 0 };
+        }
+    }
+
+    /// A stretch of `blocks` was read the lean way
+    fn read(&mut self, blocks: usize) {
+        let (checked, owed) = match self {
+            Self::On { checked, owed, .. } => (*checked, *owed),
+            _ => (None, true),
+        };
+        *self = Self::On { checked, owed: owed || blocks >= Self::LONG, last: blocks };
+    }
+
+    /// Whether the tree is to be compared now: once the wallet has caught up after reading a long
+    /// stretch (the first short one after it), and every so often
+    fn check_is_due(&self) -> bool {
+        match self {
+            Self::On { checked, owed, last } => (*owed && *last < Self::LONG) || checked.is_none_or(|at| at.elapsed() >= Self::EVERY),
+            _ => false,
+        }
+    }
+
+    /// The tree was moved on by what the node gave: it is compared once the wallet has caught up
+    fn owe(&mut self) {
+        if let Self::On { checked, last, .. } = self {
+            *self = Self::On { checked: *checked, owed: true, last: *last };
+        }
+    }
+
+    /// The tree was compared just now
+    fn checked(&mut self) {
+        if let Self::On { last, .. } = self {
+            *self = Self::On { checked: Some(Instant::now()), owed: false, last: *last };
+        }
     }
 }
 
@@ -661,10 +1546,26 @@ pub struct SyncQuestion {
     cursor: Option<kaspa_hashes::Hash>,
     start: kaspa_hashes::Hash,
     behind: Option<u64>,
+    /// Whether it is asked the lean way. `None`: the node is asked first whether it knows it.
+    lean: Option<bool>,
+    /// Whether it asks for what lets the wallet pass over the blocks that hold nothing for it
+    skip: bool,
+    /// For a wallet made new that passes over the chain of before: the block it was made at,
+    /// under which the answer has to leave it
+    up_to: Option<kaspa_hashes::Hash>,
 }
 
 /// The node's answer to a [`SyncQuestion`]
-pub type SyncAnswer = Result<GetVirtualChainFromBlockV2Response, RpcError>;
+pub enum SyncAnswer {
+    /// To the question that passes over what holds nothing for the wallet. `None` from a node
+    /// that does not know it, or could not answer.
+    Skip(Option<GetWalletSkipResponse>),
+    /// To the lean way of asking
+    Lean(Result<GetWalletChainResponse, RpcError>),
+    /// To the general way. `found`: what the asking found out about the node, `Some(false)` that
+    /// it does not know the lean way.
+    General { found: Option<bool>, answer: Result<GetVirtualChainFromBlockV2Response, RpcError> },
+}
 
 /// The key private payments are proven with. Building it takes a few seconds, once per run.
 pub(crate) fn proving_key() -> &'static ProvingKey {
@@ -705,6 +1606,33 @@ mod tests {
     use kaspa_rpc_core::RpcOptionalTransactionOutput;
 
     const PHRASE: &str = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+
+    /// A node that gives no answer to the question that passes over (its tree is a moment
+    /// behind, or busy) is asked again at once, a few times, before the wallet reads on block by
+    /// block; and an answer starts the count over
+    #[test]
+    fn a_node_that_gave_no_answer_is_asked_again() {
+        let mut wallet = Wallet::new_without_tokens(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        assert!(!wallet.sync_question().skip);
+        wallet.pass_over_rewards(true);
+        for _ in 0..Skip::ASKS_AGAIN {
+            assert!(wallet.sync_question().skip);
+            assert_eq!(wallet.pass_over(None), (false, true));
+        }
+        // Once more, and it reads block by block
+        assert!(wallet.sync_question().skip);
+        assert_eq!(wallet.pass_over(None), (false, true));
+        assert!(!wallet.sync_question().skip);
+        assert!(wallet.passes_over_rewards());
+
+        // An answer in between: nothing to pass over yet, from the first block
+        wallet.pass_over_rewards(true);
+        assert_eq!(wallet.pass_over(None), (false, true));
+        let nothing = wallet_skip::encode_short(&WalletSkipShort::default());
+        assert_eq!(wallet.pass_over(Some(GetWalletSkipResponse { removed: false, skip: nothing })), (false, true));
+        assert!(!wallet.sync_question().skip);
+        assert_eq!(wallet.skip.refused, 0);
+    }
 
     #[test]
     fn only_a_missing_block_makes_the_wallet_read_again() {
@@ -853,6 +1781,97 @@ mod tests {
         assert_eq!(settled.state.receive_index, 0);
     }
 
+    /// Going back is to the newest of what was put aside, with what the wallet handed out since
+    /// kept. With nothing put aside that is of use, it is reading from the first block.
+    /// A wallet made new that has to go back with nothing put aside is taken to where it was made
+    /// once more: it does not read the chain from its first block. With something put aside it
+    /// steps back to that, as any wallet does. A wallet that was not made new reads from the
+    /// first block.
+    #[test]
+    fn a_wallet_made_new_that_must_go_back_is_taken_to_where_it_was_made_again() {
+        let block = |word: u64| Some(kaspa_hashes::Hash::from_u64_word(word));
+        // On a network with tokens the wallet passes over the chain of before it was made
+        let mut wallet = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        assert!(wallet.follows_tokens());
+        wallet.made_new(block(5).unwrap());
+        assert!(wallet.passes_to_where_made());
+        // As the passing over leaves it: under where it was made, with that one state put aside
+        wallet.made_at = None;
+        (wallet.state.cursor, wallet.state.blue_score) = (block(4), 490);
+        wallet.earlier.keep_now(&wallet.state);
+        assert!(!wallet.passes_to_where_made());
+        // The block it stands on left the chain: what was put aside stands on the same block
+        wallet.go_back(Why::BlockLeft);
+        assert_eq!((wallet.state.cursor, wallet.state.blue_score), (None, 0));
+        assert!(wallet.passes_to_where_made(), "it is to read the chain from its first block");
+        let question = wallet.sync_question();
+        assert!(question.skip && question.up_to == block(5));
+        assert_eq!(wallet.stepped_back().len(), 1);
+
+        // Taken there again and read on for a while: what was put aside comes first
+        wallet.made_at = None;
+        (wallet.state.cursor, wallet.state.blue_score) = (block(7), 700);
+        wallet.earlier.keep_now(&wallet.state);
+        (wallet.state.cursor, wallet.state.blue_score) = (block(9), 900);
+        wallet.go_back(Why::BlockUnknown);
+        assert_eq!((wallet.state.cursor, wallet.state.blue_score), (block(7), 700));
+        assert!(!wallet.passes_to_where_made());
+
+        // On a network without tokens it begins under where it was made, and does so again
+        let mut plain = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        plain.params.token_pools_activation = kaspa_consensus_core::config::params::ForkActivation::never();
+        plain.made_new(block(5).unwrap());
+        assert_eq!(plain.made_at(), block(5));
+        plain.made_at = None;
+        (plain.state.cursor, plain.state.blue_score) = (block(4), 490);
+        plain.go_back(Why::BlockLeft);
+        assert!(plain.begins_where_made());
+        assert_eq!(plain.made_at(), block(5));
+
+        // A wallet that read from the first block has nowhere else to begin
+        let mut restored = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        (restored.state.cursor, restored.state.blue_score) = (block(5), 500);
+        restored.go_back(Why::BlockLeft);
+        assert_eq!(restored.state.cursor, None);
+        assert!(!restored.begins_where_made() && !restored.passes_to_where_made());
+    }
+
+    #[test]
+    fn going_back_takes_what_was_put_aside_and_keeps_the_addresses() {
+        let block = |word: u64| Some(kaspa_hashes::Hash::from_u64_word(word));
+        let mut wallet = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        (wallet.state.cursor, wallet.state.blue_score, wallet.state.daa_score) = (block(7), 700, 690);
+        wallet.earlier.keep(&wallet.state);
+        // It reads on, and hands out an address of each kind
+        (wallet.state.cursor, wallet.state.blue_score, wallet.state.daa_score) = (block(9), 900, 890);
+        wallet.earlier.keep(&wallet.state);
+        assert_eq!(wallet.earlier.kept(), [700], "the next is put aside a minute later at the earliest");
+        let public = wallet.next_public_address().unwrap();
+        let private = wallet.next_private_address();
+        let keys = wallet.state.hash_based_keys.clone();
+
+        wallet.go_back(Why::BlockLeft);
+        assert_eq!((wallet.state.cursor, wallet.state.blue_score, wallet.state.daa_score), (block(7), 700, 690));
+        assert_eq!((wallet.public_address(), wallet.private_address()), (public.clone(), private.clone()));
+        assert_eq!(wallet.state.hash_based_keys, keys);
+        // It reads on, and blocks leave the chain once more: back to the same
+        (wallet.state.cursor, wallet.state.blue_score) = (block(8), 800);
+        wallet.go_back(Why::BlockLeft);
+        assert_eq!((wallet.state.cursor, wallet.state.blue_score), (block(7), 700));
+
+        // If it cannot go on from there either, there is only the first block
+        wallet.go_back(Why::BlockLeft);
+        assert_eq!((wallet.state.cursor, wallet.state.blue_score), (None, 0));
+        assert_eq!((wallet.public_address(), wallet.private_address()), (public, private));
+        assert_eq!(wallet.state.hash_based_keys, keys);
+
+        // Reading from the first block throws away what was put aside: it was read the same way
+        (wallet.state.cursor, wallet.state.blue_score) = (block(7), 700);
+        wallet.earlier.keep(&wallet.state);
+        wallet.rescan();
+        assert!(wallet.earlier.kept().is_empty());
+    }
+
     /// Only a wallet that was said to be new, has read nothing, and is on a network without
     /// tokens begins anywhere but at the first block
     #[test]
@@ -860,11 +1879,11 @@ mod tests {
         let newest = kaspa_hashes::Hash::from_u64_word(9);
         let genesis = |wallet: &Wallet| wallet.params.genesis.hash;
         // Restored, or opened again: it reads from the first block
-        let restored = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        let restored = Wallet::new_without_tokens(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
         assert!(!restored.begins_where_made());
         assert_eq!(restored.sync_question().start, genesis(&restored));
         // Made new
-        let mut new = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        let mut new = Wallet::new_without_tokens(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
         new.made_new(newest);
         assert!(new.begins_where_made());
         // Reading the chain again changes nothing while it has not begun
@@ -877,15 +1896,40 @@ mod tests {
         new.rescan();
         assert!(!new.begins_where_made());
         // One that has read already cannot be said to be new
-        let mut read = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        let mut read = Wallet::new_without_tokens(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
         read.state.cursor = Some(newest);
         read.made_new(newest);
         read.rescan();
         assert!(!read.begins_where_made());
-        // Where the network has tokens, every wallet reads from the first block
+        // Where the network has tokens, every wallet reads from the first block. One made new
+        // passes over what holds nothing on the way, up to where it was made, whatever the app
+        // said of rewards.
+        let mut with_tokens = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
+        assert!(!with_tokens.passes_to_where_made() && !with_tokens.sync_question().skip);
+        with_tokens.made_new(newest);
+        assert!(with_tokens.follows_tokens() && !with_tokens.begins_where_made() && with_tokens.passes_to_where_made());
+        let question = with_tokens.sync_question();
+        assert!(question.skip && question.up_to == Some(newest) && question.start == genesis(&with_tokens));
+        // A node that gives no answer is asked a few times, and then read block by block
+        for _ in 0..=Skip::ASKS_AGAIN {
+            assert!(with_tokens.passes_to_where_made());
+            assert_eq!(with_tokens.pass_over(None), (false, true));
+        }
+        assert!(!with_tokens.passes_to_where_made() && !with_tokens.sync_question().skip);
+        // And so is one whose answer does not hold together
         let mut with_tokens = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
         with_tokens.made_new(newest);
-        assert!(with_tokens.follows_tokens() && !with_tokens.begins_where_made());
+        let nothing = GetWalletSkipResponse { removed: false, skip: vec![1, 2, 3] };
+        assert_eq!(with_tokens.pass_over(Some(nothing)), (false, true));
+        assert!(!with_tokens.passes_to_where_made() && !with_tokens.sync_question().skip);
+        // Without tokens it begins where it was made, as before
+        assert!(!new_wallet_without_tokens_passes(newest));
+    }
+
+    fn new_wallet_without_tokens_passes(newest: kaspa_hashes::Hash) -> bool {
+        let mut wallet = Wallet::new_without_tokens(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        wallet.made_new(newest);
+        wallet.passes_to_where_made() || wallet.sync_question().skip
     }
 
     #[test]
@@ -921,6 +1965,32 @@ mod tests {
         }
     }
 
+    /// A keeper's wallet goes on keeping payments with a note and the moves of markets after its
+    /// state was replaced: by a reading anew, and by a state that was put aside and taken up again
+    /// (written down and read back, which leaves both words out).
+    #[test]
+    fn what_a_wallet_keeps_of_tokens_outlasts_a_new_state() {
+        let mut wallet = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
+        wallet.keep_noted();
+        wallet.keep_steps();
+        assert!(wallet.state.tokens.keeps_noted && wallet.state.tokens.keeps_steps);
+        // A block left the chain and nothing was put aside: everything is read anew
+        wallet.go_back(Why::BlockLeft);
+        assert!(!wallet.state.tokens.keeps_noted && !wallet.state.tokens.keeps_steps, "a new state says nothing of it by itself");
+        wallet.keep_what_is_kept();
+        assert!(wallet.state.tokens.keeps_noted && wallet.state.tokens.keeps_steps);
+        // What was put aside comes back as it was written down
+        wallet.state = bincode::deserialize(&bincode::serialize(&wallet.state).unwrap()).unwrap();
+        assert!(!wallet.state.tokens.keeps_noted && !wallet.state.tokens.keeps_steps);
+        wallet.keep_what_is_kept();
+        assert!(wallet.state.tokens.keeps_noted && wallet.state.tokens.keeps_steps);
+        // A wallet that keeps neither is told so as well
+        let mut other = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
+        other.state.tokens.keeps_steps = true;
+        other.keep_what_is_kept();
+        assert!(!other.state.tokens.keeps_noted && !other.state.tokens.keeps_steps);
+    }
+
     /// What a wallet saved before it knew of tokens still opens, and where the network has tokens
     /// the chain is read again for them, once
     #[test]
@@ -943,6 +2013,16 @@ mod tests {
         // And a wallet from before tokens reads what this one saves: it stops where its own fields end
         assert!(saved.starts_with(before_tokens));
 
+        // Where the network gets tokens at a block the wallet has not read to yet, nothing is read
+        // again: it looks for them from where it is
+        let wallet = Wallet::new(PHRASE, NetworkType::Mainnet, old.clone()).unwrap();
+        assert_eq!((wallet.state.cursor, wallet.state.daa_score), (read, 5));
+        assert!(wallet.state.tokens.followed && !wallet.tokens_on());
+        // ...and one that has read past that block reads again
+        let past = kaspa_consensus_core::config::params::TOKEN_POOLS_FROM + 1;
+        let wallet = Wallet::new(PHRASE, NetworkType::Mainnet, State { daa_score: past, ..old.clone() }).unwrap();
+        assert_eq!(wallet.state.cursor, None);
+
         // Where the network has tokens, the old state is read again from the first block
         let wallet = Wallet::new(PHRASE, NetworkType::Simnet, old.clone()).unwrap();
         assert_eq!(wallet.state.cursor, None);
@@ -952,7 +2032,7 @@ mod tests {
         let wallet = Wallet::new(PHRASE, NetworkType::Simnet, now).unwrap();
         assert_eq!(wallet.state.cursor, read);
         assert!(wallet.tokens_on());
-        let wallet = Wallet::new(PHRASE, NetworkType::Mainnet, old.clone()).unwrap();
+        let wallet = Wallet::new_without_tokens(PHRASE, NetworkType::Mainnet, old.clone()).unwrap();
         assert_eq!(wallet.state.cursor, read);
         assert!(!wallet.follows_tokens() && !wallet.tokens_on());
         // A wallet that began after the first block cannot read from it again, and shows no tokens

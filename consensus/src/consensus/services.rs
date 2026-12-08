@@ -129,6 +129,7 @@ impl ConsensusServices {
             params.bps_history(),
             params.public_rewards,
             params.untagged_blocks_activation,
+            params.lower_reward_activation,
         );
 
         let mass_calculator =

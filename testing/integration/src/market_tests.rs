@@ -1,19 +1,22 @@
 //! A token's market against a real node: a launch into a market with the creator's first buy on its
 //! heels, buys and sales from two wallets, two trades built on the same market, and the fees paid
-//! out. Run with `--release`:
-//! `cargo test -p kaspa-testing-integration --release market_through_a_node`
+//! out. And a market launched beside its supply, as a token that stands for dollars kept elsewhere
+//! has: its keeper hands tokens out, and the market sells its coins for them. Run with `--release`:
+//! `cargo test -p kaspa-testing-integration --release through_a_node`
 
 use crate::{
     common::daemon::Daemon,
     shielded_tests::daemons::{args, mine},
     wallet_token_tests::{coins, confirm, pay},
 };
-use dahba_wallet::{CARRY, Error, Market, MarketMove, State, Terms, Wallet, new_phrase};
+use dahba_wallet::token::{TokenState, holding_spk, owner_of, platform_script};
+use dahba_wallet::{CARRY, Destination, Error, Market, MarketMove, Source, State, Terms, Wallet, new_phrase};
 use kaspa_addresses::{Address, Version};
 use kaspa_consensus::params::SIMNET_PARAMS;
 use kaspa_consensus_core::{constants::SOMPI_PER_KASPA, network::NetworkType};
 use kaspa_hashes::Hash;
 use kaspa_rpc_core::api::rpc::RpcApi;
+use kaspa_txscript::extract_script_pub_key_address;
 
 const COIN: u64 = SOMPI_PER_KASPA;
 
@@ -203,4 +206,221 @@ async fn market_through_a_node() {
     assert_eq!(carol.markets(), vec![(id, token, last)]);
     assert_eq!(carol.state.tokens.creators.get(&id), bob.state.tokens.creators.get(&id));
     assert!(carol.state.tokens.creators.contains_key(&id));
+}
+
+/// A token that stands for dollars kept elsewhere, against a real node: its keeper launches it with a
+/// market of coins beside the supply, hands tokens out, and the market sells its coins for them and
+/// buys them back, never under the price it started at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn pool_through_a_node() {
+    kaspa_core::log::try_init_logger("INFO");
+    let mut kaspad = Daemon::new_random_with_args(args(), 10);
+    let client = kaspad.start().await;
+    let blank_address = Address::new(kaspad.network.into(), Version::PubKey, &[0; 32]);
+    const TOKEN: u64 = 1_000_000;
+
+    let mut keeper = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
+    let mut bob = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
+    mine(&client, &[], &keeper.public_address(), 10).await;
+    mine(&client, &[], &bob.public_address(), 10).await;
+    mine(&client, &[], &blank_address, SIMNET_PARAMS.coinbase_maturity() + 5).await;
+    // The keeper keeps the payments that come to it with a note: they say where to pay dollars out
+    keeper.keep_noted();
+    keeper.sync(&client).await.unwrap();
+    bob.sync(&client).await.unwrap();
+    let feerate = client.get_fee_estimate().await.unwrap().priority_bucket.feerate;
+
+    // A billion tokens of 6 decimals to the keeper, and half the keeper's coins in a market that
+    // starts at 100 tokens for all of them
+    let (supply, start) = (1_000_000_000 * TOKEN, 100 * TOKEN);
+    let pool_coins = coins(&keeper) / 2 / COIN * COIN;
+    println!("the keeper has {} coins and puts {} in the market", coins(&keeper) / COIN, pool_coins / COIN);
+    assert!(matches!(keeper.plan_pool_launch("USD Coin", "USDC", 6, supply, pool_coins, 0, feerate), Err(Error::BadMarketTerms)));
+    let launch = pay(&client, &blank_address, &mut keeper, |keeper| {
+        keeper.plan_pool_launch("USD Coin", "USDC", 6, supply, pool_coins, start, feerate)
+    })
+    .await;
+    assert!(launch.is_launch() && launch.market == Some(MarketMove::Launch));
+    assert_eq!((launch.amount, launch.coins), (supply, (CARRY + pool_coins) as i64));
+    let id = launch.token;
+    bob.sync(&client).await.unwrap();
+    let launched = Market::at_launch(&launch.descriptor).unwrap();
+    assert_eq!((launched.tokens, launched.coins, launched.fees), (0, pool_coins, 0));
+    assert_eq!((held(&keeper, id), held(&bob, id)), ((supply, 1), (0, 0)));
+    assert_eq!((market(&keeper, id), market(&bob, id)), (launched, launched));
+    // No tokens are in it, so coins buy nothing there yet, and the wallet says that this is why
+    assert!(matches!(bob.plan_buy(id, COIN, None, feerate), Err(Error::MarketHoldsNone(ticker)) if ticker == "USDC"));
+
+    // Dollars came in elsewhere: the keeper hands Bob 50 tokens
+    let to_bob = Destination::Public(bob.public_address());
+    pay(&client, &blank_address, &mut keeper, |keeper| keeper.plan_token(id, Source::Public, to_bob.clone(), 50 * TOKEN, feerate))
+        .await;
+    bob.sync(&client).await.unwrap();
+    assert_eq!((held(&keeper, id), held(&bob, id)), ((supply - 50 * TOKEN, 1), (50 * TOKEN, 1)));
+
+    // Bob pays 30 of them into the market for coins. The fee is tokens: 1% of the tokens that
+    // trade stays in the market, owed to the platform, and does not trade. So 29.70297 trade beside
+    // the 100 it counts, and that share of its coins is Bob's, with no fee on the coins.
+    let pool = market(&bob, id);
+    assert!(pool.fees_in_tokens());
+    let bought = pay(&client, &blank_address, &mut bob, |bob| bob.plan_sell(id, 30 * TOKEN, None, feerate)).await;
+    let Some(MarketMove::Sell(trade)) = bought.market else { panic!("a sale of tokens") };
+    assert_eq!(trade, pool.sell(30 * TOKEN).unwrap());
+    assert_eq!(bought.coins, -(trade.coins as i64));
+    let traded = trade.next.trading();
+    assert_eq!((trade.fee, traded), (297_030, 30 * TOKEN - 297_030));
+    assert_eq!((trade.fee, trade.next.fees), (pool.fee_on(traded).unwrap(), trade.fee));
+    let moved = pool.coins - trade.next.coins;
+    let share = u128::from(pool_coins) * u128::from(traded) / u128::from(start + traded);
+    assert!(moved.abs_diff(share as u64) <= 1, "{moved} of {pool_coins}");
+    assert_eq!((trade.coins, trade.next.reserve()), (moved, trade.next.coins));
+    assert_eq!((held(&bob, id), market(&bob, id)), ((20 * TOKEN, 1), trade.next));
+    assert_eq!(trade.next.tokens, 30 * TOKEN);
+
+    // He sells a tenth of those coins back: the tokens go onto the holding he has
+    let pool = market(&bob, id);
+    let back = pay(&client, &blank_address, &mut bob, |bob| bob.plan_buy(id, trade.coins / 10, None, feerate)).await;
+    let Some(MarketMove::Buy(sold_back)) = back.market else { panic!("a buy of tokens") };
+    assert_eq!(sold_back, pool.buy(trade.coins / 10).unwrap());
+    // A coin is dearer now than the ones he bought were on average, so a tenth of them is worth
+    // more than a tenth of his 30 tokens, the fee of 1% of the tokens taken off
+    assert!(sold_back.tokens > 3 * TOKEN && sold_back.tokens < 4 * TOKEN, "{}", sold_back.tokens);
+    assert_eq!(sold_back.fee, pool.fee_on(sold_back.tokens + sold_back.fee).unwrap());
+    assert_eq!((sold_back.next.fees, sold_back.next.coins), (pool.fees + sold_back.fee, pool.coins + trade.coins / 10));
+    assert_eq!(held(&bob, id), (20 * TOKEN + sold_back.tokens, 1));
+
+    // And then offers far more coins than the market has tokens for. He pays what the tokens in it
+    // cost and no more, and the market is back at the coins it started with: nobody gets a token
+    // out of it that was not paid in, so its coins never sell under the price they started at.
+    let pool = market(&bob, id);
+    let offer = coins(&bob) / 2;
+    let all = pay(&client, &blank_address, &mut bob, |bob| bob.plan_buy(id, offer, None, feerate)).await;
+    let Some(MarketMove::Buy(emptied)) = all.market else { panic!("a buy of tokens") };
+    assert_eq!((emptied.tokens + emptied.fee, emptied.next.trading()), (pool.trading(), 0));
+    assert!(emptied.coins < offer && all.coins == emptied.coins as i64, "{} of {offer}", emptied.coins);
+    let last = market(&bob, id);
+    assert_eq!(last, emptied.next);
+    // Every trade rounds the market's way, by less than the smallest unit of the token is worth in coins
+    let unit = pool_coins / start;
+    assert!(last.reserve() >= pool_coins && last.reserve() < pool_coins + 3 * unit, "{} of {pool_coins}", last.reserve());
+    // All that is left in it of the token is the fees of the three trades: about 1% of the 30
+    // tokens going in and 1% of them coming out. Bob has the rest.
+    let fees = last.fees;
+    assert_eq!((last.tokens, last.coins), (fees, last.reserve()));
+    assert!(fees > 590_000 && fees < 600_000, "{fees}");
+    assert_eq!(held(&bob, id), (50 * TOKEN - fees, 1));
+    assert!(matches!(bob.plan_buy(id, COIN, None, feerate), Err(Error::MarketHoldsNone(_))));
+
+    // Bob gives 30 tokens back to the keeper, and says in the payment where the dollars go: a note
+    // anyone can read. The keeper's wallet keeps it with what came; Bob's, which is nobody's
+    // keeper, keeps nothing of what stays with him.
+    let to_keeper = keeper.public_address();
+    let note = b"solana:7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+    assert!(matches!(bob.plan_token_noted(id, to_keeper.clone(), TOKEN, &[], feerate), Err(Error::BadNote)));
+    assert!(matches!(bob.plan_token_noted(id, to_keeper.clone(), TOKEN, &[7; 97], feerate), Err(Error::BadNote)));
+    bob.keep_noted();
+    let out =
+        pay(&client, &blank_address, &mut bob, |bob| bob.plan_token_noted(id, to_keeper.clone(), 30 * TOKEN, note, feerate)).await;
+    assert_eq!(out.note(), note);
+    keeper.sync(&client).await.unwrap();
+    assert_eq!((held(&keeper, id).0, held(&bob, id)), (supply - 20 * TOKEN, (20 * TOKEN - fees, 1)));
+    let noted = keeper.noted().to_vec();
+    assert_eq!(noted.len(), 1);
+    assert_eq!((noted[0].token, noted[0].amount, noted[0].note.as_slice()), (id, 30 * TOKEN, &note[..]));
+    assert!(bob.noted().is_empty(), "what stays with the payer is no payment to the payer");
+    // What the keeper paid out itself earlier, with no note, is not on the list; and the list is
+    // the keeper's to shorten once the dollars are paid
+    keeper.forget_noted(noted[0].transaction_id, id);
+    assert!(keeper.noted().is_empty());
+    // The rest goes back with no note
+    let to_keeper = Destination::Public(keeper.public_address());
+    let rest = 20 * TOKEN - fees;
+    pay(&client, &blank_address, &mut bob, |bob| bob.plan_token(id, Source::Public, to_keeper.clone(), rest, feerate)).await;
+    keeper.sync(&client).await.unwrap();
+    assert_eq!((held(&keeper, id).0, held(&bob, id)), (supply - fees, (0, 0)));
+    assert!(keeper.noted().is_empty());
+
+    // The fees of the three trades are all the platform's, in tokens: anyone has them paid out,
+    // and they leave the market as a holding at the platform's address, on a coin of whoever does.
+    // The coins of the market stay as they are.
+    let owed = last.payout().unwrap();
+    assert_eq!((owed.creator, owed.platform), (0, fees));
+    assert_eq!((owed.next.tokens, owed.next.fees, owed.next.coins), (0, 0, last.coins));
+    let paid = pay(&client, &blank_address, &mut bob, |bob| bob.plan_payout(id, None, feerate)).await;
+    assert_eq!(paid.market, Some(MarketMove::Payout(owed)));
+    assert_eq!((paid.coins, paid.amount), (CARRY as i64, 0));
+    // The chain has that holding: the fees, owned by the platform's address
+    let theirs = TokenState::new(fees as i64, owner_of(&platform_script()));
+    let holding = extract_script_pub_key_address(&holding_spk(&theirs, &launch.descriptor.tail()), kaspad.network.into()).unwrap();
+    let at_platform = client.get_utxos_by_addresses(vec![holding]).await.unwrap();
+    assert_eq!(at_platform.len(), 1, "one holding of the fees for the platform");
+    assert_eq!((at_platform[0].utxo_entry.amount, at_platform[0].utxo_entry.covenant_id), (CARRY, Some(id)));
+    keeper.sync(&client).await.unwrap();
+    assert_eq!((market(&keeper, id), market(&bob, id)), (owed.next, owed.next));
+    assert!(matches!(bob.plan_payout(id, None, feerate), Err(Error::NoFeesOwed)));
+
+    // Bob pays 10 tokens in once more, so that the market holds tokens as well as coins
+    let to_bob = Destination::Public(bob.public_address());
+    pay(&client, &blank_address, &mut keeper, |keeper| keeper.plan_token(id, Source::Public, to_bob.clone(), 10 * TOKEN, feerate))
+        .await;
+    bob.sync(&client).await.unwrap();
+    pay(&client, &blank_address, &mut bob, |bob| bob.plan_sell(id, 10 * TOKEN, None, feerate)).await;
+    keeper.sync(&client).await.unwrap();
+    let pool = market(&keeper, id);
+    assert_eq!(pool.tokens, 10 * TOKEN);
+
+    // The keeper takes half the coins and all the tokens that trade out of the market: they were
+    // the keeper's to put in. Nothing is traded, no fee is left, and the fees owed stay owed: they
+    // are tokens in the market that are not the keeper's to take.
+    assert_eq!((pool.fees, pool.trading()), (99_010, 10 * TOKEN - 99_010));
+    assert!(matches!(bob.plan_pool_move(id, -(COIN as i64), 0, None, feerate), Err(Error::NoKeeper)));
+    assert!(matches!(keeper.plan_pool_move(id, 0, 0, None, feerate), Err(Error::ZeroAmount)));
+    assert!(matches!(keeper.plan_pool_move(id, 0, pool.trading() + 1, None, feerate), Err(Error::TradeTooSmall)));
+    // First a take-out that leaves the price where it is: half the tokens that trade, and the
+    // same share of the coins as those are of the tokens the price counts
+    let some = pool.trading() / 2;
+    let level = pay(&client, &blank_address, &mut keeper, |keeper| keeper.plan_pool_level(id, some, None, feerate)).await;
+    let Some(MarketMove::Keeper(shallower)) = level.market else { panic!("a keeper's move") };
+    assert_eq!((shallower.trading(), shallower.fees), (pool.trading() - some, pool.fees));
+    assert_eq!(pool.coins - shallower.coins, pool.coins_beside(some).unwrap());
+    assert!((shallower.price(6) / pool.price(6) - 1.0).abs() < 1e-9);
+    assert!(matches!(keeper.plan_pool_level(id, shallower.trading() + 1, None, feerate), Err(Error::TradeTooSmall)));
+    assert!(matches!(bob.plan_pool_level(id, 1, None, feerate), Err(Error::NoKeeper)));
+    let pool = market(&keeper, id);
+    assert_eq!(pool, shallower);
+    let half = (pool.coins / 2) as i64;
+    let before = (coins(&keeper), held(&keeper, id).0);
+    let taken =
+        pay(&client, &blank_address, &mut keeper, |keeper| keeper.plan_pool_move(id, -half, pool.trading(), None, feerate)).await;
+    let left = Market { tokens: pool.fees, coins: pool.coins - half as u64, ..pool };
+    assert_eq!(taken.market, Some(MarketMove::Keeper(left)));
+    assert_eq!((left.fees, left.trading(), left.reserve()), (pool.fees, 0, pool.coins - half as u64));
+    assert_eq!(taken.coins, CARRY as i64 - half);
+    assert_eq!(coins(&keeper), before.0 + half as u64 - CARRY - taken.fee);
+    assert_eq!(held(&keeper, id).0, before.1 + pool.trading());
+    bob.sync(&client).await.unwrap();
+    assert_eq!((market(&keeper, id), market(&bob, id)), (left, left));
+    // And puts some back
+    let back =
+        pay(&client, &blank_address, &mut keeper, |keeper| keeper.plan_pool_move(id, 1_000 * COIN as i64, 0, None, feerate)).await;
+    let fuller = Market { coins: left.coins + 1_000 * COIN, ..left };
+    assert_eq!(back.market, Some(MarketMove::Keeper(fuller)));
+    // The fees that stayed owed through both moves are paid out like any
+    bob.sync(&client).await.unwrap();
+    let paid = pay(&client, &blank_address, &mut bob, |bob| bob.plan_payout(id, None, feerate)).await;
+    let Some(MarketMove::Payout(owed)) = paid.market else { panic!("a payout") };
+    assert_eq!((owed.platform, owed.next), (pool.fees, Market { tokens: 0, fees: 0, ..fuller }));
+    keeper.sync(&client).await.unwrap();
+
+    // Whoever launched a token into its market is no keeper: the coins in it are the buyers'
+    let terms = Terms { coins: 5 * COIN, virtual_coins: 45 * COIN, ..Terms::standard(0) };
+    let gem = pay(&client, &blank_address, &mut keeper, |keeper| keeper.plan_market_launch("Gem", "GEM", &terms, feerate)).await;
+    assert!(matches!(keeper.plan_pool_move(gem.token, -(COIN as i64), 0, None, feerate), Err(Error::NoKeeper)));
+
+    // A wallet that reads the chain from its first block finds the token and the same market
+    let last = market(&keeper, id);
+    let mut carol = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
+    carol.sync(&client).await.unwrap();
+    assert_eq!(carol.market(id).map(|at| at.2), Some(last));
+    assert_eq!(carol.token(id), Some(&launch.descriptor));
 }

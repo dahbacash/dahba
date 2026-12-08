@@ -29,7 +29,10 @@ const dir = process.env.E2E_DIR ?? mkdtempSync(path.join(tmpdir(), "dahba-ext-e2
 const shots = process.env.E2E_SHOTS ?? path.join(dir, "shots");
 // A build of its own: `dist-ext` may be the one loaded by hand in a browser, with a real wallet in it
 const extension = path.join(dir, "extension");
-const PORTS = { p2p: 46711, grpc: 46710, borsh: 47710, stratum: 45655, prom: 42214 };
+// Two of these at once on one computer (two checkouts, each testing its own change) took each
+// other's node: E2E_PORTS=<number> moves every port of this one up by that much
+const MOVED = Number(process.env.E2E_PORTS ?? 0) || 0;
+const PORTS = Object.fromEntries(Object.entries({ p2p: 46711, grpc: 46710, borsh: 47710, stratum: 45655, prom: 42214 }).map(([name, port]) => [name, port + MOVED]));
 const NODE = `ws://127.0.0.1:${PORTS.borsh}`;
 const PASSWORD = "correct horse battery";
 const POPUP = { width: 380, height: 600 };
@@ -197,8 +200,13 @@ async function balances(page) {
   });
 }
 
+// On a computer that is busy with other work everything comes slowly, a browser's first tab too:
+// E2E_PATIENCE=3 waits three times as long (as web/e2e.mjs does)
+const PATIENCE = Number(process.env.E2E_PATIENCE ?? 1) || 1;
+
 async function until(what, check, timeout = 180_000) {
   const begun = Date.now();
+  timeout *= PATIENCE;
   for (;;) {
     const value = await check();
     if (value) return value;
@@ -312,9 +320,15 @@ try {
   const bobAt = await addresses(bob.tab);
   if (!bobAt.publicAddress.startsWith("dahbadev1q") || !bobAt.privateAddress.startsWith("dahbadev1z")) throw new Error(`addresses: ${JSON.stringify(bobAt)}`);
 
-  await until("alice's rewards all spendable", async () => {
+  // The blocks found for Alice before the miner changed hands are still being read: the wallet
+  // stays some blocks behind the newest while blocks come, and further on a computer that is
+  // busy. What she had is taken once no reward has come for a while, or the rewards read after
+  // would count as money from nowhere (as in the web wallet's test).
+  let most = { total: -1, at: Date.now() };
+  await until("alice's last rewards, all spendable", async () => {
     const now = await balances(popup);
-    return now.private.all > 0 && now.private.all === now.private.spendable;
+    if (now.total > most.total) most = { total: now.total, at: Date.now() };
+    return now.private.all > 0 && now.private.all === now.private.spendable && Date.now() - most.at > 45000;
   });
   const before = await balances(popup);
   await shot(popup, "1-popup-home");
@@ -357,7 +371,7 @@ try {
   });
   const after = await balances(panel);
   const spent = before.total - after.total;
-  // 150 sent, the fees of three payments, and the fees of the combining the wallet does by itself
+  // 150 sent and the fees of three payments (and room for the fees of combining, were it switched on)
   if (!(spent >= 150 && spent < 160)) throw new Error(`alice had ${before.total}, has ${after.total}`);
   log("alice", after);
   await shot(panel, "2-panel-home");
@@ -402,7 +416,7 @@ try {
   await popup.keyboard.type(PASSWORD);
   await popup.keyboard.press("Enter");
   await button(popup, "Send").waitFor({ timeout: 60_000 });
-  // Its coins, less the fees of what the wallet combined by itself while it stood open at Never
+  // Its coins (less the fees of combining, were it switched on while it stood open at Never)
   await until(
     "the reopened wallet to show its coins",
     async () => {
@@ -430,6 +444,40 @@ try {
   times.restore = (Date.now() - restoreBegun) / 1000;
   log("restored", await balances(again.tab), `in ${times.restore.toFixed(1)}s`);
   await shot(again.tab, "6-tab-home");
+
+  // A password that was forgotten. The popup sends to the tab for it (a popup closes at a click
+  // beside it), and there the seed phrase under a new password takes the locked wallet's place.
+  const NEW_PASSWORD = "another password";
+  await place(again.tab, "Settings");
+  await again.tab.locator(".item", { hasText: "Lock wallet" }).getByRole("button", { name: "Lock" }).click();
+  await button(again.tab, "Unlock").waitFor({ timeout: 10_000 });
+  const asks = await open(again, "popup.html", POPUP);
+  const sent = asks.waitForEvent("close", { timeout: 15_000 }).then(() => true, () => false);
+  await button(asks, "Forgot password?").click();
+  if (!(await sent)) throw new Error("the popup stayed open at Forgot password?");
+  if (again.context.pages().filter((page) => page.url().includes("/tab.html")).length !== 1) throw new Error("Forgot password? opened a second wallet tab");
+  await shot(again.tab, "7-forgot");
+  await button(again.tab, "Restore with seed phrase").click();
+  await again.tab.locator("textarea").fill(phrase);
+  for (const field of await again.tab.locator(".secret input").all()) await field.fill(NEW_PASSWORD);
+  await button(again.tab, "Restore wallet").click();
+  await again.tab.locator(".check.missed").waitFor();
+  await again.tab.locator(".check input").check();
+  await button(again.tab, "Restore wallet").click();
+  await button(again.tab, "Send").waitFor({ timeout: 60_000 });
+  await until("the wallet that replaced the locked one to read the chain", async () => (await balances(again.tab)).total === (await balances(popup)).total && (await again.tab.locator(".status").textContent()).trim() !== "Syncing", 600_000);
+  // The password of before opens nothing now
+  await place(again.tab, "Settings");
+  await again.tab.locator(".item", { hasText: "Lock wallet" }).getByRole("button", { name: "Lock" }).click();
+  // Settings has a password field of its own: the one of the locked screen is waited for
+  await button(again.tab, "Unlock").waitFor({ timeout: 10_000 });
+  await again.tab.locator(".secret input").fill(PASSWORD);
+  await button(again.tab, "Unlock").click();
+  await again.tab.getByText("Wrong password.").waitFor();
+  await again.tab.locator(".secret input").fill(NEW_PASSWORD);
+  await button(again.tab, "Unlock").click();
+  await button(again.tab, "Send").waitFor({ timeout: 60_000 });
+  log("a forgotten password: from the popup to the tab, and the seed phrase under a new one brought the coins back");
 
   // Last, what the toolbar button opens. These open a real side panel and a real popup in her browser.
   const start0 = await browserSide(alice);

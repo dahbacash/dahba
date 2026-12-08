@@ -3,9 +3,12 @@
 //! holds them to the script.
 //!
 //! A market holds T tokens and sits on A coins. F of the coins are fees owed, so R = A - F coins trade
-//! against the tokens, and V virtual coins are counted on top: the price of the market is (R + V) / T.
+//! against the tokens. V virtual coins are counted on top of the coins and W virtual tokens on top of
+//! the tokens: the price of the market is (R + V) / (T + W). A token launched into its market has
+//! virtual coins and no virtual tokens; a market launched beside the supply starts with coins and no
+//! tokens, and has virtual tokens.
 //!
-//! - **A trade** moves the market to T' and R' with T' * (R' + V) no less than T * (R + V), and leaves
+//! - **A trade** moves the market to T' and R' with (T' + W) * (R' + V) no less than (T + W) * (R + V), and leaves
 //!   in the market a fee on the coins it moves: |R' - R| times the platform's part and the creator's.
 //!   A buyer pays the fee on top of what trades; a seller gets what trades less the fee.
 //! - **A payout** takes the fees out of the market, to the platform and to whoever launched the token,
@@ -24,10 +27,13 @@ pub struct Market {
     pub tokens: u64,
     /// The coins the market's output sits on, in sompi: the ones that trade and the fees owed
     pub coins: u64,
-    /// Of those coins, the fees owed to the platform and to whoever launched the token
+    /// The fees owed to the platform and to whoever launched the token: of those coins, or, for a
+    /// market launched beside the supply, of those tokens ([`Market::fees_in_tokens`])
     pub fees: u64,
     /// Coins the price counts on top of the ones that trade, in sompi
     pub virtual_coins: u64,
+    /// Tokens the price counts on top of the ones in the market, in the token's smallest unit
+    pub virtual_tokens: u64,
     /// The creator's part of every trade, in hundredths of a percent
     pub creator_fee_bps: u16,
 }
@@ -37,11 +43,14 @@ pub struct Market {
 pub struct Trade {
     /// The market after it
     pub next: Market,
-    /// The tokens the buyer gets, or the seller gives
+    /// The tokens the buyer gets, or the seller gives: the fee taken off or included where the
+    /// fees are in tokens
     pub tokens: u64,
-    /// The coins the buyer pays, fee and all, or the seller gets, the fee taken off, in sompi
+    /// The coins the buyer pays or the seller gets, in sompi: fee and all, or the fee taken off,
+    /// where the fees are in coins
     pub coins: u64,
-    /// The fee the trade leaves in the market, in sompi
+    /// The fee the trade leaves in the market: in sompi, or in the token's smallest unit where the
+    /// fees are in tokens
     pub fee: u64,
 }
 
@@ -50,7 +59,7 @@ pub struct Trade {
 pub struct Payout {
     /// The market after it
     pub next: Market,
-    /// What the platform is paid, in sompi
+    /// What the platform is paid: in sompi, or in the token's smallest unit where the fees are in tokens
     pub platform: u64,
     /// What whoever launched the token is paid, in sompi; nothing where they asked no fee
     pub creator: u64,
@@ -110,15 +119,12 @@ fn mul_div_up(a: u64, b: u64, c: u64) -> Option<u64> {
 }
 
 impl Market {
-    /// The market a token is launched into, for a token that has one
+    /// The market a token is launched with, for a token that has one: the whole supply on the
+    /// launch's coins, or no tokens on the coins of a market launched beside the supply
     pub fn at_launch(descriptor: &Descriptor) -> Option<Self> {
-        descriptor.has_market().then_some(Self {
-            tokens: descriptor.supply,
-            coins: descriptor.launch_coins,
-            fees: 0,
-            virtual_coins: descriptor.virtual_coins,
-            creator_fee_bps: descriptor.creator_fee_bps,
-        })
+        let index = usize::try_from(descriptor.market_output()?).ok()?;
+        let (state, coins) = descriptor.launch_states().get(index).copied()?;
+        Self::read(descriptor, &state, coins)
     }
 
     /// The market that a holding in `state`, sitting on `coins`, is: for the market of a token that has one
@@ -131,9 +137,10 @@ impl Market {
             coins,
             fees: u64::try_from(state.price).ok()?,
             virtual_coins: descriptor.virtual_coins,
+            virtual_tokens: descriptor.virtual_tokens,
             creator_fee_bps: descriptor.creator_fee_bps,
         };
-        (market.fees <= market.coins).then_some(market)
+        (market.fees <= if market.fees_in_tokens() { market.tokens } else { market.coins }).then_some(market)
     }
 
     /// The state of the holding the market is
@@ -141,19 +148,39 @@ impl Market {
         TokenState::market(i64::try_from(self.tokens).unwrap_or(i64::MAX), i64::try_from(self.fees).unwrap_or(i64::MAX))
     }
 
-    /// The coins that trade against the tokens, in sompi
-    pub fn reserve(&self) -> u64 {
-        self.coins.saturating_sub(self.fees)
+    /// Whether the fees the market owes are tokens of it, and its fee is on the tokens a trade
+    /// moves: so it is for a market launched beside the supply, the one that counts virtual tokens.
+    /// Any other market's fees are coins.
+    pub fn fees_in_tokens(&self) -> bool {
+        self.virtual_tokens > 0
     }
 
-    /// What a trade leaves in the market, in hundredths of a percent of the coins it moves
+    /// The coins that trade against the tokens, in sompi
+    pub fn reserve(&self) -> u64 {
+        if self.fees_in_tokens() { self.coins } else { self.coins.saturating_sub(self.fees) }
+    }
+
+    /// The tokens that trade against the coins, in the token's smallest unit
+    pub fn trading(&self) -> u64 {
+        if self.fees_in_tokens() { self.tokens.saturating_sub(self.fees) } else { self.tokens }
+    }
+
+    /// What a trade leaves in the market, in hundredths of a percent of what it moves
     pub fn fee_bps(&self) -> u16 {
         PLATFORM_FEE_BPS.saturating_add(self.creator_fee_bps)
     }
 
-    /// The least fee a trade that moves `coins` may leave in the market
-    pub fn fee_on(&self, coins: u64) -> Option<u64> {
-        mul_div_up(coins, u64::from(self.fee_bps()), 10_000)
+    /// The least fee a trade that moves `amount` may leave in the market: of coins, or of tokens
+    /// where the fees are in tokens
+    pub fn fee_on(&self, amount: u64) -> Option<u64> {
+        mul_div_up(amount, u64::from(self.fee_bps()), 10_000)
+    }
+
+    /// The most of `paid` that can trade and still leave its fee: moved + moved * rate / 10,000,
+    /// rounded up, is no more than what is paid. The rest of what is paid is the fee.
+    fn moved_of(&self, paid: u64) -> Option<u64> {
+        let rate = u128::from(self.fee_bps());
+        u64::try_from(u128::from(paid).checked_mul(10_000)?.checked_div(rate.checked_add(10_000)?)?).ok()
     }
 
     /// What the price of the market stands on: the coins that trade and the virtual ones
@@ -161,90 +188,142 @@ impl Market {
         self.reserve().checked_add(self.virtual_coins)
     }
 
-    /// The fewest tokens the market may hold once `reserve` coins trade in it
+    /// The tokens the price counts: the ones that trade and the virtual ones
+    fn counted(&self) -> Option<u64> {
+        self.trading().checked_add(self.virtual_tokens)
+    }
+
+    /// The fewest tokens that may trade in the market once `reserve` coins trade in it
     pub fn tokens_at(&self, reserve: u64) -> Option<u64> {
-        mul_div_up(self.tokens, self.depth()?, reserve.checked_add(self.virtual_coins)?)
+        // T' + W is no less than the quotient rounded up, and T' is no less than nothing
+        let counted = mul_div_up(self.counted()?, self.depth()?, reserve.checked_add(self.virtual_coins)?)?;
+        Some(counted.saturating_sub(self.virtual_tokens))
     }
 
-    /// The fewest coins that may trade in the market once it holds `tokens`
+    /// The fewest coins that may trade in the market once `tokens` trade in it
     pub fn reserve_at(&self, tokens: u64) -> Option<u64> {
-        // T' * (R' + V) is no less than T * (R + V) exactly where R' + V is no less than their
-        // quotient rounded up. And no fewer than none trade.
-        Some(mul_div_up(self.tokens, self.depth()?, tokens)?.saturating_sub(self.virtual_coins))
+        // (T' + W) * (R' + V) is no less than (T + W) * (R + V) exactly where R' + V is no less
+        // than their quotient rounded up. And no fewer than none trade.
+        let depth = mul_div_up(self.counted()?, self.depth()?, tokens.checked_add(self.virtual_tokens)?)?;
+        Some(depth.saturating_sub(self.virtual_coins))
     }
 
-    /// The market with other holdings, on the same terms
-    fn with(&self, tokens: u64, reserve: u64, fees: u64) -> Option<Self> {
-        Some(Self { tokens, coins: reserve.checked_add(fees)?, fees, ..*self })
+    /// The market with `trading` tokens and `reserve` coins that trade and `fees` owed, on the same terms
+    fn with(&self, trading: u64, reserve: u64, fees: u64) -> Option<Self> {
+        Some(if self.fees_in_tokens() {
+            Self { tokens: trading.checked_add(fees)?, coins: reserve, fees, ..*self }
+        } else {
+            Self { tokens: trading, coins: reserve.checked_add(fees)?, fees, ..*self }
+        })
     }
 
-    /// A buy that pays `coins` in all, the fee included: the most tokens they buy
+    /// A buy that pays `coins` in all: the most tokens they buy. Where the fees are coins, the fee
+    /// is part of what is paid; where they are tokens, it comes off the tokens bought. Where the buy
+    /// takes every token that trades, it pays no more than they cost: a market with virtual tokens
+    /// can be emptied of its own, and coins paid past that would buy nothing.
     pub fn buy(&self, coins: u64) -> Option<Trade> {
-        // The most that can trade and still leave its fee: moved + moved * rate / 10,000, rounded
-        // up, is no more than what is paid. The rest of what is paid is the fee.
-        let rate = u128::from(self.fee_bps());
-        let moved = u128::from(coins).checked_mul(10_000)?.checked_div(rate.checked_add(10_000)?)?;
-        let moved = u64::try_from(moved).ok()?;
-        let fee = coins.checked_sub(moved)?;
-        let reserve = self.reserve().checked_add(moved)?;
+        let in_tokens = self.fees_in_tokens();
+        let moved = if in_tokens { coins } else { self.moved_of(coins)? };
+        let mut paid = coins;
+        let mut reserve = self.reserve().checked_add(moved)?;
         let left = self.tokens_at(reserve)?;
-        let tokens = self.tokens.checked_sub(left)?;
-        if moved == 0 || tokens == 0 {
+        let taken = self.trading().checked_sub(left)?;
+        if moved == 0 || taken == 0 {
             return None;
         }
-        Some(Trade { next: self.with(left, reserve, self.fees.checked_add(fee)?)?, tokens, coins, fee })
+        if left == 0 {
+            // The fewest coins that empty it, and the fee on those where the fee is in coins
+            let enough = self.reserve_at(0)?;
+            if enough < reserve {
+                reserve = enough;
+                let moved = reserve.checked_sub(self.reserve())?;
+                paid = if in_tokens { moved } else { moved.checked_add(self.fee_on(moved)?)? };
+            }
+        }
+        let (fee, tokens) = if in_tokens {
+            let fee = self.fee_on(taken)?;
+            (fee, taken.checked_sub(fee)?)
+        } else {
+            (paid.checked_sub(reserve.checked_sub(self.reserve())?)?, taken)
+        };
+        if tokens == 0 {
+            return None;
+        }
+        Some(Trade { next: self.with(left, reserve, self.fees.checked_add(fee)?)?, tokens, coins: paid, fee })
     }
 
-    /// A sale of `tokens`: the most coins they sell for
+    /// A sale of `tokens`: the most coins they sell for. Where the fees are tokens, the fee is
+    /// part of the tokens given; where they are coins, it comes off the coins the sale brings.
     pub fn sell(&self, tokens: u64) -> Option<Trade> {
-        let held = self.tokens.checked_add(tokens)?;
-        if i64::try_from(held).is_err() {
+        let in_tokens = self.fees_in_tokens();
+        let moved = if in_tokens { self.moved_of(tokens)? } else { tokens };
+        let trading = self.trading().checked_add(moved)?;
+        if i64::try_from(self.tokens.checked_add(tokens)?).is_err() {
             return None;
         }
-        let reserve = self.reserve_at(held)?;
-        let moved = self.reserve().checked_sub(reserve)?;
-        let fee = self.fee_on(moved)?;
-        let coins = moved.checked_sub(fee)?;
-        if tokens == 0 || coins == 0 {
+        let reserve = self.reserve_at(trading)?;
+        let out = self.reserve().checked_sub(reserve)?;
+        let (fee, coins) = if in_tokens {
+            (tokens.checked_sub(moved)?, out)
+        } else {
+            let fee = self.fee_on(out)?;
+            (fee, out.checked_sub(fee)?)
+        };
+        if moved == 0 || coins == 0 {
             return None;
         }
-        Some(Trade { next: self.with(held, reserve, self.fees.checked_add(fee)?)?, tokens, coins, fee })
+        Some(Trade { next: self.with(trading, reserve, self.fees.checked_add(fee)?)?, tokens, coins, fee })
     }
 
-    /// The fees owed, paid out: the creator's share of the whole fee rounded down to the creator, the
-    /// rest to the platform
+    /// The fees owed, paid out. Fees in coins: the creator's share of the whole fee rounded down to
+    /// the creator, the rest to the platform. Fees in tokens are all the platform's.
     pub fn payout(&self) -> Option<Payout> {
         if self.fees == 0 {
             return None;
         }
+        let next = self.with(self.trading(), self.reserve(), 0)?;
+        if self.fees_in_tokens() {
+            return Some(Payout { next, platform: self.fees, creator: 0 });
+        }
         let creator_bps = u128::from(self.creator_fee_bps);
         let creator = u128::from(self.fees).checked_mul(creator_bps)?.checked_div(u128::from(self.fee_bps()))?;
         let creator = u64::try_from(creator).ok()?;
-        Some(Payout { next: self.with(self.tokens, self.reserve(), 0)?, platform: self.fees.checked_sub(creator)?, creator })
+        Some(Payout { next, platform: self.fees.checked_sub(creator)?, creator })
     }
 
     /// Whether the rules let a transaction leave this market as `next`, as far as the market's own sums
     /// go: the script's checks, in the script's order. Whom a payout pays is for the transaction.
     pub fn takes(&self, next: &Market) -> bool {
         let fits = || -> Option<bool> {
-            if next.fees > next.coins || next.tokens < self.tokens_at(next.reserve())? {
+            let held = if next.fees_in_tokens() { next.tokens } else { next.coins };
+            if next.fees > held || next.trading() < self.tokens_at(next.reserve())? {
                 return Some(false);
             }
-            Some(if next.fees >= self.fees {
-                next.fees.checked_sub(self.fees)? >= self.fee_on(next.reserve().abs_diff(self.reserve()))?
-            } else {
-                next.reserve() == self.reserve()
-            })
+            let moved =
+                if self.fees_in_tokens() { next.trading().abs_diff(self.trading()) } else { next.reserve().abs_diff(self.reserve()) };
+            Some(if next.fees >= self.fees { next.fees.checked_sub(self.fees)? >= self.fee_on(moved)? } else { moved == 0 })
         };
         fits().unwrap_or(false)
+    }
+
+    /// The coins that go with `tokens_out` of the tokens that trade, for the price to stay where it
+    /// is once both are out of the market: the same share of what its price stands on as those
+    /// tokens are of the tokens its price counts. Rounded down, which leaves a coin no dearer.
+    pub fn coins_beside(&self, tokens_out: u64) -> Option<u64> {
+        if tokens_out > self.trading() {
+            return None;
+        }
+        let coins = u128::from(self.depth()?).checked_mul(u128::from(tokens_out))?.checked_div(u128::from(self.counted()?))?;
+        Some(u64::try_from(coins).ok()?.min(self.reserve()))
     }
 
     /// The price of one whole token in whole coins, for a token that counts in `decimals`. For
     /// showing: sums are done in whole units.
     pub fn price(&self, decimals: u8) -> f64 {
         let depth = self.reserve() as f64 + self.virtual_coins as f64;
+        let counted = self.trading() as f64 + self.virtual_tokens as f64;
         let unit = 10f64.powi(i32::from(decimals));
-        if self.tokens == 0 { 0.0 } else { depth / self.tokens as f64 * unit / 100_000_000.0 }
+        if counted == 0.0 { 0.0 } else { depth / counted * unit / 100_000_000.0 }
     }
 }
 
@@ -257,7 +336,14 @@ mod tests {
 
     /// A billion tokens of 8 decimals on one coin, priced as if 3,000 more were there, 2% to the creator
     fn launched() -> Market {
-        Market { tokens: 100_000_000_000_000_000, coins: COIN, fees: 0, virtual_coins: 3_000 * COIN, creator_fee_bps: 200 }
+        Market {
+            tokens: 100_000_000_000_000_000,
+            coins: COIN,
+            fees: 0,
+            virtual_coins: 3_000 * COIN,
+            virtual_tokens: 0,
+            creator_fee_bps: 200,
+        }
     }
 
     #[test]
@@ -326,6 +412,81 @@ mod tests {
         assert_eq!((plain.creator, plain.platform), (0, market.fees));
         // A payout that also takes coins out is not one
         assert!(!market.takes(&Market { coins: paid.next.coins - 1, ..paid.next }));
+    }
+
+    /// 500 million coins and no tokens, priced as if 50,000 tokens of 6 decimals were there: a coin
+    /// starts at 0.0001 of the token
+    fn beside_the_supply() -> Market {
+        Market { tokens: 0, coins: 500_000_000 * COIN, fees: 0, virtual_coins: 0, virtual_tokens: 50_000_000_000, creator_fee_bps: 0 }
+    }
+
+    #[test]
+    fn a_market_beside_the_supply_sells_its_coins_and_never_for_less_than_it_started_at() {
+        const TOKEN: u64 = 1_000_000;
+        let market = beside_the_supply();
+        // A token buys 10,000 coins at the start: the price of a token in coins
+        assert!((market.price(6) - 10_000.0).abs() < 1e-6);
+        // Nothing to buy with coins while no tokens are in it
+        assert_eq!(market.buy(1_000 * COIN), None);
+        assert_eq!(market.tokens_at(market.reserve() + 1_000 * COIN), Some(0));
+
+        // 20,918 tokens paid in, of which 1% of what trades is the fee: 20,710.9 trade, 0.41 of
+        // the virtual tokens, and the price of a coin doubles, about
+        let paid_in = market.sell(20_918 * TOKEN).expect("coins for tokens");
+        assert!(market.takes(&paid_in.next));
+        let coin_price = |market: &Market| 1.0 / market.price(6);
+        assert!((coin_price(&paid_in.next) / coin_price(&market) - 2.0).abs() < 0.001);
+        // The fee is tokens, and stays in the market owed to the platform: it does not trade. All
+        // the coins that leave what trades are the buyer's.
+        let traded = paid_in.next.trading();
+        assert_eq!((paid_in.next.tokens, paid_in.next.fees), (20_918 * TOKEN, paid_in.fee));
+        assert_eq!((traded + paid_in.fee, paid_in.fee), (20_918 * TOKEN, market.fee_on(traded).unwrap()));
+        assert!(paid_in.fee > 207 * TOKEN && paid_in.fee < 208 * TOKEN, "{}", paid_in.fee);
+        assert_eq!(paid_in.coins, market.coins - paid_in.next.coins);
+        let paid_per_coin = 20_918.0 / (paid_in.coins as f64 / COIN as f64);
+        assert!(paid_per_coin > 0.0001 && paid_per_coin < 0.0002 * 1.011, "{paid_per_coin}");
+
+        // The coins sold straight back: fewer tokens come out than went in, by the two fees
+        let market = paid_in.next;
+        let back = market.buy(paid_in.coins).expect("tokens for coins");
+        assert!(market.takes(&back.next));
+        assert!(back.tokens < 20_918 * TOKEN * 99 / 100 && back.tokens > 20_918 * TOKEN * 97 / 100, "{}", back.tokens);
+        assert_eq!(back.fee, market.fee_on(back.tokens + back.fee).unwrap());
+        assert_eq!((back.next.fees, back.next.coins), (market.fees + back.fee, market.coins + paid_in.coins));
+        // However many coins come in, no more tokens leave than trade in it: the price of a coin
+        // does not go under the one it started at
+        // and a buy that would take them all pays what they cost and no more
+        let flooded = market.buy(400_000_000 * COIN).expect("tokens for coins");
+        assert!(market.takes(&flooded.next));
+        assert_eq!((flooded.tokens + flooded.fee, flooded.next.trading()), (market.trading(), 0));
+        assert_eq!(flooded.next.tokens, flooded.next.fees);
+        assert!(flooded.coins < 400_000_000 * COIN && flooded.coins == flooded.next.coins - market.coins);
+        assert!(!market.takes(&Market { coins: flooded.next.coins - 1, ..flooded.next }));
+        assert!(coin_price(&flooded.next) >= coin_price(&beside_the_supply()) * 0.999_999);
+        // The coins it started with are all back
+        assert!(flooded.next.reserve() >= beside_the_supply().reserve());
+        assert_eq!(flooded.next.buy(COIN), None);
+        // Taking the tokens that trade out and leaving the coins as they were is no trade, and
+        // the tokens owed as fees are nobody's to take but the platform's
+        assert!(!market.takes(&Market { tokens: market.fees, ..market }));
+        assert!(!market.takes(&Market { tokens: market.tokens - 1, ..market }));
+        assert!(!market.takes(&Market { tokens: 0, ..market }));
+
+        // The fees paid out: all of them to the platform, in tokens, and what trades is as it was
+        let payout = market.payout().expect("fees to pay out");
+        assert_eq!((payout.platform, payout.creator), (market.fees, 0));
+        assert_eq!((payout.next.fees, payout.next.tokens, payout.next.coins), (0, market.trading(), market.coins));
+        assert!(market.takes(&payout.next) && payout.next.payout().is_none());
+        // Nothing of what trades leaves with them
+        assert!(!market.takes(&Market { tokens: payout.next.tokens - 1, ..payout.next }));
+
+        // Tokens taken out with their share of the coins leave the price where it is
+        let some = market.trading() / 3;
+        let beside = market.coins_beside(some).expect("their share of the coins");
+        let shallower = Market { tokens: market.tokens - some, coins: market.coins - beside, ..market };
+        assert!((shallower.price(6) / market.price(6) - 1.0).abs() < 1e-9);
+        assert!(beside > 0 && beside < market.coins / 3, "{beside} of {}", market.coins);
+        assert_eq!(market.coins_beside(market.trading() + 1), None);
     }
 
     #[test]

@@ -3813,6 +3813,230 @@ impl Deserializer for GetShieldedFrontierResponse {
     }
 }
 
+/// Asks for what a wallet reads of the chain after `start_hash` (see
+/// `kaspa_consensus_core::wallet_chain`). With a confirmation count, the newest blocks that have
+/// not got that many confirmations yet are left out.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetWalletChainRequest {
+    pub start_hash: RpcHash,
+    pub min_confirmation_count: Option<u64>,
+}
+
+impl GetWalletChainRequest {
+    pub fn new(start_hash: RpcHash, min_confirmation_count: Option<u64>) -> Self {
+        Self { start_hash, min_confirmation_count }
+    }
+}
+
+impl Serializer for GetWalletChainRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.start_hash, writer)?;
+        store!(Option<u64>, &self.min_confirmation_count, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetWalletChainRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let start_hash = load!(RpcHash, reader)?;
+        let min_confirmation_count = load!(Option<u64>, reader)?;
+        Ok(Self { start_hash, min_confirmation_count })
+    }
+}
+
+/// What a wallet reads of the chain after the block it named.
+///
+/// `removed`: blocks from `start_hash` on have left the chain, so a wallet that read them has to
+/// go back.
+///
+/// `blocks`: the records of the chain blocks after `start_hash`, in chain order, as
+/// `kaspa_consensus_core::wallet_chain::encode` writes them. The node gives a stretch at a time,
+/// so a wallet asks again from the last block it was given.
+///
+/// `block_count`: how many records `blocks` holds.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetWalletChainResponse {
+    pub removed: bool,
+    pub blocks: Vec<u8>,
+    pub block_count: u64,
+}
+
+impl Serializer for GetWalletChainResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(bool, &self.removed, writer)?;
+        store!(Vec<u8>, &self.blocks, writer)?;
+        store!(u64, &self.block_count, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetWalletChainResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let removed = load!(bool, reader)?;
+        let blocks = load!(Vec<u8>, reader)?;
+        let block_count = load!(u64, reader)?;
+        Ok(Self { removed, blocks, block_count })
+    }
+}
+
+/// Asks for what a wallet that has read the chain up to `start_hash` needs to pass over the blocks
+/// that hold nothing for it (see `kaspa_consensus_core::wallet_skip`). With a confirmation count,
+/// the wallet is left that far below the newest block.
+///
+/// `short`: the answer in the short form. A node knows it from API revision 3, and a wallet asks
+/// for it only where the node says at least that.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetWalletSkipRequest {
+    pub start_hash: RpcHash,
+    pub min_confirmation_count: Option<u64>,
+    #[serde(default)]
+    pub short: bool,
+}
+
+impl GetWalletSkipRequest {
+    pub fn new(start_hash: RpcHash, min_confirmation_count: Option<u64>, short: bool) -> Self {
+        Self { start_hash, min_confirmation_count, short }
+    }
+}
+
+impl Serializer for GetWalletSkipRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        // The question as a node of before the short form reads it, where that is what is asked
+        if !self.short {
+            store!(u16, &1, writer)?;
+            store!(RpcHash, &self.start_hash, writer)?;
+            store!(Option<u64>, &self.min_confirmation_count, writer)?;
+            return Ok(());
+        }
+        store!(u16, &2, writer)?;
+        store!(RpcHash, &self.start_hash, writer)?;
+        store!(Option<u64>, &self.min_confirmation_count, writer)?;
+        store!(bool, &self.short, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetWalletSkipRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let version = load!(u16, reader)?;
+        let start_hash = load!(RpcHash, reader)?;
+        let min_confirmation_count = load!(Option<u64>, reader)?;
+        let short = if version >= 2 { load!(bool, reader)? } else { false };
+        Ok(Self { start_hash, min_confirmation_count, short })
+    }
+}
+
+/// What a wallet needs to pass over the blocks that hold nothing for it.
+///
+/// `removed`: `start_hash` has left the chain, so a wallet that read it has to go back.
+///
+/// `skip`: the answer, as `kaspa_consensus_core::wallet_skip::encode` writes it, or
+/// `encode_short` for a wallet that asked for the short form. Empty with `removed`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetWalletSkipResponse {
+    pub removed: bool,
+    pub skip: Vec<u8>,
+}
+
+impl Serializer for GetWalletSkipResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(bool, &self.removed, writer)?;
+        store!(Vec<u8>, &self.skip, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetWalletSkipResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let removed = load!(bool, reader)?;
+        let skip = load!(Vec<u8>, reader)?;
+        Ok(Self { removed, skip })
+    }
+}
+
+/// Leaves a wallet's place with the node, or asks for the one it keeps (see
+/// `kaspa_consensus_core::wallet_place`).
+///
+/// `name`: what the place is kept under.
+///
+/// `secret`: with it the call leaves `place`, as of `version`, and the node takes it if the
+/// secret is the name's and the version is above the one it holds. Without it the call asks.
+///
+/// `relay`: not 0 where the call comes from another node that keeps places with this one, which
+/// names itself by a number it made at its start. Such a call is passed on to no third, and a
+/// node that gets its own turns it away.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletPlaceRequest {
+    pub name: RpcHash,
+    pub secret: Option<RpcHash>,
+    pub version: u64,
+    pub place: Vec<u8>,
+    pub relay: u64,
+}
+
+impl Serializer for WalletPlaceRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(RpcHash, &self.name, writer)?;
+        store!(Option<RpcHash>, &self.secret, writer)?;
+        store!(u64, &self.version, writer)?;
+        store!(Vec<u8>, &self.place, writer)?;
+        store!(u64, &self.relay, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for WalletPlaceRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let name = load!(RpcHash, reader)?;
+        let secret = load!(Option<RpcHash>, reader)?;
+        let version = load!(u64, reader)?;
+        let place = load!(Vec<u8>, reader)?;
+        let relay = load!(u64, reader)?;
+        Ok(Self { name, secret, version, place, relay })
+    }
+}
+
+/// The place the node keeps under the name it was asked for, and its version: an empty place
+/// where it keeps none. To a call that left a place, the version the node holds after it, and
+/// no place.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletPlaceResponse {
+    pub version: u64,
+    pub place: Vec<u8>,
+}
+
+impl Serializer for WalletPlaceResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(u64, &self.version, writer)?;
+        store!(Vec<u8>, &self.place, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for WalletPlaceResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let version = load!(u64, reader)?;
+        let place = load!(Vec<u8>, reader)?;
+        Ok(Self { version, place })
+    }
+}
+
 /// Self-contained witness a client can verify locally against the block header's
 /// `seq_commit` (= `accepted_id_merkle_root`).
 ///

@@ -50,13 +50,16 @@ tokio-socks.workspace = true
 hyper-util.workspace = true
 tower = { workspace = true, features = ["util"] }
 arti-client = { workspace = true, optional = true }
+tor-hsservice = { workspace = true, optional = true }
+tor-cell = { workspace = true, optional = true }
+tor-proto = { workspace = true, optional = true }
 tor-rtcompat = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 
 [features]
 # Tor inside the node (`Outbound::Tor`). The node program turns it on; what only needs the
 # protocol builds without it.
-tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:rustls"]
+tor = ["dep:arti-client", "dep:tor-rtcompat", "dep:rustls", "dep:tor-hsservice", "dep:tor-cell", "dep:tor-proto"]
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

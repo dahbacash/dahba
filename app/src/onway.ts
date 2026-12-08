@@ -6,8 +6,12 @@
  */
 import type { Balance } from "./api";
 
-/** `own`: moved to the wallet's other balance. `id`: the transaction, as the activity will name it. */
-export type OnWay = { id: string; amount: string; from: Balance; own: boolean; time: number };
+/**
+ * `own`: moved to the wallet's other balance. `id`: the transaction, as the activity will name it.
+ * `lost`: long after it was sent it is in no block and the node does not hold it any more. It was
+ * not sent: nothing of it left the wallet. It stays in the list to say so.
+ */
+export type OnWay = { id: string; amount: string; from: Balance; own: boolean; time: number; lost?: boolean };
 
 const KEY = "dahba.onway";
 /** The network the kept payments were sent on, as the wallet names it */
@@ -61,6 +65,11 @@ export function sentNow(entry: OnWay) {
 /** Of what was sent, what is still coming, given the transactions the activity shows */
 export function stillOnWay(all: OnWay[], landed: ReadonlySet<string>, now = Date.now()): OnWay[] {
   return all.filter((entry) => !landed.has(entry.id) && now - entry.time < FORGET_AFTER);
+}
+
+/** These are in no block and the node holds them no longer: they were not sent */
+export function lostNow(ids: string[]) {
+  if (list.some((entry) => !entry.lost && ids.includes(entry.id))) keep(list.map((entry) => (ids.includes(entry.id) ? { ...entry, lost: true } : entry)));
 }
 
 /** Drops what has landed */

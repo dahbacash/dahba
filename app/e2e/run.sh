@@ -7,12 +7,15 @@
 # E2E_NETWORK=settings starts the app on the network its settings name (in a new folder: the main
 # one) and not on the local test network. That is for the phase "network", which presses the
 # switch between the two public networks: put a peer.txt and a peer-testnet.txt into the data
-# folder first, so that the app's node stays with nodes of this machine. The app starts itself
-# again at each press; the copy that comes after is watched, put aside and stopped like the first.
+# folder first, so that the app's node stays with nodes of this machine. The app stays open
+# through every press.
 set -u
 APP=$1 PHASE=$2 DIR=$3 OUT=$4 EXPECT=${5:-null}
 HERE=${0:a:h}
 mkdir -p "$DIR"
+# Combining by itself is on in a new folder, and pays fees whenever it likes: the phases count on
+# balances to the last coin, so a folder that says nothing of it starts with it switched off
+[[ -f "$DIR/settings.json" ]] || print -r -- '{"combine_by_itself":false}' > "$DIR/settings.json"
 SCRIPT="$DIR/../e2e-$PHASE.js"
 { print -r -- "const PHASE = \"$PHASE\"; const EXPECT = $EXPECT;"; cat "$HERE/wallet.js"; } > "$SCRIPT"
 rm -f "$OUT"

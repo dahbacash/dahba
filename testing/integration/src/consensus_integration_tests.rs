@@ -1699,9 +1699,15 @@ async fn seqcommit_sp_context_threshold_edge_test() {
 #[tokio::test]
 async fn staging_consensus_lifecycle_test() {
     init_allocator_with_default_settings();
-    // The main network's first blocks are fixed, and while it names no later block it imports no
-    // pruning points. This test is about the staging consensus, so here the first blocks are free.
-    let config = ConfigBuilder::new(MAINNET_PARAMS).edit_consensus_params(|p| p.launch_chain = &[]).build();
+    // The main network's first blocks are fixed, and it imports only pruning points that hold the
+    // later block it names. This test is about the staging consensus, so here the first blocks
+    // are free and no block is named.
+    let config = ConfigBuilder::new(MAINNET_PARAMS)
+        .edit_consensus_params(|p| {
+            p.launch_chain = &[];
+            p.checkpoints = &[];
+        })
+        .build();
 
     let db_tempdir = get_kaspa_tempdir();
     let db_path = db_tempdir.path().to_owned();

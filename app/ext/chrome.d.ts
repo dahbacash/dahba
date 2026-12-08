@@ -54,7 +54,7 @@ declare namespace chrome {
     | undefined;
   namespace tabs {
     function create(options: { url: string }): Promise<{ id?: number }>;
-    function update(tabId: number, options: { active: boolean }): Promise<unknown>;
+    function update(tabId: number, options: { active: boolean; url?: string }): Promise<unknown>;
     function sendMessage(tabId: number, message: unknown, options?: { frameId?: number }): Promise<unknown>;
   }
   namespace windows {

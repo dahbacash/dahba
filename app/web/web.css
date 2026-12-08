@@ -13,6 +13,18 @@ body,
   height: 100dvh;
 }
 
+/*
+ * Two quick taps are two presses, never the phone's zoom (a second tap on Public or Private in the
+ * Send window used to zoom the page and press nothing). Pinching still zooms. A window over the
+ * page and the dimmed part behind it are drawn above the page, so they are named too.
+ */
+html,
+body,
+dialog,
+dialog::backdrop {
+  touch-action: manipulation;
+}
+
 body {
   -webkit-tap-highlight-color: transparent;
   -webkit-text-size-adjust: 100%;
@@ -81,8 +93,9 @@ body {
   }
 
   .content {
+    --side: 16px;
     grid-row: 1;
-    padding: 16px 16px 20px;
+    padding: 16px var(--side) 20px;
   }
 
   .sidebar {
@@ -95,7 +108,8 @@ body {
     border-top: 1px solid var(--line);
   }
 
-  .sidebar .spacer {
+  .sidebar .spacer,
+  .sidebar .version {
     display: none;
   }
 
@@ -119,8 +133,8 @@ body {
     position: fixed;
     top: calc(12px + env(safe-area-inset-top, 0px));
     left: 16px;
+    margin: 0;
     padding: 0;
-    font-size: 15px;
   }
 
   .brand img {

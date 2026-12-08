@@ -35,6 +35,14 @@
 //!   down, every trade leaves a fee in the market, and the fees leave it only to the platform and to
 //!   whoever launched the token. See [`crate::market`] for the same sums in plain code. (A token's
 //!   pool is another thing: its private side.)
+//! - **A market beside the supply.** A token can also be launched with its supply in one holding and
+//!   its market in a second one that holds coins and no tokens: a token that stands for something
+//!   kept elsewhere, where whoever keeps it hands the tokens out. Such a market sells its coins for
+//!   the token. With no tokens in it there is no price, so its price counts virtual tokens on top of
+//!   the ones it holds, as the other kind counts virtual coins: they set the price it starts at, and
+//!   since nobody can take a token out that was never put in, its coins never sell for less.
+//!   Whoever launched it (the creator's address) may move coins and tokens into and out of such a
+//!   market as they see fit: the coins in it were theirs. No other market has anyone who can.
 //!
 //! So at any time the reserves hold what the private pool holds, and the public holdings, the market
 //! and the reserves together are the supply.
@@ -71,14 +79,16 @@ pub const MAX_DECIMALS: u8 = 18;
 /// kept for later
 pub const DESCRIPTOR_LEN: usize = 1 + 36 + 8 + 8 + 32 + 1 + TICKER_LEN + NAME_LEN + 32 + MARKET_TERMS_LEN;
 /// What a descriptor ends with, the terms of the token's market: who launched the token (32), their
-/// part of every trade (2), and the coins the market's price counts on top of the ones it holds (8).
-/// The rules read the three out of the descriptor a holding carries, so they are numbers as a script
-/// reads them: the lowest byte first.
-const MARKET_TERMS_LEN: usize = 32 + 2 + 8;
+/// part of every trade (2), the coins the market's price counts on top of the ones it holds (8), the
+/// tokens it counts on top of the ones it holds (8), and the coins of a market launched beside the
+/// supply (8). The rules read the first four out of the descriptor a holding carries, so they are
+/// numbers as a script reads them: the lowest byte first.
+const MARKET_TERMS_LEN: usize = 32 + 2 + 8 + 8 + 8;
 const CREATOR_AT: usize = DESCRIPTOR_LEN - MARKET_TERMS_LEN;
 const CREATOR_FEE_AT: usize = CREATOR_AT + 32;
 const VIRTUAL_COINS_AT: usize = CREATOR_FEE_AT + 2;
-const DESCRIPTOR_VERSION: u8 = 2;
+const VIRTUAL_TOKENS_AT: usize = VIRTUAL_COINS_AT + 8;
+const DESCRIPTOR_VERSION: u8 = 3;
 
 /// The owner of a token's market. No address has a script that hashes to this, so no key opens a market:
 /// the rules alone say what a transaction may do with one.
@@ -112,6 +122,24 @@ pub fn platform_script() -> ScriptPublicKey {
 /// What comes before a descriptor where it travels outside a script: in the launch transaction's
 /// payload, and in the note of a private payment
 const DESCRIPTOR_MARK: [u8; 5] = *b"DAHT\x01";
+
+/// What comes before the note of a token payment in its transaction's payload
+const NOTE_MARK: [u8; 5] = *b"DAHN\x01";
+/// The longest note a token payment carries, in bytes: room for an address of any other chain and
+/// a word that says which
+pub const MAX_NOTE_LEN: usize = 96;
+
+/// The payload of a public payment of a token that carries `note`: a few bytes for whoever is
+/// paid, in the open. A payment to the keeper of a token that stands for something kept elsewhere
+/// says there where that something is to be paid out. `None` for no note, or one too long.
+pub fn note_payload(note: &[u8]) -> Option<Vec<u8>> {
+    (!note.is_empty() && note.len() <= MAX_NOTE_LEN).then(|| [&NOTE_MARK[..], note].concat())
+}
+
+/// The note a transaction's payload carries, where it carries one
+pub fn read_note(payload: &[u8]) -> Option<&[u8]> {
+    payload.strip_prefix(&NOTE_MARK[..]).filter(|note| !note.is_empty() && note.len() <= MAX_NOTE_LEN)
+}
 
 /// What a transaction input that spends a holding commits to spend on its script, in compute budget
 /// units. The rules hash a holding's script up to four times, which comes to half again what every
@@ -198,6 +226,14 @@ pub struct Descriptor {
     /// Coins the market's price counts on top of the ones it holds, in sompi: they set the price the
     /// market starts at. At most [`MAX_VIRTUAL_COINS`], and nothing for a token with no market.
     pub virtual_coins: u64,
+    /// Tokens the market's price counts on top of the ones it holds, in the token's smallest unit:
+    /// for a market launched beside the supply (`pool_coins`), which starts with no tokens in it,
+    /// they set the price its coins start at. Nothing for any other token.
+    pub virtual_tokens: u64,
+    /// The coins of a market launched beside the supply, in sompi: the launch then makes a second
+    /// holding, the market, with these coins and no tokens, while the supply goes to `launch_owner`.
+    /// Nothing for a token with no market and for one launched into its market.
+    pub pool_coins: u64,
 }
 
 /// Why a token cannot be described as asked
@@ -248,10 +284,22 @@ impl Descriptor {
         if self.decimals > MAX_DECIMALS {
             return Err(DescriptorError::Decimals);
         }
-        let market_ok = if self.has_market() {
-            self.creator_fee_bps <= MAX_CREATOR_FEE_BPS && self.virtual_coins <= MAX_VIRTUAL_COINS
+        let terms_ok = self.creator_fee_bps <= MAX_CREATOR_FEE_BPS && self.virtual_coins <= MAX_VIRTUAL_COINS;
+        let market_ok = if self.launch_owner == MARKET {
+            terms_ok && self.virtual_tokens == 0 && self.pool_coins == 0
+        } else if self.pool_coins > 0 {
+            // A market with no tokens in it has a price only by the virtual ones. With them every
+            // amount the rules add up stays one a script can count.
+            let countable = self.supply.checked_add(self.virtual_tokens).is_some_and(|most| i64::try_from(most).is_ok());
+            // Its fees are tokens, and all the platform's: whoever launched it has no part
+            let no_part = self.creator_fee_bps == 0;
+            terms_ok && no_part && self.virtual_tokens > 0 && countable && i64::try_from(self.pool_coins).is_ok()
         } else {
-            self.creator == [0; 32] && self.creator_fee_bps == 0 && self.virtual_coins == 0
+            self.creator == [0; 32]
+                && self.creator_fee_bps == 0
+                && self.virtual_coins == 0
+                && self.virtual_tokens == 0
+                && self.pool_coins == 0
         };
         if !market_ok {
             return Err(DescriptorError::Market);
@@ -259,9 +307,21 @@ impl Descriptor {
         Ok(())
     }
 
-    /// Whether the token was launched into a market to trade in
+    /// Whether the token has a market to trade in: it was launched into one, or with one beside
+    /// its supply
     pub fn has_market(&self) -> bool {
-        self.launch_owner == MARKET
+        self.launch_owner == MARKET || self.pool_coins > 0
+    }
+
+    /// The position of the launch's output that is the token's market, for a token that has one:
+    /// the first holding for a token launched into its market, the one after the supply for a
+    /// market launched beside it
+    pub fn market_output(&self) -> Option<u32> {
+        match (self.launch_owner == MARKET, self.pool_coins > 0) {
+            (true, _) => Some(LAUNCH_OUTPUT),
+            (false, true) => Some(LAUNCH_OUTPUT.saturating_add(1)),
+            (false, false) => None,
+        }
     }
 
     /// The descriptor as it rides in a holding. Only one that passes [`Self::check`] has bytes.
@@ -281,6 +341,8 @@ impl Descriptor {
         bytes.extend_from_slice(&self.creator);
         bytes.extend_from_slice(&self.creator_fee_bps.to_le_bytes());
         bytes.extend_from_slice(&self.virtual_coins.to_le_bytes());
+        bytes.extend_from_slice(&self.virtual_tokens.to_le_bytes());
+        bytes.extend_from_slice(&self.pool_coins.to_le_bytes());
         bytes.try_into().expect("the parts add up to the length")
     }
 
@@ -302,7 +364,9 @@ impl Descriptor {
         let (name, rest) = rest.split_at(NAME_LEN);
         let (extra, rest) = rest.split_at(32);
         let (creator, rest) = rest.split_at(32);
-        let (creator_fee_bps, virtual_coins) = rest.split_at(2);
+        let (creator_fee_bps, rest) = rest.split_at(2);
+        let (virtual_coins, rest) = rest.split_at(8);
+        let (virtual_tokens, pool_coins) = rest.split_at(8);
         let descriptor = Self {
             launch_outpoint: TransactionOutpoint::new(
                 Hash::from_bytes(transaction_id.try_into().ok()?),
@@ -318,6 +382,8 @@ impl Descriptor {
             creator: creator.try_into().ok()?,
             creator_fee_bps: u16::from_le_bytes(creator_fee_bps.try_into().ok()?),
             virtual_coins: u64::from_le_bytes(virtual_coins.try_into().ok()?),
+            virtual_tokens: u64::from_le_bytes(virtual_tokens.try_into().ok()?),
+            pool_coins: u64::from_le_bytes(pool_coins.try_into().ok()?),
         };
         (descriptor.check().is_ok() && descriptor.to_bytes() == *bytes).then_some(descriptor)
     }
@@ -364,22 +430,37 @@ impl Descriptor {
         tail_of(&self.to_bytes())
     }
 
-    /// The state of the one holding the launch makes
+    /// The state of the holding the launch gives the supply to
     pub fn launch_state(&self) -> TokenState {
         // `check` holds the supply to what an amount can be
         TokenState::new(i64::try_from(self.supply).unwrap_or(i64::MAX), self.launch_owner)
     }
 
-    /// The one output the launch transaction binds to the token: its first
+    /// The holdings the launch makes, each with the coins it sits on, in the order of the launch's
+    /// outputs: the supply, and after it the market of a token launched with one beside its supply
+    pub fn launch_states(&self) -> Vec<(TokenState, u64)> {
+        let mut states = vec![(self.launch_state(), self.launch_coins)];
+        if self.launch_owner != MARKET && self.pool_coins > 0 {
+            states.push((TokenState::market(0, 0), self.pool_coins));
+        }
+        states
+    }
+
+    /// The first output the launch transaction binds to the token: the supply
     pub fn launch_output(&self) -> TransactionOutput {
         TransactionOutput::new(self.launch_coins, holding_spk(&self.launch_state(), &self.tail()))
     }
 
     /// The id of the token this describes. The chain gives a token the id of its launch: where it was
     /// launched from, and the outputs it was launched into. A token whose id is this one was launched
-    /// into the one holding the descriptor says, under these rules, so every holding of it follows them.
+    /// into the holdings the descriptor says and no other, under these rules, so every holding of it
+    /// follows them.
     pub fn id(&self) -> Hash {
-        covenant_id(self.launch_outpoint, [(LAUNCH_OUTPUT, &self.launch_output())].into_iter())
+        let tail = self.tail();
+        let outputs: Vec<TransactionOutput> =
+            self.launch_states().iter().map(|(state, coins)| TransactionOutput::new(*coins, holding_spk(state, &tail))).collect();
+        let bound: Vec<(u32, &TransactionOutput)> = (LAUNCH_OUTPUT..).zip(outputs.iter()).collect();
+        covenant_id(self.launch_outpoint, bound.into_iter())
     }
 
     /// An amount of the token as text, in whole tokens, without trailing zeroes
@@ -472,6 +553,12 @@ pub(crate) enum Without {
     CreatorPaid,
     /// "The creator's part is paid to the creator"
     CreatorPayee,
+    /// "Who moves a market as its keeper spends coins of the creator's address"
+    KeeperSpends,
+    /// "Only a market launched beside the supply has a keeper"
+    KeeperBesideSupply,
+    /// "The fees a market owes in tokens are tokens it holds"
+    FeesHeld,
 }
 
 const P2SH_PREFIX: [u8; 4] = [0, 0, OpBlake2b, OpData32];
@@ -571,42 +658,88 @@ fn rounded_up(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
 }
 
 /// What the market is held to when it is spent, in its own input's run. Takes whether this input is the
-/// market off the other stack, and leaves the stack as it finds it.
+/// market off the other stack, and under it whether its keeper moves it, and leaves the stack as it
+/// finds it.
 ///
-/// T tokens and A coins, F of them fees owed, so R = A - F coins trade; V virtual coins on top. The
-/// same with a dash for the market as the first token output leaves it.
+/// T tokens and A coins, F of them fees owed, so R = A - F coins trade; V virtual coins and W
+/// virtual tokens on top. The same with a dash for the market as the first token output leaves it.
 fn market_terms(b: &mut ScriptBuilder, tail_len: i64, without: Without) -> ScriptBuilderResult<()> {
     let check = |taken_out: Without, checked: u8, instead: u8| check(without, taken_out, checked, instead);
+    // Pushes whether the market's fees are counted in tokens: so it is for a market launched beside
+    // the supply, which is the one that counts virtual tokens. Else they are counted in coins.
+    let in_tokens = |b: &mut ScriptBuilder| -> ScriptBuilderResult<()> {
+        own_descriptor_part(b, tail_len, VIRTUAL_TOKENS_AT, 8)?;
+        b.add_i64(0)?.add_op(OpGreaterThan)?;
+        Ok(())
+    };
     b.add_op(OpFromAltStack)?.add_op(OpIf)?;
 
     // The market goes on as the first token output (and, there being one market, as no other)
     pick(b, OUT1_OWNER)?;
     b.add_op(OpOver)?.add_op(check(Without::MarketFirst, OpEqualVerify, Op2Drop))?;
 
-    // [R] [R']. R' is not held to anything here: it cannot fall under the coins the token was launched
-    // on, because the check below lets coins leave only for tokens that come back, and no more tokens
-    // can come back than left.
+    // That is all its keeper is held to. Whether the keeper moves it is next on the other stack.
+    b.add_op(OpFromAltStack)?.add_op(OpNot)?.add_op(OpIf)?;
+
+    // [R] [R'] [T] [T']: the coins and the tokens that trade, before and after. The fees owed are
+    // coins of the market's, or they are tokens of it, and those do not trade.
+    //
+    // R' is not held to anything by itself: the price check lets coins leave only for tokens that
+    // come in. A market launched with the whole supply cannot fall under the coins it was launched
+    // on, because no more tokens can come back than left. A market launched beside the supply sells
+    // its coins, and for no less than its starting price: tokens leave it only as far as they came in.
     b.add_op(OpTxInputIndex)?.add_op(OpTxInputAmount)?;
     pick(b, OWN_PRICE.saturating_add(1))?;
-    b.add_op(OpSub)?;
+    in_tokens(b)?;
+    b.add_op(OpNot)?.add_op(OpMul)?.add_op(OpSub)?;
     own_id(b)?;
     b.add_i64(0)?.add_op(OpCovOutputIdx)?.add_op(OpTxOutputAmount)?;
     pick(b, OUT1_PRICE.saturating_add(2))?;
-    b.add_op(OpSub)?;
-    // R' - R is kept on the other stack for the fee
-    b.add_op(Op2Dup)?.add_op(OpSwap)?.add_op(OpSub)?.add_op(OpToAltStack)?;
-
-    // Tokens times coins does not go down: T' is at least T * (R + V) / (R' + V), rounded up. One
-    // check for a buy, for a sale, and for a transaction that trades nothing.
-    own_descriptor_part(b, tail_len, VIRTUAL_COINS_AT, 8)?;
-    b.add_op(OpTuck)?.add_op(OpAdd)?;
-    b.add_op(OpRot)?.add_op(OpRot)?.add_op(OpAdd)?;
-    // [R' + V] [R + V]
+    in_tokens(b)?;
+    b.add_op(OpNot)?.add_op(OpMul)?.add_op(OpSub)?;
     pick(b, OWN_AMOUNT.saturating_add(2))?;
-    b.add_op(OpSwap)?.add_op(OpRot)?.add_op(OpMulDivMod)?;
+    pick(b, OWN_PRICE.saturating_add(3))?;
+    in_tokens(b)?;
+    b.add_op(OpMul)?.add_op(OpSub)?;
+    pick(b, OUT1_AMOUNT.saturating_add(3))?;
+    pick(b, OUT1_PRICE.saturating_add(4))?;
+    in_tokens(b)?;
+    b.add_op(OpMul)?.add_op(OpSub)?;
+    // Fees owed in tokens are tokens the market holds: no fewer than none trade. (Fees owed in
+    // coins that it does not hold leave fewer than no coins to trade, and the price check refuses
+    // to count with those. And no state says fees of less than nothing: `state_to_spk`.)
+    b.add_op(OpDup)?.add_i64(0)?.add_op(OpGreaterThanOrEqual)?.add_op(check(Without::FeesHeld, OpVerify, OpDrop))?;
+
+    // What the transaction moves, in what the fee is counted in: |T' - T| tokens, or |R' - R| coins.
+    // Kept on the other stack for the fee.
+    b.add_op(Op2Dup)?.add_op(OpSub)?.add_op(OpAbs)?;
+    in_tokens(b)?;
+    b.add_op(OpMul)?;
+    pick(b, 4)?;
+    pick(b, 4)?;
+    b.add_op(OpSub)?.add_op(OpAbs)?;
+    in_tokens(b)?;
+    b.add_op(OpNot)?.add_op(OpMul)?;
+    b.add_op(OpAdd)?.add_op(OpToAltStack)?;
+
+    // Tokens times coins does not go down, each counted with its virtual ones: T' + W is at least
+    // (T + W) * (R + V) / (R' + V), rounded up. One check for a buy, for a sale, and for a
+    // transaction that trades nothing.
+    own_descriptor_part(b, tail_len, VIRTUAL_TOKENS_AT, 8)?;
+    b.add_op(OpAdd)?.add_op(OpSwap)?;
+    own_descriptor_part(b, tail_len, VIRTUAL_TOKENS_AT, 8)?;
+    b.add_op(OpAdd)?;
+    // [R] [R'] [T' + W] [T + W]
+    b.add_op(OpRot)?;
+    own_descriptor_part(b, tail_len, VIRTUAL_COINS_AT, 8)?;
+    b.add_op(OpAdd)?;
+    b.add_i64(3)?.add_op(OpRoll)?;
+    own_descriptor_part(b, tail_len, VIRTUAL_COINS_AT, 8)?;
+    b.add_op(OpAdd)?;
+    // [T' + W] [T + W] [R' + V] [R + V]
+    b.add_op(OpSwap)?.add_op(OpMulDivMod)?;
     rounded_up(b)?;
-    pick(b, OUT1_AMOUNT.saturating_add(1))?;
-    b.add_op(OpLessThanOrEqual)?.add_op(check(Without::MarketPrice, OpVerify, OpDrop))?;
+    b.add_op(OpGreaterThanOrEqual)?.add_op(check(Without::MarketPrice, OpVerify, OpDrop))?;
 
     // [F' - F]
     pick(b, OUT1_PRICE)?;
@@ -616,8 +749,8 @@ fn market_terms(b: &mut ScriptBuilder, tail_len: i64, without: Without) -> Scrip
     b.add_op(OpIf)?;
     {
         // The fees owed do not go down: a trade, or nothing. What it adds to them is at least the fee
-        // on the coins it moves, |R' - R| * (the platform's part + the creator's) / 10,000, rounded up.
-        b.add_op(OpFromAltStack)?.add_op(OpAbs)?;
+        // on what it moves, times (the platform's part + the creator's) / 10,000, rounded up.
+        b.add_op(OpFromAltStack)?;
         own_descriptor_part(b, tail_len, CREATOR_FEE_AT, 2)?;
         b.add_i64(i64::from(PLATFORM_FEE_BPS))?.add_op(OpAdd)?;
         b.add_i64(10_000)?.add_op(OpMulDivMod)?;
@@ -626,41 +759,62 @@ fn market_terms(b: &mut ScriptBuilder, tail_len: i64, without: Without) -> Scrip
     }
     b.add_op(OpElse)?;
     {
-        // The fees owed go down: they are paid out, and the transaction trades nothing (R' is R, so
-        // by the check above T' is no less than T)
+        // The fees owed go down: they are paid out, and the transaction trades nothing (so by the
+        // check above neither the coins nor the tokens that trade go down)
         b.add_op(OpFromAltStack)?.add_i64(0)?.add_op(check(Without::PayoutTradesNothing, OpNumEqualVerify, Op2Drop))?;
-        // [the creator's part] [the platform's part] of what is paid out: the creator's is its share
-        // of the whole fee rounded down, the platform's is the rest
-        b.add_op(OpNegate)?.add_op(OpDup)?;
-        own_descriptor_part(b, tail_len, CREATOR_FEE_AT, 2)?;
-        b.add_op(OpDup)?.add_i64(i64::from(PLATFORM_FEE_BPS))?.add_op(OpAdd)?;
-        b.add_op(OpMulDivMod)?.add_op(OpDrop)?;
-        b.add_op(OpTuck)?.add_op(OpSub)?;
-        // The output after the market's pays the platform its part
-        own_id(b)?;
-        b.add_i64(0)?.add_op(OpCovOutputIdx)?.add_op(Op1Add)?;
-        b.add_op(OpTuck)?.add_op(OpTxOutputAmount)?;
-        b.add_op(OpLessThanOrEqual)?.add_op(check(Without::PlatformPaid, OpVerify, OpDrop))?;
-        b.add_op(OpDup)?.add_op(OpTxOutputSpk)?.add_op(OpBlake2b)?;
-        b.add_data(&owner_of(&platform_script()))?;
-        b.add_op(check(Without::PlatformPayee, OpEqualVerify, Op2Drop))?;
-        // and, where the creator has a part, the output after that pays it to the creator
-        b.add_op(OpOver)?.add_i64(0)?.add_op(OpGreaterThan)?;
+        b.add_op(OpNegate)?;
+        in_tokens(b)?;
         b.add_op(OpIf)?;
         {
-            b.add_op(Op1Add)?;
-            b.add_op(OpTuck)?.add_op(OpTxOutputAmount)?;
-            b.add_op(OpLessThanOrEqual)?.add_op(check(Without::CreatorPaid, OpVerify, OpDrop))?;
-            b.add_op(OpTxOutputSpk)?.add_op(OpBlake2b)?;
-            own_descriptor_part(b, tail_len, CREATOR_AT, 32)?;
-            b.add_op(check(Without::CreatorPayee, OpEqualVerify, Op2Drop))?;
+            // Fees in tokens: what leaves the market is what is paid, by the totals, and it leaves
+            // in the transaction's other token output. That one is the platform's.
+            b.add_op(OpDrop)?;
+            pick(b, OUT2_OWNER)?;
+            b.add_data(&owner_of(&platform_script()))?;
+            b.add_op(check(Without::PlatformPayee, OpEqualVerify, Op2Drop))?;
         }
         b.add_op(OpElse)?;
-        b.add_op(Op2Drop)?;
+        {
+            // Fees in coins. [the creator's part] [the platform's part] of what is paid out: the
+            // creator's is its share of the whole fee rounded down, the platform's is the rest
+            b.add_op(OpDup)?;
+            own_descriptor_part(b, tail_len, CREATOR_FEE_AT, 2)?;
+            b.add_op(OpDup)?.add_i64(i64::from(PLATFORM_FEE_BPS))?.add_op(OpAdd)?;
+            b.add_op(OpMulDivMod)?.add_op(OpDrop)?;
+            b.add_op(OpTuck)?.add_op(OpSub)?;
+            // The output after the market's pays the platform its part
+            own_id(b)?;
+            b.add_i64(0)?.add_op(OpCovOutputIdx)?.add_op(Op1Add)?;
+            b.add_op(OpTuck)?.add_op(OpTxOutputAmount)?;
+            b.add_op(OpLessThanOrEqual)?.add_op(check(Without::PlatformPaid, OpVerify, OpDrop))?;
+            b.add_op(OpDup)?.add_op(OpTxOutputSpk)?.add_op(OpBlake2b)?;
+            b.add_data(&owner_of(&platform_script()))?;
+            b.add_op(check(Without::PlatformPayee, OpEqualVerify, Op2Drop))?;
+            // and, where the creator has a part, the output after that pays it to the creator
+            b.add_op(OpOver)?.add_i64(0)?.add_op(OpGreaterThan)?;
+            b.add_op(OpIf)?;
+            {
+                b.add_op(Op1Add)?;
+                b.add_op(OpTuck)?.add_op(OpTxOutputAmount)?;
+                b.add_op(OpLessThanOrEqual)?.add_op(check(Without::CreatorPaid, OpVerify, OpDrop))?;
+                b.add_op(OpTxOutputSpk)?.add_op(OpBlake2b)?;
+                own_descriptor_part(b, tail_len, CREATOR_AT, 32)?;
+                b.add_op(check(Without::CreatorPayee, OpEqualVerify, Op2Drop))?;
+            }
+            b.add_op(OpElse)?;
+            b.add_op(Op2Drop)?;
+            b.add_op(OpEndIf)?;
+        }
         b.add_op(OpEndIf)?;
     }
     b.add_op(OpEndIf)?;
 
+    // The end of what anyone but the keeper is held to
+    b.add_op(OpEndIf)?;
+
+    b.add_op(OpElse)?;
+    // Not the market: nothing to hold it to, and no keeper
+    b.add_op(OpFromAltStack)?.add_op(OpDrop)?;
     b.add_op(OpEndIf)?;
     Ok(())
 }
@@ -756,20 +910,47 @@ fn rules_with_len(tail_len: i64, without: Without) -> ScriptBuilderResult<Vec<u8
     }
 
     // 1. Who may spend. Anyone, if this is a reserve or the token's market: what follows leaves nothing
-    //    to take from either.
+    //    to take from either. Or the keeper of a market launched beside the supply, who is held to less.
     b.add_i64(3)?.add_op(OpRoll)?;
     b.add_op(OpOver)?.add_op(OpDup)?;
     own_id(&mut b)?;
     b.add_op(OpEqual)?;
     b.add_op(OpSwap)?.add_data(&MARKET)?.add_op(OpEqual)?;
-    // Whether this is the market is kept on top of the other stack, for what the market is held to
-    b.add_op(OpDup)?.add_op(OpToAltStack)?;
-    b.add_op(OpBoolOr)?;
+    // [flag] [this is a reserve] [this is the market]
+    b.add_op(OpTuck)?.add_op(OpBoolOr)?;
     b.add_op(OpIf)?;
-    b.add_op(OpDrop)?;
+    {
+        // [the position of the keeper's input, when the keeper moves it] [amount price owner] [flag] [this is the market]
+        b.add_op(OpSwap)?;
+        b.add_op(OpIf)?;
+        {
+            // The flag says the keeper moves it: the input named spends coins of the address that
+            // launched the token, which signed for this whole transaction,
+            b.add_i64(4)?.add_op(OpRoll)?.add_op(OpTxInputSpk)?.add_op(OpBlake2b)?;
+            own_descriptor_part(&mut b, tail_len, CREATOR_AT, 32)?;
+            b.add_op(check(Without::KeeperSpends, OpEqualVerify, Op2Drop))?;
+            // and the market is one launched beside the supply: it counts virtual tokens. The coins in
+            // any other market are not its creator's to take.
+            own_descriptor_part(&mut b, tail_len, VIRTUAL_TOKENS_AT, 8)?;
+            b.add_i64(0)?.add_op(OpGreaterThan)?.add_op(check(Without::KeeperBesideSupply, OpVerify, OpDrop))?;
+            b.add_i64(1)?.add_op(OpToAltStack)?;
+        }
+        b.add_op(OpElse)?;
+        b.add_i64(0)?.add_op(OpToAltStack)?;
+        b.add_op(OpEndIf)?;
+    }
     b.add_op(OpElse)?;
-    who_may_spend(&mut b, without)?;
+    {
+        // Any other holding: its owner spends, or it is bought. It is no market and has no keeper.
+        b.add_op(OpDrop)?;
+        b.add_i64(0)?.add_op(OpToAltStack)?;
+        who_may_spend(&mut b, without)?;
+        b.add_i64(0)?;
+    }
     b.add_op(OpEndIf)?;
+    // Whether this is the market is kept on top of the other stack, for what the market is held to,
+    // and whether its keeper moves it under that
+    b.add_op(OpToAltStack)?;
 
     // 1a. The market the token trades in, for a token that has one
     one_market(&mut b, without)?;
@@ -931,6 +1112,9 @@ pub enum Opened {
     Reserve,
     /// By whoever trades in the token's market or pays its fees out: a market asks no one either
     Market,
+    /// By the keeper of a market launched beside the supply, who spends coins of the address that
+    /// launched the token at this input of the transaction, and moves the market as they see fit
+    Keeper { input: u16 },
 }
 
 /// The signature script of an input that spends the holding `own` of a token whose holdings end with
@@ -946,10 +1130,10 @@ pub fn spend_script(outputs: &[TokenState], other: Option<TokenState>, opened: O
         b.add_i64(state.amount).expect("a number").add_i64(state.price).expect("a number");
         b.add_data_with_push_opcode(&state.owner).expect("32 bytes");
     }
-    if let Opened::ByOwner { input } = opened {
+    if let Opened::ByOwner { input } | Opened::Keeper { input } = opened {
         b.add_i64(i64::from(input)).expect("a number");
     }
-    b.add_i64(i64::from(matches!(opened, Opened::ByOwner { .. }))).expect("a number");
+    b.add_i64(i64::from(matches!(opened, Opened::ByOwner { .. } | Opened::Keeper { .. }))).expect("a number");
     b.add_data_with_push_opcode(&holding_script(own, tail)).expect("a script of a few hundred bytes");
     b.drain()
 }
@@ -1099,6 +1283,25 @@ pub(crate) mod tests {
             creator: [0; 32],
             creator_fee_bps: 0,
             virtual_coins: 0,
+            virtual_tokens: 0,
+            pool_coins: 0,
+        }
+    }
+
+    /// A token launched with a market beside its supply: ten billion of 6 decimals held by whoever
+    /// hands them out, and a market of 500 million coins that starts at 0.0001 of the token a coin
+    /// (it counts 50,000 tokens that are not there)
+    fn pooled() -> Descriptor {
+        Descriptor {
+            supply: 10_000_000_000 * 1_000_000,
+            launch_owner: owner_of(&address(5)),
+            decimals: 6,
+            ticker: "USDC".into(),
+            name: "USD Coin".into(),
+            creator: owner_of(&address(5)),
+            virtual_tokens: 50_000 * 1_000_000,
+            pool_coins: 500_000_000 * COIN,
+            ..descriptor()
         }
     }
 
@@ -1432,6 +1635,11 @@ pub(crate) mod tests {
         let gem = traded();
         let ((most_beside_a_market, most_market), stopped_at_a_market) = judge(&gem, market_tries(&gem));
         stopped.extend(stopped_at_a_market);
+        // A market launched beside the supply: what it allows, and the cheats that are its own
+        let usdc = pooled();
+        let ((most_beside_a_pool, most_pool), stopped_at_a_pool) = judge(&usdc, pool_tries(&usdc));
+        stopped.extend(stopped_at_a_pool);
+        let (most_beside_a_market, most_market) = (most_beside_a_market.max(most_beside_a_pool), most_market.max(most_pool));
 
         // Every check there is has stopped something
         for check in [
@@ -1447,11 +1655,14 @@ pub(crate) mod tests {
             Without::MarketFirst,
             Without::MarketPrice,
             Without::MarketFee,
+            Without::FeesHeld,
             Without::PayoutTradesNothing,
             Without::PlatformPaid,
             Without::PlatformPayee,
             Without::CreatorPaid,
             Without::CreatorPayee,
+            Without::KeeperSpends,
+            Without::KeeperBesideSupply,
         ] {
             assert!(stopped.contains(&format!("{check:?}")), "no cheat was stopped by {check:?}");
             // And the rules without it are other rules: they are the same length, and not the same bytes
@@ -1562,6 +1773,12 @@ pub(crate) mod tests {
                 Without::Nothing,
             ),
             t(
+                "Whoever launched the token takes the coins out of its market, as the keeper of a market beside the supply may",
+                vec![In::Token(market.state(), market.coins, Opened::Keeper { input: 1 }), In::Coins(creator.clone(), 5 * COIN)],
+                vec![Out::Token(TokenState::market(market.tokens as i64, 0), CARRY), Out::Coins(creator.clone(), market.coins)],
+                Without::KeeperBesideSupply,
+            ),
+            t(
                 "Bob makes a market of his own out of his holding",
                 vec![In::Token(holding(bought.tokens, b), CARRY, Opened::ByOwner { input: 1 }), coins(5)],
                 vec![Out::Token(TokenState::market(bought.tokens as i64, 0), CARRY), change(4 * COIN)],
@@ -1638,6 +1855,154 @@ pub(crate) mod tests {
         ]
     }
 
+    /// What a market launched beside the supply is there to allow, and the cheats that are its own:
+    /// it starts with coins and no tokens, and sells the coins for the token
+    fn pool_tries(descriptor: &Descriptor) -> Vec<Try> {
+        use crate::market::Market;
+        let bob = address(2);
+        let b = owner_of(&bob);
+        let holding = |amount: u64, owner| TokenState::new(amount as i64, owner);
+        let market_in = |market: &Market| In::Token(market.state(), market.coins, Opened::Market);
+        let market_out = |market: &Market| Out::Token(market.state(), market.coins);
+        let t = |name, ins: Vec<In>, outs: Vec<Out>, stopped_by| Try { name, ins, outs, pool: 0, stopped_by };
+        let change = |coins| Out::Coins(bob.clone(), coins);
+        let coins = |coins| In::Coins(bob.clone(), coins * COIN);
+
+        // Bob holds 30,000 tokens. He pays 20,000 of them into the market as launched for coins, and
+        // later sells some of those coins back. The fee of either is tokens: 1% of the tokens that
+        // trade stays in the market, owed to the platform.
+        const TOKEN: u64 = 1_000_000;
+        let launched = Market::at_launch(descriptor).expect("a token with a market");
+        assert_eq!((launched.tokens, launched.coins), (0, descriptor.pool_coins));
+        let bobs = |tokens: u64| In::Token(holding(tokens, b), CARRY, Opened::ByOwner { input: 2 });
+        let paid_in = launched.sell(20_000 * TOKEN).expect("coins for tokens");
+        let market = paid_in.next;
+        assert!(market.fees_in_tokens() && market.fees > 0 && market.tokens == 20_000 * TOKEN && market.reserve() == market.coins);
+        let back = market.buy(1_000_000 * COIN).expect("tokens for coins");
+        // Coins that would take more tokens out than were ever paid in buy nothing
+        assert_eq!(launched.buy(1_000 * COIN), None);
+        let paid = market.payout().expect("fees to pay out");
+        assert_eq!((paid.platform, paid.creator, paid.next.coins), (market.fees, 0, market.coins));
+        let platform = owner_of(&platform_script());
+        vec![
+            t(
+                "Bob buys coins from the market as it was launched",
+                vec![market_in(&launched), bobs(30_000 * TOKEN), coins(5)],
+                vec![market_out(&paid_in.next), Out::Token(holding(10_000 * TOKEN, b), CARRY), change(4 * COIN + paid_in.coins)],
+                Without::Nothing,
+            ),
+            t(
+                "Bob sells coins back for tokens",
+                vec![market_in(&market), coins(1_000_010)],
+                vec![market_out(&back.next), Out::Token(holding(back.tokens, b), CARRY), change(8 * COIN)],
+                Without::Nothing,
+            ),
+            t(
+                "Anyone has the fees of the market beside the supply paid out: tokens, to the platform",
+                vec![market_in(&market), coins(5)],
+                vec![market_out(&paid.next), Out::Token(holding(paid.platform, platform), CARRY), change(3 * COIN)],
+                Without::Nothing,
+            ),
+            t(
+                "Bob takes coins from the market as it was launched and pays no tokens",
+                vec![market_in(&launched), coins(5)],
+                vec![market_out(&Market { coins: launched.coins - 1_000 * COIN, ..launched }), change(1_004 * COIN)],
+                Without::MarketPrice,
+            ),
+            t(
+                "Bob buys coins and takes one sompi more than his tokens pay for",
+                vec![market_in(&launched), bobs(30_000 * TOKEN), coins(5)],
+                vec![
+                    market_out(&Market { coins: paid_in.next.coins - 1, ..paid_in.next }),
+                    Out::Token(holding(10_000 * TOKEN, b), CARRY),
+                    change(4 * COIN + paid_in.coins + 1),
+                ],
+                Without::MarketPrice,
+            ),
+            t(
+                "Bob buys coins and leaves one token unit less than the fee",
+                vec![market_in(&launched), bobs(30_000 * TOKEN), coins(5)],
+                vec![
+                    // The unit trades instead: the price is no worse for it, the fee is short
+                    market_out(&Market { fees: paid_in.next.fees - 1, ..paid_in.next }),
+                    Out::Token(holding(10_000 * TOKEN, b), CARRY),
+                    change(4 * COIN + paid_in.coins),
+                ],
+                Without::MarketFee,
+            ),
+            t(
+                "Bob sells coins back and leaves one token unit less than the fee",
+                vec![market_in(&market), coins(1_000_010)],
+                vec![
+                    market_out(&Market { fees: back.next.fees - 1, tokens: back.next.tokens - 1, ..back.next }),
+                    Out::Token(holding(back.tokens + 1, b), CARRY),
+                    change(8 * COIN),
+                ],
+                Without::MarketFee,
+            ),
+            t(
+                "Bob puts coins into the market and counts fees owed in tokens it does not hold",
+                vec![market_in(&launched), coins(1_000_010)],
+                // Fifty tokens fewer than none trade, by the count. The coins put in are enough for
+                // the price, and the fee on fifty tokens is no more than the fifty.
+                vec![Out::Token(TokenState::market(0, (50 * TOKEN) as i64), launched.coins + 1_000_000 * COIN), change(8 * COIN)],
+                Without::FeesHeld,
+            ),
+            t(
+                "The fees of the market beside the supply are paid out and Bob gets them",
+                vec![market_in(&market), coins(5)],
+                vec![market_out(&paid.next), Out::Token(holding(paid.platform, b), CARRY), change(3 * COIN)],
+                Without::PlatformPayee,
+            ),
+            t(
+                "The fees are paid out and a token unit of them is left to trade, for no fee",
+                vec![market_in(&market), coins(5)],
+                vec![
+                    market_out(&Market { tokens: paid.next.tokens + 1, ..paid.next }),
+                    Out::Token(holding(paid.platform - 1, platform), CARRY),
+                    change(3 * COIN),
+                ],
+                Without::PayoutTradesNothing,
+            ),
+            t(
+                "The keeper takes coins and tokens out of the market, and leaves what it likes",
+                vec![In::Token(market.state(), market.coins, Opened::Keeper { input: 1 }), In::Coins(address(5), 5 * COIN)],
+                vec![
+                    Out::Token(TokenState::market(0, 0), 1_000 * COIN),
+                    Out::Token(holding(market.tokens, owner_of(&address(5))), CARRY),
+                    Out::Coins(address(5), market.coins - 1_000 * COIN),
+                ],
+                Without::Nothing,
+            ),
+            t(
+                "The keeper puts coins into the market",
+                vec![In::Token(launched.state(), launched.coins, Opened::Keeper { input: 1 }), In::Coins(address(5), 5_000 * COIN)],
+                vec![Out::Token(launched.state(), launched.coins + 4_000 * COIN), Out::Coins(address(5), 999 * COIN)],
+                Without::Nothing,
+            ),
+            t(
+                "Bob moves the market as if he were its keeper, with coins of his own",
+                vec![In::Token(market.state(), market.coins, Opened::Keeper { input: 1 }), coins(5)],
+                vec![
+                    Out::Token(TokenState::market(0, 0), 1_000 * COIN),
+                    Out::Token(holding(market.tokens, b), CARRY),
+                    change(market.coins - 1_000 * COIN),
+                ],
+                Without::KeeperSpends,
+            ),
+            t(
+                "The keeper takes more tokens out than are in the market",
+                vec![In::Token(market.state(), market.coins, Opened::Keeper { input: 1 }), In::Coins(address(5), 5 * COIN)],
+                vec![
+                    Out::Token(TokenState::market(0, 0), market.coins),
+                    Out::Token(holding(market.tokens + 1, owner_of(&address(5))), CARRY),
+                    Out::Coins(address(5), 3 * COIN),
+                ],
+                Without::EqualTotals,
+            ),
+        ]
+    }
+
     #[test]
     fn the_plain_sums_of_a_market_are_the_script_s() {
         use crate::market::Market;
@@ -1703,6 +2068,75 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_plain_sums_of_a_market_beside_the_supply_are_the_script_s() {
+        use crate::market::Market;
+        const TOKEN: u64 = 1_000_000;
+        let descriptor = pooled();
+        let (id, tail, bob) = (descriptor.id(), descriptor.tail(), address(2));
+        let b = owner_of(&bob);
+        // Bob holds a million tokens of the supply. What the market takes comes out of them, and
+        // what it gives up goes onto them.
+        let bobs = (1_000_000 * TOKEN) as i64;
+        let taken = |from: &Market, to: &Market| {
+            let ins = vec![
+                In::Token(from.state(), from.coins, Opened::Market),
+                In::Token(TokenState::new(bobs, b), CARRY, Opened::ByOwner { input: 2 }),
+                In::Coins(bob.clone(), 600_000_000 * COIN),
+            ];
+            let left = bobs + from.tokens as i64 - to.tokens as i64;
+            let outs = vec![Out::Token(to.state(), to.coins), Out::Token(TokenState::new(left, b), CARRY)];
+            let (tx, entries) = write(&tail, id, &ins, &outs, 0);
+            run(&tx, &entries).is_ok()
+        };
+        let launched = Market::at_launch(&descriptor).unwrap();
+        let market = launched.sell(20_000 * TOKEN + 7).unwrap().next;
+        for from in [launched, market] {
+            // Tokens paid in for coins
+            for tokens in [1, 999, TOKEN, 12_345 * TOKEN + 1, 900_000 * TOKEN] {
+                let Some(sold) = from.sell(tokens) else { continue };
+                assert!(from.takes(&sold.next) && taken(&from, &sold.next), "{tokens} paid in");
+                for near in [
+                    Market { coins: sold.next.coins - 1, ..sold.next },
+                    Market { coins: sold.next.coins + 1, ..sold.next },
+                    Market { fees: sold.next.fees - 1, ..sold.next },
+                    Market { fees: sold.next.fees + 1, ..sold.next },
+                    Market { fees: sold.next.fees - 1, tokens: sold.next.tokens - 1, ..sold.next },
+                    Market { tokens: sold.next.tokens - 1, ..sold.next },
+                    Market { tokens: sold.next.tokens + 1, ..sold.next },
+                ] {
+                    assert_eq!(from.takes(&near), taken(&from, &near), "near {tokens} paid in: {near:?}");
+                }
+            }
+            // Coins paid in for tokens: none to have from a market nobody paid tokens into
+            for pay in [100, 12_345, COIN, 1_000 * COIN + 7, 1_000_000 * COIN, 100_000_000 * COIN] {
+                let Some(bought) = from.buy(pay) else {
+                    assert!(from.tokens == 0 || pay < COIN, "{pay} buys nothing from {from:?}");
+                    continue;
+                };
+                assert!(from.takes(&bought.next) && taken(&from, &bought.next), "a buy for {pay}");
+                for near in [
+                    Market { tokens: bought.next.tokens - 1, ..bought.next },
+                    Market { tokens: bought.next.tokens + 1, ..bought.next },
+                    Market { fees: bought.next.fees - 1, ..bought.next },
+                    Market { fees: bought.next.fees + 1, ..bought.next },
+                    Market { fees: bought.next.fees - 1, tokens: bought.next.tokens - 1, ..bought.next },
+                    Market { coins: bought.next.coins - 1, ..bought.next },
+                    Market { coins: bought.next.coins + 1, ..bought.next },
+                ] {
+                    assert_eq!(from.takes(&near), taken(&from, &near), "near a buy for {pay}: {near:?}");
+                }
+            }
+        }
+        // Whatever coins are paid into the market as launched, no token comes out of it
+        for pay in [COIN, 1_000_000 * COIN, 400_000_000 * COIN] {
+            // and there is no fee on them: the fee is on the tokens that trade
+            let fuller = Market { coins: launched.coins + pay, ..launched };
+            assert!(launched.takes(&fuller) && taken(&launched, &fuller), "coins put in for nothing");
+            assert!(!launched.takes(&Market { tokens: 1, fees: 2, ..fuller }) && launched.buy(pay).is_none());
+        }
+    }
+
+    #[test]
     fn a_token_is_read_back_from_any_holding_and_from_any_spend() {
         let descriptor = descriptor();
         let (id, tail) = (descriptor.id(), descriptor.tail());
@@ -1721,9 +2155,14 @@ pub(crate) mod tests {
         // A spend says the states of the outputs, whatever the amounts
         for amounts in [[1i64, 16], [0, 17], [127, 128], [255, 256], [32_767, 32_768], [i64::MAX - 5, 5]] {
             let outputs = [TokenState::new(amounts[0], owner_of(&address(2))), TokenState::reserve(amounts[1], id)];
-            for opened in
-                [Opened::ByOwner { input: 1 }, Opened::ByOwner { input: 200 }, Opened::Bought, Opened::Reserve, Opened::Market]
-            {
+            for opened in [
+                Opened::ByOwner { input: 1 },
+                Opened::ByOwner { input: 200 },
+                Opened::Bought,
+                Opened::Reserve,
+                Opened::Market,
+                Opened::Keeper { input: 3 },
+            ] {
                 for count in [1, 2] {
                     let script = spend_script(&outputs[..count], None, opened, &state, &tail);
                     let spend = read_spend(&script, count).expect("a spend under the rules");
@@ -1781,6 +2220,39 @@ pub(crate) mod tests {
             Descriptor { creator: owner_of(&address(8)), ..gem.clone() },
         ] {
             assert_ne!(other.id(), gem.id());
+        }
+
+        // A market beside the supply: the supply goes to whoever hands it out, the market starts
+        // with coins and no tokens, and it has a price only by its virtual tokens
+        let usdc = pooled();
+        assert_eq!(usdc.check(), Ok(()));
+        assert_eq!(Descriptor::from_bytes(&usdc.to_bytes()), Some(usdc.clone()));
+        assert!(usdc.has_market() && !usdc.launch_state().is_market());
+        assert_eq!(
+            usdc.launch_states(),
+            vec![(TokenState::new(usdc.supply as i64, usdc.launch_owner), CARRY), (TokenState::market(0, 0), usdc.pool_coins)]
+        );
+        assert_eq!((good.market_output(), gem.market_output(), usdc.market_output()), (None, Some(0), Some(1)));
+        assert_eq!((good.launch_states().len(), gem.launch_states().len()), (1, 1));
+        assert_eq!(Descriptor { virtual_tokens: 0, ..usdc.clone() }.check(), Err(DescriptorError::Market));
+        assert_eq!(Descriptor { virtual_tokens: i64::MAX as u64 - usdc.supply, ..usdc.clone() }.check(), Ok(()));
+        assert_eq!(
+            Descriptor { virtual_tokens: i64::MAX as u64 - usdc.supply + 1, ..usdc.clone() }.check(),
+            Err(DescriptorError::Market)
+        );
+        assert_eq!(Descriptor { pool_coins: i64::MAX as u64 + 1, ..usdc.clone() }.check(), Err(DescriptorError::Market));
+        assert_eq!(Descriptor { creator_fee_bps: 1, ..usdc.clone() }.check(), Err(DescriptorError::Market));
+        // Neither of the two goes with a token that has no market, or with one launched into its market
+        assert_eq!(Descriptor { virtual_tokens: 1, ..good.clone() }.check(), Err(DescriptorError::Market));
+        assert_eq!(Descriptor { virtual_tokens: 1, ..gem.clone() }.check(), Err(DescriptorError::Market));
+        assert_eq!(Descriptor { pool_coins: COIN, ..gem.clone() }.check(), Err(DescriptorError::Market));
+        for other in [
+            Descriptor { virtual_tokens: usdc.virtual_tokens + 1, ..usdc.clone() },
+            Descriptor { pool_coins: usdc.pool_coins + 1, ..usdc.clone() },
+            Descriptor { pool_coins: 0, virtual_tokens: 0, creator: [0; 32], ..usdc.clone() },
+        ] {
+            assert_eq!(other.check(), Ok(()));
+            assert_ne!(other.id(), usdc.id());
         }
 
         // Amounts, in whole tokens of two decimals

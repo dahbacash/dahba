@@ -32,6 +32,9 @@ kaspa-utils-tower.workspace = true
 kaspa-utxoindex.workspace = true
 
 async-trait.workspace = true
+futures.workspace = true
+rand.workspace = true
+kaspa-wrpc-client.workspace = true
 log.workspace = true
 tokio.workspace = true
 triggered.workspace = true

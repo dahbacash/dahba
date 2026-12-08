@@ -366,6 +366,9 @@ impl HandleRelayInvsFlow {
     // Send the block to IBD flow via the dedicated job channel. If the channel has a pending job, we prefer
     // the block with higher blue work, since it is usually more recent
     fn try_trigger_ibd(&self, block: Block) -> Result<(), ProtocolError> {
+        if self.ctx.leaves_the_chain_to_another_peer(&self.router) {
+            return Ok(());
+        }
         match self.ibd_sender.try_send(block.clone(), |b, c| if b.header.blue_work > c.header.blue_work { b } else { c }) {
             Ok(_) | Err(TrySendError::Full(_)) => Ok(()),
             Err(TrySendError::Closed(_)) => Err(ProtocolError::ConnectionClosed), // This indicates that IBD flow has exited

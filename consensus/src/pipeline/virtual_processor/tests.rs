@@ -312,6 +312,81 @@ async fn double_search_disqualified_test() {
     ctx.assert_tips_num(1);
 }
 
+/// A node that holds a fixed point follows no chain that the block is not on, whatever work is in
+/// the chain; once the key ends the fixed points the node follows the most work again; and a newer
+/// fixed point brings it back, as long as finality allows.
+#[tokio::test]
+async fn a_chain_without_the_fixed_point_is_not_followed() {
+    use kaspa_consensus_core::fixed_point::FixedPoint;
+    kaspa_core::log::try_init_logger("info");
+    let build = || ConfigBuilder::new(MAINNET_PARAMS).skip_proof_of_work().build();
+    // What a node has been told, as the part that talks to peers writes it (the signature is checked there)
+    let told = |serial, block: Hash| FixedPoint { serial, block, signature: [0; 64] };
+
+    // The network's chain: ten blocks, one after another
+    let config = build();
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+    let mut chain = Vec::new();
+    for _ in 0..10 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await.assert_valid_utxo_tip();
+        chain.push(ctx.consensus.get_sink());
+    }
+    let sink = ctx.consensus.get_sink();
+
+    // Another chain from the same first block, mined where nobody saw it: twice as long. (Its own
+    // configuration: it has been told nothing.)
+    let other_config = build();
+    let mut other = TestContext::new(TestConsensus::new(&other_config));
+    let mut other_chain = Vec::new();
+    for _ in 0..24 {
+        other.build_block_template_row(7..8);
+        let block = other.current_templates.back().unwrap().block.clone().to_immutable();
+        other.validate_and_insert_row().await;
+        other_chain.push(block);
+    }
+    let other_tip = |n: usize| other_chain[n - 1].header.hash;
+    assert!(!chain.contains(&other_tip(1)), "two chains");
+
+    // The key holds the fifth block final. A block the node has not got changes nothing by itself.
+    assert!(config.fixed_point.take(told(1, chain[4])));
+    assert!(!other_config.fixed_point.take(told(0, chain[4])) || other_config.fixed_point.block() == Some(chain[4]));
+
+    // The longer chain arrives. It is stored, and it is not followed.
+    for block in other_chain[..20].iter().cloned() {
+        ctx.validate_and_insert_block(block).await;
+    }
+    assert_eq!(ctx.consensus.get_sink(), sink, "the node stays on the chain of the fixed point");
+    assert_eq!(BlockHashSet::from_iter([sink, other_tip(20)]), BlockHashSet::from_iter(ctx.consensus.get_tips().into_iter()));
+    assert!(!ctx.consensus.get_virtual_parents().contains(&other_tip(20)));
+    assert_eq!(ctx.consensus.get_block_status(other_tip(20)), Some(BlockStatus::StatusUTXOPendingVerification), "a block all the same");
+
+    // The node's next block is built on its own chain
+    ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+    let next = ctx.consensus.get_sink();
+    assert!(ctx.consensus.reachability_service().is_chain_ancestor_of(sink, next));
+    assert!(ctx.consensus.reachability_service().is_chain_ancestor_of(chain[4], next));
+
+    // A fixed point at a block this node does not have holds it to nothing
+    assert!(config.fixed_point.take(told(2, 777.into())));
+    ctx.validate_and_insert_block(other_chain[20].clone()).await;
+    assert_eq!(ctx.consensus.get_sink(), other_tip(21), "with nothing to hold to, the most work is followed");
+    // Back to the fifth block: the node returns to its chain (finality is far longer than this)
+    assert!(config.fixed_point.take(told(3, chain[4])));
+    ctx.validate_and_insert_block(other_chain[21].clone()).await;
+    assert_eq!(ctx.consensus.get_sink(), next, "a newer fixed point brings the node back");
+
+    // The key ends the fixed points: the chain with the most work is followed, as on a network without a key
+    assert!(config.fixed_point.take(told(4, kaspa_hashes::ZERO_HASH)));
+    assert_eq!(config.fixed_point.block(), None);
+    ctx.validate_and_insert_block(other_chain[22].clone()).await;
+    assert_eq!(ctx.consensus.get_sink(), other_tip(23));
+
+    // And starts them again, at a block of the chain that is followed now: nothing changes
+    assert!(config.fixed_point.take(told(5, other_tip(10))));
+    ctx.validate_and_insert_block(other_chain[23].clone()).await;
+    assert_eq!(ctx.consensus.get_sink(), other_tip(24));
+}
+
 fn new_miner_data() -> MinerData {
     let secp = secp256k1::Secp256k1::new();
     let mut rng = rand::thread_rng();
@@ -396,4 +471,95 @@ async fn inactivity_shortcut_advances_one_block_per_chain_step() {
         let expected = chain[i - 3];
         assert_eq!(ctx.consensus.smt_block_metadata(hash).inactivity_shortcut_block(), expected, "block index {i}");
     }
+}
+
+/// The leaves `get_wallet_chain` gives are worked out at the first ask and read from the store from
+/// then on: the answer is the same bytes either way.
+#[tokio::test]
+async fn wallet_chain_leaves_are_kept_after_the_first_ask() {
+    use crate::model::stores::wallet_leaves::{WalletLeaves, WalletLeavesStore, WalletLeavesStoreReader};
+    use dahba_shielded::reward::{reward_commitment, template_only_script};
+    use kaspa_consensus_core::{shielded::is_shielded_reward, subnets::SUBNETWORK_ID_COINBASE, wallet_chain::decode};
+    use kaspa_database::prelude::StoreResultExt;
+    use std::sync::Arc;
+
+    let config = ConfigBuilder::new(MAINNET_PARAMS).skip_proof_of_work().build();
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+
+    // Rewards to a shielded address, with a row of two blocks so that one coinbase pays two of
+    // them, then rewards to a public script: the chain blocks that accept those have no leaves
+    ctx.miner_data = MinerData::new(template_only_script(), vec![]);
+    for width in [1, 1, 2, 1, 1] {
+        ctx.build_block_template_row(0..width).validate_and_insert_row().await;
+    }
+    ctx.miner_data = new_miner_data();
+    for _ in 0..3 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+    }
+
+    let store = ctx.consensus.wallet_leaves_store.clone();
+    let ask = || ctx.consensus.get_wallet_chain(config.genesis.hash, None).unwrap();
+    let chain = ctx.consensus.get_virtual_chain_from_block(config.genesis.hash, None).unwrap().added;
+    assert_eq!(chain.len(), 8);
+    assert!(chain.iter().all(|hash| store.get(*hash).optional().unwrap().is_none()), "nothing is kept before a wallet asks");
+
+    let (removed, first, count) = ask();
+    assert!(!removed);
+    assert_eq!(count, 8);
+
+    // What the answer holds: the leaf of each reward, as anyone works it out from the coinbase
+    let blocks = decode(&first).unwrap();
+    assert_eq!(blocks.iter().map(|block| block.hash).collect::<Vec<_>>(), chain);
+    let mut with_leaves = Vec::new();
+    for block in &blocks {
+        let mut expected: WalletLeaves = Vec::new();
+        for transaction in &block.transactions {
+            for (index, output) in transaction.outputs.iter().enumerate() {
+                if transaction.subnetwork_id == SUBNETWORK_ID_COINBASE && is_shielded_reward(&output.script_public_key) {
+                    let leaf = reward_commitment(transaction.id, index as u32, output.script_public_key.script(), output.value);
+                    assert!(leaf.is_some());
+                    assert_eq!(output.leaf, leaf);
+                    expected.push(leaf);
+                } else {
+                    assert_eq!(output.leaf, None);
+                }
+            }
+        }
+        // And what the store holds after the ask: the same leaves in the same order
+        let kept = store.get(block.hash).optional().unwrap();
+        if expected.is_empty() {
+            assert!(kept.is_none(), "a block without rewards has no record");
+        } else {
+            assert_eq!(*kept.unwrap(), expected);
+            with_leaves.push((block.hash, expected));
+        }
+    }
+    assert!(with_leaves.len() >= 4, "the shielded rewards were accepted");
+    assert!(with_leaves.iter().any(|(_, leaves)| leaves.len() == 2), "one coinbase paid two rewards");
+    assert!(with_leaves.len() < blocks.len(), "and the public ones too");
+
+    // The second ask reads the store, and says the same
+    assert_eq!(ask().1, first);
+
+    // That it reads the store shows with a record changed by hand: the answer follows it
+    let (changed, leaves) = with_leaves.iter().find(|(_, leaves)| leaves.len() == 2).unwrap().clone();
+    let marked: WalletLeaves = vec![Some([0xab; 32]), None];
+    store.insert(changed, Arc::new(marked.clone())).unwrap();
+    let answer = decode(&ask().1).unwrap();
+    let given: WalletLeaves = answer
+        .iter()
+        .find(|block| block.hash == changed)
+        .unwrap()
+        .transactions
+        .iter()
+        .flat_map(|transaction| transaction.outputs.iter())
+        .filter(|output| is_shielded_reward(&output.script_public_key))
+        .map(|output| output.leaf)
+        .collect();
+    assert_eq!(given, marked);
+
+    // A record that is not as long as the block's rewards is not used: made again and written over
+    store.insert(changed, Arc::new(vec![Some([0xab; 32])])).unwrap();
+    assert_eq!(ask().1, first);
+    assert_eq!(*store.get(changed).unwrap(), leaves);
 }

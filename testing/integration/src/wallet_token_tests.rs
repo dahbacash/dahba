@@ -4,14 +4,22 @@
 use crate::{
     common::daemon::Daemon,
     shielded_tests::daemons::{args, mine},
+    wallet_tests::mine_privately,
 };
 use dahba_wallet::{CARRY, Destination, Error, RESERVE_COINS, Source, State, TokenPlan, Wallet, new_phrase};
 use kaspa_addresses::{Address, Version};
 use kaspa_consensus::params::SIMNET_PARAMS;
-use kaspa_consensus_core::{constants::SOMPI_PER_KASPA, network::NetworkType};
+use kaspa_consensus_core::{
+    constants::SOMPI_PER_KASPA,
+    network::NetworkType,
+    shielded::REWARD_ANCHOR_INTERVAL,
+    wallet_place::{CHAIN_PLACES_DIR, chain_place_name},
+};
 use kaspa_grpc_client::GrpcClient;
 use kaspa_hashes::Hash;
 use kaspa_rpc_core::api::rpc::RpcApi;
+use kaspad_lib::args::Args;
+use std::collections::HashMap;
 
 const COIN: u64 = SOMPI_PER_KASPA;
 /// One whole token of a token that counts in 8 decimals
@@ -93,7 +101,9 @@ pub(crate) async fn pay(
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn wallet_tokens() {
     kaspa_core::log::try_init_logger("INFO");
-    let mut kaspad = Daemon::new_random_with_args(args(), 10);
+    // In a folder of the test's own: the chain's places are files beside the node (see Dave, below)
+    let appdir = tempfile::tempdir().unwrap();
+    let mut kaspad = Daemon::new_in_dir(Args { wallet_places: true, ..args() }, appdir.path(), 10);
     let client = kaspad.start().await;
     let blank_address = Address::new(kaspad.network.into(), Version::PubKey, &[0; 32]);
 
@@ -297,6 +307,157 @@ async fn wallet_tokens() {
     let alices: Vec<_> =
         alice.token_balances().into_iter().map(|balance| (balance.descriptor.ticker, balance.public, balance.private)).collect();
     assert_eq!(alices, [("BOB".to_string(), 0, 5), ("TEST".to_string(), 150_000 * TOKEN, 20_000 * TOKEN)]);
+
+    // A long stretch of blocks that hold a reward and nothing else, as the real networks have.
+    // Carol's phrase is made in the middle of it.
+    let nobody = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
+    let rewards = nobody.reward_addresses();
+    mine_privately(&client, &rewards, 6 * REWARD_ANCHOR_INTERVAL).await;
+    let made_at = client.get_block_dag_info().await.unwrap().sink;
+    mine_privately(&client, &rewards, 3 * REWARD_ANCHOR_INTERVAL).await;
+    alice.sync(&client).await.unwrap();
+    bob.sync(&client).await.unwrap();
+    // What every wallet knows of tokens whoever it is: the tokens, their reserves and markets, and
+    // the tree of each one's private side
+    let of_all = |wallet: &Wallet| {
+        let tokens = &wallet.state.tokens;
+        let holdings: HashMap<_, _> =
+            tokens.holdings.iter().filter(|(_, holding)| holding.path.is_none()).map(|(at, holding)| (*at, holding.clone())).collect();
+        let mut trees: Vec<_> = tokens.pools.iter().map(|(id, pool)| (*id, pool.followed, pool.tree.size(), pool.tree.root())).collect();
+        trees.sort();
+        (tokens.known.clone(), holdings, trees)
+    };
+
+    // Alice's phrase read by passing over those blocks finds what she has, to the last note
+    let mut passing = Wallet::new(&alice_phrase, NetworkType::Simnet, State::default()).unwrap();
+    passing.pass_over_rewards(true);
+    passing.sync(&client).await.unwrap();
+    assert!(passing.passed_over() > 5 * REWARD_ANCHOR_INTERVAL, "{} leaves passed over", passing.passed_over());
+    assert!(passing.tokens_on());
+    assert_eq!(passing.state.cursor, alice.state.cursor);
+    assert_eq!(passing.balance(), alice.balance());
+    assert_eq!((held(&passing, id), held(&passing, bobs.token)), (held(&alice, id), held(&alice, bobs.token)));
+    assert_eq!(passing.state.tokens.activity, alice.state.tokens.activity);
+    assert_eq!((passing.state.tree.size(), passing.state.tree.root()), (alice.state.tree.size(), alice.state.tree.root()));
+    assert_eq!(of_all(&passing), of_all(&alice));
+    // And spends a private note of a token it found that way
+    pay(&client, &blank_address, &mut passing, |passing| {
+        passing.plan_token(id, Source::Private, to_bob_private.clone(), 5_000 * TOKEN, feerate)
+    })
+    .await;
+    alice.sync(&client).await.unwrap();
+    bob.sync(&client).await.unwrap();
+    assert_eq!((held(&alice, id), held(&bob, id)), ((150_000, 15_000), (680_000, 155_000)));
+
+    // Carol's wallet is made new. Nothing of before can be hers, and she is left under the block
+    // she was made at without reading the rewards of before: with every token as the others have it.
+    let mut carol = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
+    carol.made_new(made_at);
+    assert!(carol.passes_to_where_made() && !carol.begins_where_made());
+    carol.sync(&client).await.unwrap();
+    assert!(!carol.passes_to_where_made() && carol.tokens_on());
+    assert!(carol.passed_over() > 3 * REWARD_ANCHOR_INTERVAL, "{} leaves passed over", carol.passed_over());
+    // The blocks since she was made she read one by one
+    assert!(carol.passed_over() < 6 * REWARD_ANCHOR_INTERVAL + 400, "{} leaves passed over", carol.passed_over());
+    assert_eq!(carol.state.cursor, alice.state.cursor);
+    assert_eq!((carol.state.tree.size(), carol.state.tree.root()), (alice.state.tree.size(), alice.state.tree.root()));
+    assert_eq!(of_all(&carol), of_all(&alice));
+    assert_eq!((carol.token(id), carol.balance().public, carol.token_balances().len()), (Some(&token), 0, 0));
+    // She is paid coins and tokens, on both sides, and pays tokens on from both: her trees are the chain's
+    let plan = alice.plan(Source::Public, Destination::Public(carol.public_address()), alice.balance().public / 4, feerate).unwrap();
+    alice.send(&client, &plan).await.unwrap();
+    confirm(&client, &blank_address, &mut [&mut alice, &mut carol]).await;
+    let to_carol = Destination::Public(carol.public_address());
+    let to_carol_private = alice.parse_destination(&carol.private_address()).unwrap();
+    // A private payment of a token pays its fee out of private coins
+    let plan = alice.plan(Source::Private, to_carol_private.clone(), 2 * COIN, feerate).unwrap();
+    alice.send(&client, &plan).await.unwrap();
+    confirm(&client, &blank_address, &mut [&mut alice, &mut carol]).await;
+    assert_eq!(carol.balance().private, 2 * COIN);
+    pay(&client, &blank_address, &mut alice, |alice| alice.plan_token(id, Source::Public, to_carol.clone(), 1_000 * TOKEN, feerate)).await;
+    pay(&client, &blank_address, &mut bob, |bob| bob.plan_token(id, Source::Private, to_carol_private.clone(), 2_000 * TOKEN, feerate))
+        .await;
+    carol.sync(&client).await.unwrap();
+    assert_eq!(held(&carol, id), (1_000, 2_000));
+    pay(&client, &blank_address, &mut carol, |carol| carol.plan_token(id, Source::Private, to_bob_private.clone(), 500 * TOKEN, feerate))
+        .await;
+    pay(&client, &blank_address, &mut carol, |carol| carol.plan_token(id, Source::Public, to_alice.clone(), 400 * TOKEN, feerate)).await;
+    alice.sync(&client).await.unwrap();
+    bob.sync(&client).await.unwrap();
+    assert_eq!(held(&carol, id), (600, 1_500));
+    assert_eq!((held(&alice, id), held(&bob, id)), ((149_400, 15_000), (680_000, 153_500)));
+    assert_eq!(of_all(&carol), of_all(&alice));
+
+    // Dave's wallet is made new on a node that hands out the chain's places: what a wallet that
+    // owns nothing has read up to a block, left in the node's folder by a program beside it
+    // (`dahba-placer`). He begins at the newest one under the block he was made at and passes
+    // over nothing: what a new wallet costs no longer grows with the chain.
+    let chain_places = appdir.path().join(kaspad.network.to_prefixed()).join("wallet-places").join(CHAIN_PLACES_DIR);
+    let mut placer = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
+    placer.pass_over_rewards(true);
+    // No place yet: a wallet made now is handed none, and passes over the chain as Carol did
+    let before_any = client.get_block_dag_info().await.unwrap().sink;
+    assert!(Wallet::ask_for_chain_place(&client, before_any).await.is_none());
+    placer.sync(&client).await.unwrap();
+    assert_eq!(placer.state.cursor, alice.state.cursor);
+    let left = placer.chain_place().expect("it owns nothing");
+    dahba_placer::leave(&chain_places, &left).unwrap();
+    // Nor is a wallet made before that place: it would stand past where it was made
+    assert!(Wallet::ask_for_chain_place(&client, before_any).await.is_none());
+    // Anybody may ask for the newest; nobody can write one through the node
+    let newest = client.get_wallet_place_under(chain_place_name(), 0).await.unwrap();
+    assert_eq!((newest.version, &newest.place), (left.blue_score, &left.bytes));
+    let secret = Hash::from_bytes([9; 32]);
+    assert!(client.put_wallet_place(chain_place_name(), secret, u64::MAX, vec![1; 64]).await.is_err());
+
+    mine_privately(&client, &rewards, 40).await;
+    let made_at = client.get_block_dag_info().await.unwrap().sink;
+    mine_privately(&client, &rewards, 20).await;
+    let mut dave = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
+    dave.made_new(made_at);
+    let made = dave.made_block().expect("made new on a network with tokens");
+    let (place, under) = Wallet::ask_for_chain_place(&client, made).await.expect("the node hands out the place under his block");
+    assert_eq!(place, left.bytes);
+    assert!(dave.take_chain_place(&place, made, under));
+    assert!(!dave.passes_to_where_made() && dave.tokens_on());
+    assert_eq!(dave.state.cursor, Some(left.cursor));
+    dave.sync(&client).await.unwrap();
+    alice.sync(&client).await.unwrap();
+    bob.sync(&client).await.unwrap();
+    assert_eq!(dave.passed_over(), 0);
+    assert_eq!(dave.state.cursor, alice.state.cursor);
+    assert_eq!((dave.state.tree.size(), dave.state.tree.root()), (alice.state.tree.size(), alice.state.tree.root()));
+    assert_eq!(of_all(&dave), of_all(&alice));
+    assert_eq!((dave.token(id), dave.balance().public, dave.token_balances().len()), (Some(&token), 0, 0));
+    // He is paid coins and tokens on both sides and pays them on: his trees prove
+    let plan = alice.plan(Source::Public, Destination::Public(dave.public_address()), alice.balance().public / 4, feerate).unwrap();
+    alice.send(&client, &plan).await.unwrap();
+    confirm(&client, &blank_address, &mut [&mut alice, &mut dave]).await;
+    let to_dave = Destination::Public(dave.public_address());
+    let to_dave_private = alice.parse_destination(&dave.private_address()).unwrap();
+    let plan = alice.plan(Source::Private, to_dave_private.clone(), 2 * COIN, feerate).unwrap();
+    alice.send(&client, &plan).await.unwrap();
+    confirm(&client, &blank_address, &mut [&mut alice, &mut dave]).await;
+    assert_eq!(dave.balance().private, 2 * COIN);
+    pay(&client, &blank_address, &mut alice, |alice| alice.plan_token(id, Source::Public, to_dave.clone(), 1_000 * TOKEN, feerate)).await;
+    pay(&client, &blank_address, &mut bob, |bob| bob.plan_token(id, Source::Private, to_dave_private.clone(), 2_000 * TOKEN, feerate))
+        .await;
+    dave.sync(&client).await.unwrap();
+    assert_eq!(held(&dave, id), (1_000, 2_000));
+    pay(&client, &blank_address, &mut dave, |dave| dave.plan_token(id, Source::Private, to_bob_private.clone(), 500 * TOKEN, feerate))
+        .await;
+    pay(&client, &blank_address, &mut dave, |dave| dave.plan_token(id, Source::Public, to_alice.clone(), 400 * TOKEN, feerate)).await;
+    alice.sync(&client).await.unwrap();
+    assert_eq!(held(&dave, id), (600, 1_500));
+    assert_eq!(of_all(&dave), of_all(&alice));
+    // And the program beside the node goes on from the place it left, with another phrase
+    let state = Wallet::chain_place_state(NetworkType::Simnet, &dahba_placer::newest(&chain_places).unwrap().1).unwrap();
+    let mut placer = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, state).unwrap();
+    placer.pass_over_rewards(true);
+    placer.sync(&client).await.unwrap();
+    assert_eq!(placer.state.cursor, alice.state.cursor);
+    assert_eq!(of_all(&placer), of_all(&alice));
+    assert!(placer.chain_place().is_some_and(|place| place.blue_score > left.blue_score));
 
     println!(
         "token fees at {feerate} a gram: launch {}, public {public_fee}, make private {shield_fee}, private {private_fee}, make public {unshield_fee}",

@@ -256,6 +256,61 @@ pub trait RpcApi: Sync + Send + AnySync {
         request: GetShieldedFrontierRequest,
     ) -> RpcResult<GetShieldedFrontierResponse>;
 
+    /// What a wallet reads of the chain after `start_hash`, a stretch at a time. With a
+    /// confirmation count, the newest blocks that have not got that many confirmations yet are
+    /// left out.
+    async fn get_wallet_chain(&self, start_hash: RpcHash, min_confirmation_count: Option<u64>) -> RpcResult<GetWalletChainResponse> {
+        self.get_wallet_chain_call(None, GetWalletChainRequest::new(start_hash, min_confirmation_count)).await
+    }
+    async fn get_wallet_chain_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetWalletChainRequest,
+    ) -> RpcResult<GetWalletChainResponse>;
+
+    /// What a wallet that has read the chain up to `start_hash` needs to pass over the blocks that
+    /// hold nothing for it. With a confirmation count, the wallet is left that far below the
+    /// newest block.
+    async fn get_wallet_skip(&self, start_hash: RpcHash, min_confirmation_count: Option<u64>) -> RpcResult<GetWalletSkipResponse> {
+        self.get_wallet_skip_call(None, GetWalletSkipRequest::new(start_hash, min_confirmation_count, false)).await
+    }
+    /// The same with the answer in the short form, which a node knows from API revision 3
+    async fn get_wallet_skip_short(
+        &self,
+        start_hash: RpcHash,
+        min_confirmation_count: Option<u64>,
+    ) -> RpcResult<GetWalletSkipResponse> {
+        self.get_wallet_skip_call(None, GetWalletSkipRequest::new(start_hash, min_confirmation_count, true)).await
+    }
+    async fn get_wallet_skip_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetWalletSkipRequest,
+    ) -> RpcResult<GetWalletSkipResponse>;
+
+    /// The place a wallet left under `name` (see `kaspa_consensus_core::wallet_place`): empty
+    /// where the node keeps none. A node knows the call from API revision 4, and answers it only
+    /// if it keeps places.
+    async fn get_wallet_place(&self, name: RpcHash) -> RpcResult<WalletPlaceResponse> {
+        self.wallet_place_call(None, WalletPlaceRequest { name, secret: None, version: 0, place: vec![], relay: 0 }).await
+    }
+    /// The newest of the chain's places a node hands out that was read up to a block of `version`
+    /// blue score or less (see `kaspa_consensus_core::wallet_place::chain_place_name`): empty
+    /// where it has none that old. Only ever a place whose block is in the node's chain.
+    async fn get_wallet_place_under(&self, name: RpcHash, version: u64) -> RpcResult<WalletPlaceResponse> {
+        self.wallet_place_call(None, WalletPlaceRequest { name, secret: None, version, place: vec![], relay: 0 }).await
+    }
+    /// Leaves a wallet's place with the node, under the name `secret` gives. The node keeps it if
+    /// it is newer than the one it has, and answers with the version it then holds.
+    async fn put_wallet_place(&self, name: RpcHash, secret: RpcHash, version: u64, place: Vec<u8>) -> RpcResult<WalletPlaceResponse> {
+        self.wallet_place_call(None, WalletPlaceRequest { name, secret: Some(secret), version, place, relay: 0 }).await
+    }
+    async fn wallet_place_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: WalletPlaceRequest,
+    ) -> RpcResult<WalletPlaceResponse>;
+
     /// Requests information about a specific subnetwork.
     async fn get_subnetwork(&self, subnetwork_id: RpcSubnetworkId) -> RpcResult<GetSubnetworkResponse> {
         self.get_subnetwork_call(None, GetSubnetworkRequest::new(subnetwork_id)).await

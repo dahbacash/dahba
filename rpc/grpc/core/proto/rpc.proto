@@ -1152,6 +1152,68 @@ message GetShieldedFrontierResponseMessage {
   RPCError error = 1000;
 }
 
+// GetWalletChainRequestMessage asks for what a wallet reads of the chain after
+// startHash. With a confirmation count, the newest blocks that have not got
+// that many confirmations yet are left out.
+message GetWalletChainRequestMessage {
+  string startHash = 1;
+  optional uint64 minConfirmationCount = 2;
+}
+
+message GetWalletChainResponseMessage {
+  // Blocks from startHash on have left the chain, so a wallet that read them
+  // has to go back.
+  bool removed = 1;
+  // The records of the chain blocks after startHash, in chain order, as
+  // kaspa_consensus_core::wallet_chain::encode writes them. A stretch at a
+  // time, so a wallet asks again from the last block it was given.
+  bytes blocks = 2;
+  // How many records blocks holds.
+  uint64 blockCount = 3;
+
+  RPCError error = 1000;
+}
+
+// GetWalletSkipRequestMessage asks for what a wallet that has read the chain up
+// to startHash needs to pass over the blocks that hold nothing for it. With a
+// confirmation count, the wallet is left that far below the newest block.
+message GetWalletSkipRequestMessage {
+  string startHash = 1;
+  optional uint64 minConfirmationCount = 2;
+  // The answer in the short form (kaspa_consensus_core::wallet_skip::encode_short).
+  bool short = 3;
+}
+
+message GetWalletSkipResponseMessage {
+  // startHash has left the chain, so a wallet that read it has to go back.
+  bool removed = 1;
+  // The answer, as kaspa_consensus_core::wallet_skip::encode writes it, or
+  // encode_short where the short form was asked for.
+  bytes skip = 2;
+
+  RPCError error = 1000;
+}
+
+// WalletPlaceRequestMessage leaves a wallet's place with the node (with a
+// secret), or asks for the one it keeps under name (without).
+message WalletPlaceRequestMessage {
+  string name = 1;
+  optional string secret = 2;
+  uint64 version = 3;
+  bytes place = 4;
+  // Not 0 where the call comes from another node that keeps places with this
+  // one: the number that node made for itself.
+  uint64 relay = 5;
+}
+
+message WalletPlaceResponseMessage {
+  uint64 version = 1;
+  // Empty where the node keeps none, and to a call that left one.
+  bytes place = 2;
+
+  RPCError error = 1000;
+}
+
 // GetSeqCommitLaneProofRequestMessage requests the witness needed to prove a
 // single KIP-21 lane against the seq_commit carried in blockHash's header.
 //

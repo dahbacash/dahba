@@ -77,6 +77,7 @@ use kaspa_consensus_notify::{
 use kaspa_consensusmanager::SessionLock;
 use kaspa_core::{debug, info, time::unix_now, trace, warn};
 use kaspa_database::prelude::{StoreError, StoreResultExt, StoreResultUnitExt};
+use kaspa_consensus_core::fixed_point::FixedPointCell;
 use kaspa_hashes::{Hash, ZERO_HASH};
 use kaspa_muhash::MuHash;
 use kaspa_notify::{events::EventType, notifier::Notify};
@@ -101,8 +102,19 @@ use std::{
     cmp::min,
     collections::{BinaryHeap, HashMap, VecDeque},
     ops::Deref,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// How many candidates for the sink one search turns down for the fixed point and still looks
+/// under (at their parents) for a block that keeps it. None in the life of an honest network, a
+/// few when two miners' blocks cross as a fixed point arrives. A miner with most of the power who
+/// builds a chain against the fixed point that takes in the honest blocks as it goes could make
+/// every search walk the whole of that chain; past this many the search stops looking under and
+/// stays with what it has.
+const FIXED_POINT_SEARCH_DEPTH: usize = 256;
 
 pub struct VirtualStateProcessor {
     // Channels
@@ -125,6 +137,11 @@ pub struct VirtualStateProcessor {
     pub(super) block_version: u16,
 
     // Stores
+    /// The newest fixed point the node has been told (see `kaspa_consensus_core::fixed_point`)
+    pub(super) fixed_point: FixedPointCell,
+    /// When the node last said that it turned a chain down for the fixed point (unix seconds)
+    fixed_point_said: AtomicU64,
+
     pub(super) statuses_store: Arc<RwLock<DbStatusesStore>>,
     pub(super) ghostdag_store: Arc<DbGhostdagStore>,
     pub(super) headers_store: Arc<DbHeadersStore>,
@@ -197,8 +214,11 @@ impl VirtualStateProcessor {
         notification_root: Arc<ConsensusNotificationRoot>,
         counters: Arc<ProcessingCounters>,
         mining_rules: Arc<MiningRules>,
+        fixed_point: FixedPointCell,
     ) -> Self {
         Self {
+            fixed_point,
+            fixed_point_said: AtomicU64::new(0),
             receiver,
             pruning_sender,
             pruning_receiver,
@@ -1010,21 +1030,61 @@ impl VirtualStateProcessor {
     ) -> (Hash, VecDeque<Hash>) {
         // TODO (relaxed): additional tests
 
-        let mut heap = tips
-            .into_iter()
-            .map(|block| SortableBlock { hash: block, blue_work: self.ghostdag_store.get_blue_work(block).unwrap() })
-            .collect::<BinaryHeap<_>>();
+        // The block the network's key holds final: the sink has it on its chain, like the finality point
+        let mut fixed_point = self.fixed_point_in_force(finality_point);
+        let all_tips = if fixed_point.is_some() { tips.clone() } else { Vec::new() };
+
+        let to_heap = |tips: Vec<Hash>| {
+            tips.into_iter()
+                .map(|block| SortableBlock { hash: block, blue_work: self.ghostdag_store.get_blue_work(block).unwrap() })
+                .collect::<BinaryHeap<_>>()
+        };
+        let mut heap = to_heap(tips);
 
         // The initial diff point is the previous sink
         let mut diff_point = prev_sink;
+        // How many candidates were turned down for the fixed point so far
+        let mut turned_down = 0;
 
         // We maintain the following invariant: `heap` is an antichain.
         // It holds at step 0 since tips are an antichain, and remains through the loop
         // since we check that every pushed block is not in the past of current heap
         // (and it can't be in the future by induction)
         loop {
-            let candidate = heap.pop().expect("valid sink must exist").hash;
-            if self.reachability_service.is_chain_ancestor_of(finality_point, candidate) {
+            let candidate = match heap.pop() {
+                Some(candidate) => candidate.hash,
+                None if fixed_point.is_some_and(|fixed| self.reachability_service.is_chain_ancestor_of(fixed, prev_sink)) => {
+                    // Nothing better was found on the fixed point's chain (the search gave up looking under
+                    // the chains it turned down, see `FIXED_POINT_SEARCH_DEPTH`). The sink of before is on
+                    // that chain and was valid, so the node stays with it.
+                    let stayed = self.calculate_utxo_state_relatively(stores, diff, diff_point, prev_sink);
+                    assert_eq!(stayed, prev_sink, "the sink of before has a valid UTXO state");
+                    return (prev_sink, VecDeque::new());
+                }
+                None if fixed_point.is_some() => {
+                    // No block with the fixed point on its chain can be the sink here: the block itself did
+                    // not pass this node's own check of its transactions. A node cannot follow what it holds
+                    // to be invalid, so it goes on as if it had been told nothing.
+                    warn!(
+                        "The fixed point {} is not a block this node can build on. It is not held to. Is this node of the newest version?",
+                        fixed_point.unwrap()
+                    );
+                    fixed_point = None;
+                    turned_down = 0;
+                    heap = to_heap(all_tips.clone());
+                    continue;
+                }
+                None => panic!("valid sink must exist"),
+            };
+            let on_final_chain = self.reachability_service.is_chain_ancestor_of(finality_point, candidate);
+            let on_fixed_chain = fixed_point.is_none_or(|fixed| self.reachability_service.is_chain_ancestor_of(fixed, candidate));
+            if on_final_chain && !on_fixed_chain {
+                self.say_fixed_point_held(fixed_point.unwrap(), candidate);
+                turned_down += 1;
+                if turned_down > FIXED_POINT_SEARCH_DEPTH {
+                    continue;
+                }
+            } else if on_final_chain {
                 diff_point = self.calculate_utxo_state_relatively(stores, diff, diff_point, candidate);
                 if diff_point == candidate {
                     // This indicates that candidate has valid UTXO state and that `diff` represents its diff from virtual
@@ -1049,13 +1109,52 @@ impl VirtualStateProcessor {
             // PRUNE SAFETY: see comment within [`resolve_virtual`]
             let prune_guard = self.pruning_lock.blocking_read();
             for parent in self.relations_service.get_parents(candidate).unwrap().iter().copied() {
+                // Under a fixed point only its own future is searched: no other block has it on its chain,
+                // and a chain that is turned down can be as long as the whole time since the finality point
                 if self.reachability_service.is_dag_ancestor_of(finality_point, parent)
+                    && fixed_point.is_none_or(|fixed| self.reachability_service.is_dag_ancestor_of(fixed, parent))
                     && !self.reachability_service.is_dag_ancestor_of_any(parent, &mut heap.iter().map(|sb| sb.hash))
                 {
                     heap.push(SortableBlock { hash: parent, blue_work: self.ghostdag_store.get_blue_work(parent).unwrap() });
                 }
             }
             drop(prune_guard);
+        }
+    }
+
+    /// The block of the newest fixed point, if the search for the sink is to hold candidates to it:
+    ///
+    /// - the node has the block with its transactions, and has not found it unfit to be built on.
+    ///   A node that is told of a block before it has it holds to it once it has (the next search
+    ///   asks again).
+    /// - the block is past the finality point. At or under it, finality says the same thing already.
+    ///   Beside it, the node's own finality is against the fixed point: it has followed another chain
+    ///   for longer than the finality depth. Finality is not undone here; such a node is started
+    ///   again with an empty data folder.
+    fn fixed_point_in_force(&self, finality_point: Hash) -> Option<Hash> {
+        let block = self.fixed_point.block()?;
+        if !self.reachability_service.has_reachability_data(block) {
+            return None;
+        }
+        match self.statuses_store.read().get(block).optional().unwrap() {
+            Some(status) if status.is_utxo_valid_or_pending() => {}
+            _ => return None,
+        }
+        if block == finality_point || !self.reachability_service.is_dag_ancestor_of(finality_point, block) {
+            return None;
+        }
+        Some(block)
+    }
+
+    /// Says, once a minute at most, that a chain with more work than the one followed was turned down
+    fn say_fixed_point_held(&self, fixed_point: Hash, candidate: Hash) {
+        let now = unix_now() / 1000;
+        let said = self.fixed_point_said.load(Ordering::Relaxed);
+        if now >= said + 60 && self.fixed_point_said.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            warn!(
+                "Block {} is on a chain without the fixed point {}. The chain is not followed, whatever work is in it.",
+                candidate, fixed_point
+            );
         }
     }
 

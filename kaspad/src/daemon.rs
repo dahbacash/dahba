@@ -33,7 +33,8 @@ use kaspa_utils_tower::counters::TowerConnectionCounters;
 
 use kaspa_addressmanager::AddressManager;
 use kaspa_consensus::{
-    consensus::factory::MultiConsensusManagementStore, model::stores::headers::DbHeadersStore, pipeline::monitor::ConsensusMonitor,
+    consensus::factory::MultiConsensusManagementStore, consensus::other_rules, model::stores::headers::DbHeadersStore,
+    pipeline::monitor::ConsensusMonitor,
 };
 use kaspa_consensus::{
     consensus::factory::{Factory as ConsensusFactory, LATEST_DB_VERSION},
@@ -71,6 +72,7 @@ const ONE_GIGABYTE: f64 = 1_000_000_000.0;
 use crate::args::Args;
 
 const DEFAULT_DATA_DIR: &str = "datadir";
+const WALLET_PLACES_DIR: &str = "wallet-places";
 const CONSENSUS_DB: &str = "consensus";
 const UTXOINDEX_DB: &str = "utxoindex";
 const META_DB: &str = "meta";
@@ -78,6 +80,9 @@ const META_DB_FILE_LIMIT: i32 = 5;
 /// A file in the main network's data folder: the hash of the first block of the chain the data
 /// belongs to. A node whose first block is another one does not use that data (see `create_core_with_runtime`).
 const FIRST_BLOCK_FILE: &str = "first-block";
+/// The file in a data folder that says which rules the data has been used under (see
+/// `kaspa_consensus::consensus::other_rules`)
+const RULES_FILE: &str = "rules";
 /// The name, before a number, that the data of a chain with another first block is moved to
 const DATA_SET_ASIDE: &str = "datadir-of-another-first-block";
 const DEFAULT_LOG_DIR: &str = "logs";
@@ -88,6 +93,10 @@ fn get_home_dir() -> PathBuf {
     #[cfg(not(target_os = "windows"))]
     return dirs::home_dir().unwrap();
 }
+
+/// The most peers a node that hides behind Tor takes through its onion service. Each is a path
+/// of its own through Tor, far slower than a connection on the open internet.
+const ONION_INBOUND_LIMIT: usize = 8;
 
 /// Get the default application directory.
 /// Where a Tor that runs beside the node listens for SOCKS5, unless told otherwise
@@ -357,11 +366,19 @@ pub fn create_core_with_runtime(runtime: &Runtime, args: &Args, fd_total_budget:
         }
     };
 
+    let app_dir = get_app_dir_from_args(args);
+    // Beside the data folder and not in it: the places wallets left stay when the chain is fetched anew
+    let wallet_places = args.wallet_places.then(|| app_dir.join(network.to_prefixed()).join(WALLET_PLACES_DIR));
     let config = Arc::new(
-        ConfigBuilder::new(params).adjust_perf_params_to_consensus_params().apply_args(|config| args.apply_to_config(config)).build(),
+        ConfigBuilder::new(params)
+            .adjust_perf_params_to_consensus_params()
+            .apply_args(|config| {
+                args.apply_to_config(config);
+                config.wallet_places.clone_from(&wallet_places);
+            })
+            .build(),
     );
 
-    let app_dir = get_app_dir_from_args(args);
     let db_dir = app_dir.join(network.to_prefixed()).join(DEFAULT_DATA_DIR);
 
     // Print package name and version
@@ -495,6 +512,32 @@ do you confirm? (answer y/n or pass --yes on the command line to confirm all int
         is_db_reset_needed |= set_data_aside;
     }
 
+    // Reset condition: a chain that was left behind by a change of the rules. A program of before a
+    // rule's switch turns the first block of the new rule down for good, and stands still there or
+    // goes on with blocks of the old rule. When such a program is updated its data is still that
+    // chain's, so the data is looked at once under each set of rules (the folder says which it has
+    // been used under), and a chain of the old rules is deleted: the node then fetches the chain
+    // again as a new node does. Nobody is asked, as the app has no terminal to ask on, and nothing
+    // is lost: the blocks of the network's chain are on the network.
+    let rules_file = db_dir.join(RULES_FILE);
+    let rules = other_rules::rules_of(&config.params);
+    let recorded_rules = fs::read_to_string(&rules_file).ok().map(|line| line.trim().to_owned());
+    let mut left_behind = None;
+    if !is_db_reset_needed && rules.is_some() && recorded_rules != rules {
+        if let Some(dir_name) = MultiConsensusManagementStore::new(meta_db.clone()).active_consensus_dir_name().unwrap() {
+            let consensus_db = kaspa_database::prelude::ConnBuilder::default()
+                .with_db_path(consensus_db_dir.clone().join(dir_name))
+                .with_files_limit(1)
+                .with_preset(rocksdb_preset)
+                .with_wal_dir(wal_dir.clone())
+                .with_cache_budget(cache_budget)
+                .build()
+                .unwrap();
+            left_behind = other_rules::left_behind(consensus_db, &config.params);
+        }
+        is_db_reset_needed |= left_behind.is_some();
+    }
+
     // Reset/upgrade condition: Handle mismatches against the current Kaspad DB version.
     'db_upgrade: while !is_db_reset_needed && MultiConsensusManagementStore::new(meta_db.clone()).should_upgrade().unwrap() {
         let mut mcms = MultiConsensusManagementStore::new(meta_db.clone());
@@ -592,6 +635,11 @@ Do you confirm? (y/n)";
                 aside.display()
             );
         } else {
+            if let Some(why) = &left_behind {
+                warn!(
+                    "The stored chain was left behind by a change of the rules: {why}. It is deleted, and the chain is fetched again under the present rules."
+                );
+            }
             // Delete
             fs::remove_dir_all(db_dir.clone()).unwrap();
         }
@@ -619,6 +667,10 @@ Do you confirm? (y/n)";
         // What is in the folder from here on is this chain's, or nothing yet
         fs::write(&first_block_file, &first_block).unwrap();
     }
+    if let Some(rules) = &rules {
+        // From here on the data is used under these rules: it is not looked at again
+        fs::write(&rules_file, rules).unwrap();
+    }
 
     if !args.archival && MultiConsensusManagementStore::new(meta_db.clone()).is_archival_node().unwrap() {
         get_user_approval_or_exit(
@@ -636,7 +688,9 @@ Do you confirm? (y/n)";
     let dns_seeders = if connect_peers.is_empty() && !args.disable_dns_seeding { config.dns_seeders } else { &[] };
 
     // A node that hides its address reaches its peers through Tor or a proxy and takes no
-    // connections from outside. Through Tor it asks for the network's seed names through Tor as
+    // connections at its own address. With Tor inside it, it takes a few as a Tor onion service:
+    // the peers that come in that way learn the service's key and nothing of the machine, and the
+    // nodes that hide keep each other connected if the open ones are away. Through Tor it asks for the network's seed names through Tor as
     // well, so its own machine looks nothing up. Through a plain proxy it asks for none: that
     // lookup would go out from its own address. Its peers then come from --addpeer or --connect
     // and from what those peers tell.
@@ -645,9 +699,18 @@ Do you confirm? (y/n)";
         (false, Some(proxy)) => OutboundChoice::Socks5(proxy.normalize(DEFAULT_PROXY_PORT).into()),
         (false, None) => OutboundChoice::Direct,
     };
-    let inbound_limit = if outbound.is_private() { 0 } else { inbound_limit };
+    let onion = outbound.runs_tor() && !args.no_onion && inbound_limit > 0;
+    let inbound_limit = match outbound.is_private() {
+        true if onion => inbound_limit.min(ONION_INBOUND_LIMIT),
+        true => 0,
+        false => inbound_limit,
+    };
     let dns_seeders = if matches!(outbound, OutboundChoice::Socks5(_)) { &[][..] } else { dns_seeders };
     match &outbound {
+        OutboundChoice::Tor(dir) if onion => info!(
+            "Peers are reached through Tor (files in {}). Connections are taken through Tor alone, as an onion service.",
+            dir.display()
+        ),
         OutboundChoice::Tor(dir) => {
             info!("Peers are reached through Tor (files in {}). No connections are taken from outside.", dir.display())
         }

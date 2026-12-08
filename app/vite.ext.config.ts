@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { version } from "./package.json";
+import { DESKS } from "./src/desks";
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 /** Where the built extension goes: `dist-ext`, or the folder a test names for a build of its own */
@@ -40,7 +41,8 @@ export function manifest(nodes: string[], sites: string[] = []) {
     // the hidden page the wallet engine runs in.
     permissions: ["storage", "unlimitedStorage", "sidePanel", "offscreen"],
     content_security_policy: {
-      // Only the extension's own files run or load, and its pages talk to nothing but the node.
+      // Only the extension's own files run or load, and its pages talk to nothing but the node
+      // and the desk dollars come in and go out at.
       // 'wasm-unsafe-eval' is what lets a page run WebAssembly at all; it allows no other code.
       extension_pages: [
         "default-src 'none'",
@@ -49,7 +51,7 @@ export function manifest(nodes: string[], sites: string[] = []) {
         "style-src 'self'",
         "img-src 'self' data:",
         "font-src 'self'",
-        ["connect-src 'self'", ...nodeOrigins].join(" "),
+        ["connect-src 'self'", ...nodeOrigins, ...Object.values(DESKS)].join(" "),
         "base-uri 'none'",
         "form-action 'none'",
         "frame-ancestors 'none'",

@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 
 /** `has_password`: whether opening the wallet takes a password. One without a password opens by itself. */
-export type Status = { has_wallet: boolean; unlocked: boolean; has_password: boolean };
+/** `replaces`: whether a wallet can be put in the place of the one that is here. A program before 0.2.25 does not say. */
+export type Status = { has_wallet: boolean; unlocked: boolean; has_password: boolean; replaces?: boolean };
 
 /** How many words a new seed phrase can have */
 export const WORD_COUNTS = [12, 24] as const;
@@ -50,10 +51,20 @@ export type Overview = {
   up_to_date: boolean;
   /** How much of the chain the wallet has read, from 0 to 1. Not there where that is not known, or from an older wallet. */
   read_part?: number | null;
+  /** While the coins the wallet may have mined are still being looked for behind its payments: how much of the chain that has covered, from 0 to 1 */
+  checking_part?: number | null;
+  /** How many mined coins a browser wallet only counts: they are in the private balance and are not paid from this browser. Left out by the app on a computer, which holds every one. */
+  counted_only?: number;
 };
 
 /** What mines in this app and what the network is doing: asked when the mining figures are opened */
 export type Miner = {
+  /** What was picked to mine with: "fastest", "processor" or the name of a graphics card */
+  with: string;
+  /** The graphics cards of this computer, by their names */
+  cards: string[];
+  /** The graphics card that mines, by its name; null while the processor does */
+  card: string | null;
   /** The processor's name; empty when the system does not say */
   processor: string;
   /** How many of the processor's threads mine, and how many it has */
@@ -62,10 +73,15 @@ export type Miner = {
   algorithm: string;
   network_hashrate: number | null;
   difficulty: number | null;
+  /** Whether the app is mining right now. An app before 0.2.12 does not say. */
+  mining?: boolean;
+  /** Whether mining with no end was going on when the app started again for a newer version of itself: it is then started again, once */
+  resumes?: boolean;
 };
 
 /** Told once a second while mining: hashes a second of this app and of all miners together, and the next block's difficulty */
-export type MiningStats = { hashrate: number; network_hashrate: number | null; difficulty: number | null };
+/** `card`: the graphics card that mines, by its name; null while the processor does */
+export type MiningStats = { hashrate: number; network_hashrate: number | null; difficulty: number | null; card?: string | null };
 
 /** A large count in three figures and a letter: 3.42 M, 18.7 k. The letter is "" under a thousand. */
 export function scaled(value: number): [string, string] {
@@ -90,8 +106,67 @@ export type Combined = { id: string; amount: string; fee: string };
 export type Balance = "public" | "private";
 /** `available` is the newer version of the app that can be installed, if there is one */
 /** `small`: newer screens for this version are on offer, taken in seconds and without a restart. */
-export type UpdateStatus = { available: string | null; small: boolean; automatic: boolean };
+/** `installing`: one is being fetched and put in place, pressed for or taken by the app itself (a program before 0.2.30 does not say) */
+export type UpdateStatus = { available: string | null; small: boolean; automatic: boolean; installing?: boolean };
 export type UpdateProgress = { done: number; total: number | null };
+
+/** One token that trades in a market, and what the wallet holds of it. Amounts are whole tokens, as text. */
+export type TokenRow = {
+  id: string;
+  name: string;
+  ticker: string;
+  decimals: number;
+  /** Coins for one whole token */
+  price: number;
+  /** The coins that trade in its market, and the tokens in it */
+  coins: string;
+  in_market: string;
+  /** What the wallet holds of it */
+  held: string;
+};
+
+export type Tokens = {
+  /** Whether this network has tokens, and the wallet has read enough of the chain to show them */
+  on: boolean;
+  network: string;
+  /** The wallet's first public address: the same in every app that holds the seed phrase */
+  first_address: string;
+  tokens: TokenRow[];
+};
+
+/** "buy" pays coins for the token, "sell" gives the token for coins */
+export type Side = "buy" | "sell";
+
+/** A swap as it would go through right now, with everything the wallet does before it by itself */
+export type SwapQuote = {
+  side: Side;
+  ticker: string;
+  /** Tokens got (a buy) or given (a sale) */
+  tokens: string;
+  /** Coins paid (a buy) or got (a sale) */
+  coins: string;
+  /** The fee the trade leaves in the market, and whether that is tokens and not coins */
+  market_fee: string;
+  fee_in_tokens: boolean;
+  network_fee: string;
+  /** How many transactions it takes in all */
+  transactions: number;
+  /** Coins that stay under the tokens held; with a minus, coins that come back from under them */
+  under: string;
+  /** Coins for one whole token: in the market now, in this trade, and after it */
+  price_now: number;
+  price: number;
+  price_after: number;
+};
+
+export type Traded = { id: string; tokens: string; coins: string };
+
+/** What a payment of a token takes: `under` is the coins that go with it */
+export type TokenQuote = { ticker: string; network_fee: string; transactions: number; under: string };
+
+export type Swap = { token: string; side: Side; amount: string };
+/** `note`: a few words that go with the payment, in the open */
+export type TokenPayment = { token: string; to: string; amount: string; note?: string };
 
 /** `to` left out means the wallet's own other balance. */
 export type Payment = { from: Balance; to?: string; amount: string };
@@ -100,7 +175,8 @@ export const api = {
   status: () => invoke<Status>("status"),
   newSeedPhrase: (words: WordCount) => invoke<string>("new_seed_phrase", { words }),
   /** An empty password makes a wallet which opens without one */
-  createWallet: (phrase: string, password: string) => invoke<void>("create_wallet", { phrase, password }),
+  /** `replace`: in the place of the wallet that is here, which is gone then (a password that was forgotten) */
+  createWallet: (phrase: string, password: string, replace = false) => invoke<void>("create_wallet", replace ? { phrase, password, replace } : { phrase, password }),
   unlock: (password: string) => invoke<void>("unlock", { password }),
   lock: () => invoke<void>("lock"),
   seedPhrase: (password: string) => invoke<string>("seed_phrase", { password }),
@@ -111,7 +187,26 @@ export const api = {
   newPrivateAddress: () => invoke<string>("new_private_address"),
   quote: (payment: Payment) => invoke<Quote>("quote", payment),
   /** `fee` is the fee the screen showed. The payment is not sent if it would now cost more. */
+  /**
+   * Of these transactions, the ones the node still holds for a block to take. Asked of payments
+   * that show in no block long after they were sent. An app from before this knows no such call.
+   */
+  waits: (ids: string[]) => invoke<string[]>("waits", { ids }),
+  /**
+   * Has the payment proven while its form is still being read, so that sending it is quick. The
+   * proof stays in the app until the payment is sent. An app from before this knows no such call.
+   */
+  proveAhead: (payment: Payment) => invoke<void>("prove_ahead", payment),
   send: (payment: Payment, fee: string) => invoke<string>("send", { ...payment, fee }),
+  /** The tokens that trade, and what the wallet holds of each */
+  tokens: () => invoke<Tokens>("tokens"),
+  /** A buy's amount is in coins, all it pays; a sale's is in tokens */
+  swapQuote: (swap: Swap) => invoke<SwapQuote>("swap_quote", swap),
+  /** `least`: the least it may bring for it to go out, tokens for a buy and coins for a sale */
+  swap: (swap: Swap, least: string) => invoke<Traded>("swap", { ...swap, least }),
+  tokenQuote: (payment: TokenPayment) => invoke<TokenQuote>("token_quote", payment),
+  /** Pays a token to a public address. Resolves to the payment's id. */
+  tokenSend: (payment: TokenPayment) => invoke<string>("token_send", payment),
   /** Turns the smallest pieces of the private balance into one, as many as one payment can use */
   combine: () => invoke<Combined>("combine"),
   setAutoCombine: (on: boolean) => invoke<void>("set_auto_combine", { on }),
@@ -122,6 +217,8 @@ export const api = {
   stopMining: () => invoke<void>("stop_mining"),
   /** The desktop app only */
   miner: () => invoke<Miner>("miner"),
+  /** "fastest", "processor" or the name of one of the computer's graphics cards */
+  setMineWith: (how: string) => invoke<void>("set_mine_with", { with: how }),
   /** The desktop app only: what is known about a newer version, without asking the server */
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   checkForUpdate: () => invoke<UpdateStatus>("check_for_update"),
@@ -131,15 +228,21 @@ export const api = {
   /** Fetches the newer version, installs it and reopens the app. Only comes back when that failed.
    *  Newer screens alone are fetched and shown in place: the page is loaded anew. */
   installUpdate: () => invoke<void>("install_update"),
+  /** A key or a button was pressed in the window: an app that updates by itself waits for a quiet moment */
+  touched: () => invoke<void>("touched"),
   /** Tells the app that its screens came up. Screens it took as an update and that stay silent are dropped. */
   screensReady: () => invoke<void>("screens_ready"),
   /** Opens a transaction's page on the explorer in the computer's browser: the app's own window opens no link */
   explorer: (id: string) => invoke<void>("explorer", { id }),
+  /** Opens the chart of the coin against the dollar in the computer's browser (the desktop app) */
+  chart: () => invoke<void>("chart"),
 };
 
 export const TICKER = "DAH";
 
 /** The page where anyone can look a transaction up */
+/** The chart of the coin against the dollar, on Dahba's own site */
+export const CHART_LINK = "https://dahba.cash/chart";
 export const explorerLink = (id: string) => `https://explorer.dahba.cash/tx/${id}`;
 
 /** Adds amounts of coins, each with at most 8 decimals */

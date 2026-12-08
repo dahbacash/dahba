@@ -35,6 +35,8 @@ pub mod wallet_token_tests;
 
 #[cfg(test)]
 pub mod market_tests;
+#[cfg(test)]
+pub mod keeper_tests;
 
 #[cfg(test)]
 pub mod hidden_node_tests;

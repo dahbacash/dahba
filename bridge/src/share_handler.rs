@@ -674,6 +674,12 @@ impl ShareHandler {
             // We calculate network_target directly from current job's header.bits (not from stored state)
             // This ensures we use the correct target for each job, as different jobs may have different header.bits
             if meets_network_target {
+                // No more than twenty blocks a second from one bridge (block_pace.rs). A block that
+                // comes sooner is not handed to the node; it still counts as the miner's share.
+                let Some(turn) = crate::block_pace::take() else {
+                    invalid_share = false;
+                    break;
+                };
                 let wallet_addr = ctx.wallet_addr.lock().clone();
                 let worker_name = ctx.effective_worker_name();
                 let prefix = self.log_prefix();
@@ -803,6 +809,7 @@ impl ShareHandler {
                 match block_submit_result {
                     Ok(response) => {
                         if !response.report.is_success() {
+                            crate::block_pace::give_back(turn);
                             let prefix = self.log_prefix();
                             warn!("{} {} {}", prefix, LogColors::block("[BLOCK]"), LogColors::error("Block rejected by node"));
                             warn!(
@@ -901,6 +908,7 @@ impl ShareHandler {
                         break;
                     }
                     Err(e) => {
+                        crate::block_pace::give_back(turn);
                         let prefix = self.log_prefix();
                         // Only check for "ErrDuplicateBlock" (not "duplicate" or "stale")
                         // Block submission failed

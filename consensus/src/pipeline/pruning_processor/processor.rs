@@ -487,6 +487,7 @@ impl PruningProcessor {
                 self.shielded_tips_store.delete_batch(&mut batch, current).unwrap();
                 self.utxo_diffs_store.delete_batch(&mut batch, current).unwrap();
                 self.acceptance_data_store.delete_batch(&mut batch, current).unwrap();
+                self.wallet_leaves_store.delete_batch(&mut batch, current).unwrap();
                 self.block_transactions_store.delete_batch(&mut batch, current).unwrap();
                 self.smt_metadata_store.delete_batch(&mut batch, current).unwrap();
 

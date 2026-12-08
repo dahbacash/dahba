@@ -3,6 +3,12 @@ use std::{panic, process, thread};
 
 /// Configures the panic hook to exit the program on every panic
 pub fn configure_panic() {
+    // Once for the process, however many nodes are started in it
+    static CONFIGURED: std::sync::Once = std::sync::Once::new();
+    CONFIGURED.call_once(configure);
+}
+
+fn configure() {
     let default_hook = panic::take_hook();
     panic::set_hook(Box::new(move |panic_info| {
         // Get the panic location details

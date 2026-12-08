@@ -45,6 +45,8 @@ const COIN_TYPE: u32 = 0x44_41_48;
 const HASH_BASED_KEYS_CONTEXT: &str = "Dahba 2026-12-04 hash-based public address keys";
 
 /// The same for the ML-DSA keys of the addresses handed out before. Never change it either.
+/// What a wallet's place is named and sealed with (see `crate::place`)
+const PLACE_CONTEXT: &str = "Dahba 2026-12-07 wallet place";
 const LATTICE_KEYS_CONTEXT: &str = "Dahba 2026-12-04 quantum-safe public address keys";
 
 /// Which public address: `change` selects the wallet's internal chain
@@ -71,6 +73,8 @@ pub(crate) struct Keys {
     hash_based_root: Zeroizing<[u8; 32]>,
     /// What the ML-DSA key of every address of the kind before is made from
     lattice_root: Zeroizing<[u8; 32]>,
+    /// What the wallet's place at a node is named and sealed with
+    pub(crate) place_root: Zeroizing<[u8; 32]>,
     /// The scripts of the quantum-safe addresses known so far. An SLH-DSA key takes milliseconds
     /// to make, tens of them in a browser.
     scripts: Mutex<HashMap<(Scheme, KeyPath), Vec<u8>>>,
@@ -127,11 +131,12 @@ impl Keys {
             .map_err(|_| Error::BadSeedPhrase)?;
         let hash_based_root = Zeroizing::new(blake3::derive_key(HASH_BASED_KEYS_CONTEXT, seed.as_bytes()));
         let lattice_root = Zeroizing::new(blake3::derive_key(LATTICE_KEYS_CONTEXT, seed.as_bytes()));
+        let place_root = Zeroizing::new(blake3::derive_key(PLACE_CONTEXT, seed.as_bytes()));
         let spending_key = dahba_shielded::spending_key_from_seed(seed.as_bytes(), COIN_TYPE).ok_or(Error::BadSeedPhrase)?;
         let viewing_key = FullViewingKey::from(&spending_key);
         let receiving_key = viewing_key.to_ivk(Scope::External);
         let (scripts, made_here) = (Mutex::new(HashMap::new()), Mutex::new(HashSet::new()));
-        Ok(Self { network, account, hash_based_root, lattice_root, scripts, made_here, spending_key, viewing_key, receiving_key })
+        Ok(Self { network, account, hash_based_root, lattice_root, place_root, scripts, made_here, spending_key, viewing_key, receiving_key })
     }
 
     pub fn secret_key(&self, path: KeyPath) -> SecretKey {
@@ -193,6 +198,23 @@ impl Keys {
     pub fn recall(&self, path: KeyPath, key: &HashBasedKey) {
         let script = self.script_with(Scheme::SlhDsa, path, key);
         self.scripts.lock().expect("no panic while held").entry((Scheme::SlhDsa, path)).or_insert(script);
+    }
+
+    /// The same keys once more, for a second wallet of the same phrase. The hash-based keys made
+    /// so far go with them: making one takes tens of milliseconds in a browser.
+    pub fn again(&self) -> Self {
+        Self {
+            network: self.network,
+            account: self.account.clone(),
+            hash_based_root: self.hash_based_root.clone(),
+            lattice_root: self.lattice_root.clone(),
+            place_root: self.place_root.clone(),
+            scripts: Mutex::new(self.scripts.lock().expect("no panic while held").clone()),
+            made_here: Mutex::new(self.made_here.lock().expect("no panic while held").clone()),
+            spending_key: self.spending_key.clone(),
+            viewing_key: self.viewing_key.clone(),
+            receiving_key: self.receiving_key.clone(),
+        }
     }
 
     /// Drops every key which came from what was saved

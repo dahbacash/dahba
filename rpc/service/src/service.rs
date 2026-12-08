@@ -9,6 +9,7 @@ use kaspa_consensus_core::daa_score_timestamp::DaaScoreTimestamp;
 use kaspa_consensus_core::errors::block::RuleError;
 use kaspa_consensus_core::tx::{TransactionQueryResult, TransactionType};
 use kaspa_consensus_core::utxo::utxo_inquirer::UtxoInquirerError;
+use crate::places::{self, WalletPlaces};
 use kaspa_consensus_core::{
     block::Block,
     coinbase::MinerData,
@@ -16,6 +17,7 @@ use kaspa_consensus_core::{
     constants::MAX_SOMPI,
     network::NetworkType,
     tx::{COINBASE_TRANSACTION_INDEX, Transaction},
+    wallet_place::{PLACE_SIZE_LIMIT, chain_place_name, place_name},
 };
 use kaspa_consensus_notify::{
     notifier::ConsensusNotifier,
@@ -122,6 +124,8 @@ pub struct RpcCoreService {
     fee_estimate_cache: ExpiringCache<RpcFeeEstimate>,
     fee_estimate_verbose_cache: ExpiringCache<kaspa_mining::errors::MiningManagerResult<GetFeeEstimateExperimentalResponse>>,
     mining_rule_engine: Arc<MiningRuleEngine>,
+    /// The places wallets leave with this node, where it keeps any
+    places: Option<Arc<WalletPlaces>>,
 }
 
 const RPC_CORE: &str = "rpc-core";
@@ -131,6 +135,12 @@ const NO_MINING_RPC: &str = "This node does not serve miners (--nominingrpc).";
 
 /// What a node started with `--hidepeers` answers when asked for the addresses it knows
 const HIDE_PEERS: &str = "This node does not hand out peer addresses (--hidepeers).";
+
+/// What a node started without `--walletplaces` answers a wallet that asks for its place
+const NO_PLACES: &str = "This node keeps no wallet places.";
+/// How many of the chain's places are looked at for one whose block is in the chain. They are
+/// of blocks ten seconds deep, so the newest nearly always is.
+const CHAIN_PLACES_TRIED: usize = 8;
 
 impl RpcCoreService {
     pub const IDENT: &'static str = "rpc-core-service";
@@ -206,6 +216,17 @@ impl RpcCoreService {
         // Protocol converter
         let protocol_converter = Arc::new(ProtocolConverter::new(flow_context.clone()));
 
+        // A node that cannot open the folder serves wallets all the same: they read the chain
+        let places = config.wallet_places.as_ref().and_then(|dir| {
+            match WalletPlaces::open(dir, &config.wallet_places_with, places::HOLDS_AT_MOST) {
+                Ok(places) => Some(Arc::new(places)),
+                Err(err) => {
+                    warn!("Wallet places: none are kept, {} could not be opened: {err}", dir.display());
+                    None
+                }
+            }
+        });
+
         // Create the rcp-core notifier
         let notifier =
             Arc::new(Notifier::new(RPC_CORE, EVENT_TYPE_ARRAY[..].into(), collectors, subscribers, subscription_context, 1, policies));
@@ -233,11 +254,68 @@ impl RpcCoreService {
             fee_estimate_cache: ExpiringCache::new(Duration::from_millis(500), Duration::from_millis(1000)),
             fee_estimate_verbose_cache: ExpiringCache::new(Duration::from_millis(500), Duration::from_millis(1000)),
             mining_rule_engine,
+            places,
         }
+    }
+
+    /// Keeps the tree kept for wallets level with the chain, for as long as the node runs.
+    ///
+    /// The tree follows the chain only when it is told to, and a wallet's question may spend a
+    /// few seconds on that at most: one that finds the tree further behind is told so and reads
+    /// block by block, which is the slow way the tree is there to spare it. Left to the
+    /// questions, the tree of a node that no wallet asked for a while is that far behind. So the node looks every second, and where the
+    /// tree is behind (after a start, or the first question a node ever gets, which begins it)
+    /// goes on without a rest until it is level.
+    ///
+    /// A node that no wallet ever asked to pass over keeps no tree, and this does nothing there.
+    fn keep_wallet_tree(&self) {
+        /// How often a tree that is level is brought up to the blocks that came since
+        const LOOKS_EVERY: Duration = Duration::from_secs(1);
+        let (manager, shutdown) = (self.consensus_manager.clone(), self.shutdown.listener.clone());
+        tokio::spawn(async move {
+            // Since when the tree is behind, where it is
+            let mut behind: Option<std::time::Instant> = None;
+            loop {
+                let session = manager.consensus().unguarded_session();
+                let level = match session.async_is_consensus_in_transitional_ibd_state().await {
+                    // A node that is still fetching the chain has none to follow yet
+                    true => Ok(None),
+                    false => session.async_keep_wallet_tree_level().await,
+                };
+                match level {
+                    Ok(Some(false)) => {
+                        if behind.is_none() {
+                            kaspa_core::info!("The tree kept for wallets is being brought up to the chain");
+                            behind = Some(std::time::Instant::now());
+                        }
+                        if shutdown.is_triggered() {
+                            return;
+                        }
+                        continue;
+                    }
+                    Ok(Some(true)) => {
+                        if let Some(since) = behind.take() {
+                            kaspa_core::info!("The tree kept for wallets is level with the chain, after {:.0?}", since.elapsed());
+                        }
+                    }
+                    Ok(None) => behind = None,
+                    Err(error) => {
+                        if behind.take().is_some() {
+                            warn!("The tree kept for wallets was not brought up to the chain: {error}");
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = shutdown.clone() => return,
+                    _ = tokio::time::sleep(LOOKS_EVERY) => {}
+                }
+            }
+        });
     }
 
     pub fn start_impl(&self) {
         self.notifier().start();
+        self.keep_wallet_tree();
     }
 
     pub async fn join(&self) -> RpcResult<()> {
@@ -312,7 +390,7 @@ impl RpcApi for RpcCoreService {
         }
 
         // TODO: consider adding an error field to SubmitBlockReport to document both the report and error fields
-        let is_synced = self.mining_rule_engine.should_mine(sink_daa_score_timestamp);
+        let is_synced = self.mining_rule_engine.should_mine(sink_daa_score_timestamp) && !self.mining_rule_engine.knows_it_is_behind();
 
         if !self.config.enable_unsynced_mining && !is_synced {
             // error = "Block not submitted - node is not synced"
@@ -417,7 +495,7 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
             is_synced: self.mining_rule_engine.should_mine(DaaScoreTimestamp {
                 timestamp: block_template.selected_parent_timestamp,
                 daa_score: block_template.selected_parent_daa_score,
-            }),
+            }) && !self.mining_rule_engine.knows_it_is_behind(),
         })
     }
 
@@ -542,6 +620,107 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         })
     }
 
+    async fn get_wallet_chain_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetWalletChainRequest,
+    ) -> RpcResult<GetWalletChainResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        // A node that is itself still fetching the chain has no chain to tell of yet
+        if session.async_is_consensus_in_transitional_ibd_state().await {
+            return Err(RpcError::ConsensusInTransitionalIbdState);
+        }
+        let (removed, blocks, block_count) =
+            session.async_get_wallet_chain(request.start_hash, request.min_confirmation_count).await?;
+        Ok(GetWalletChainResponse { removed, blocks, block_count })
+    }
+
+    async fn get_wallet_skip_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetWalletSkipRequest,
+    ) -> RpcResult<GetWalletSkipResponse> {
+        let session = self.consensus_manager.consensus().unguarded_session();
+        // A node that is itself still fetching the chain has no chain to tell of yet
+        if session.async_is_consensus_in_transitional_ibd_state().await {
+            return Err(RpcError::ConsensusInTransitionalIbdState);
+        }
+        // A tree that is behind is told so (`STILL_BEING_MADE`); the node brings it up meanwhile
+        // (`keep_wallet_tree`), the first of all from the question that begins it
+        let (removed, skip) =
+            session.async_get_wallet_skip(request.start_hash, request.min_confirmation_count, request.short).await?;
+        Ok(GetWalletSkipResponse { removed, skip })
+    }
+
+    async fn wallet_place_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: WalletPlaceRequest,
+    ) -> RpcResult<WalletPlaceResponse> {
+        let places = self.places.clone().ok_or_else(|| RpcError::General(NO_PLACES.to_string()))?;
+        if places.is_own(request.relay) {
+            return Err(RpcError::General(places::OWN_CALL.to_string()));
+        }
+        // From another node that keeps places with this one: passed on to no third
+        let relayed = request.relay != 0;
+        let name = request.name;
+        // The files are small, and still read and written off the threads that answer everybody
+        let write = |version: u64, place: Vec<u8>| {
+            let places = places.clone();
+            async move {
+                tokio::task::spawn_blocking(move || places.write(&name, version, &place))
+                    .await
+                    .map_err(|err| RpcError::General(err.to_string()))?
+                    .map_err(|err| RpcError::General(format!("The wallet place could not be kept: {err}")))
+            }
+        };
+        let Some(secret) = request.secret else {
+            // Asked for. The chain's places first: they are this node's own, left by the program
+            // beside it, and the newest one under where the wallet was made is the answer if
+            // its block is in the chain. A few are looked at, should the newest have left it.
+            if name == chain_place_name() {
+                let under = if request.version == 0 { u64::MAX } else { request.version };
+                let kept = places.clone();
+                let found = tokio::task::spawn_blocking(move || kept.chain_places(under)).await.unwrap_or_default();
+                let session = self.consensus_manager.consensus().unguarded_session();
+                for (version, cursor, file) in found.into_iter().take(CHAIN_PLACES_TRIED) {
+                    if !session.async_is_chain_block(cursor).await.unwrap_or(false) {
+                        continue;
+                    }
+                    if let Ok(Ok(place)) = tokio::task::spawn_blocking(move || std::fs::read(file)).await {
+                        return Ok(WalletPlaceResponse { version, place });
+                    }
+                }
+                return Ok(WalletPlaceResponse::default());
+            }
+            let kept = places.clone();
+            let mut newest = tokio::task::spawn_blocking(move || kept.read(&name)).await.ok().flatten();
+            if !relayed
+                && places.shared()
+                && let Some((version, place)) = places.newest_elsewhere(name).await
+                && newest.as_ref().is_none_or(|(kept, _)| version > *kept)
+            {
+                // Kept here from now on. Handed out whether or not that worked.
+                let _ = write(version, place.clone()).await;
+                newest = Some((version, place));
+            }
+            let (version, place) = newest.unwrap_or_default();
+            return Ok(WalletPlaceResponse { version, place });
+        };
+        // Left here
+        if place_name(&secret) != name {
+            return Err(RpcError::General("That secret does not write the place of this name.".to_string()));
+        }
+        if request.place.is_empty() || request.place.len() > PLACE_SIZE_LIMIT {
+            return Err(RpcError::General(format!("A wallet place has 1 to {PLACE_SIZE_LIMIT} bytes.")));
+        }
+        let (version, taken) = write(request.version, request.place.clone()).await?;
+        if taken && !relayed && places.shared() {
+            places.pass_on(request);
+        }
+        Ok(WalletPlaceResponse { version, place: vec![] })
+    }
+
     async fn get_seq_commit_lane_proof_call(
         &self,
         _connection: Option<&DynRpcConnection>,
@@ -628,7 +807,8 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
             mempool_size: self.mining_manager.transaction_count_sample(TransactionQuery::TransactionsOnly),
             server_version: version().to_string(),
             is_utxo_indexed: self.config.utxoindex,
-            is_synced: self.mining_rule_engine.is_sink_recent_and_connected(sink_daa_score_timestamp),
+            is_synced: self.mining_rule_engine.is_sink_recent_and_connected(sink_daa_score_timestamp)
+                && !self.mining_rule_engine.knows_it_is_behind(),
             has_notify_command: true,
             has_message_id: true,
         })
@@ -1389,7 +1569,8 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
     ) -> RpcResult<GetServerInfoResponse> {
         let session = self.consensus_manager.consensus().unguarded_session();
         let sink_daa_score_timestamp = session.async_get_sink_daa_score_timestamp().await;
-        let is_synced = self.mining_rule_engine.is_sink_recent_and_connected(sink_daa_score_timestamp);
+        let is_synced = self.mining_rule_engine.is_sink_recent_and_connected(sink_daa_score_timestamp)
+            && !self.mining_rule_engine.knows_it_is_behind();
         let virtual_daa_score = session.get_virtual_daa_score();
 
         Ok(GetServerInfoResponse {
@@ -1412,6 +1593,7 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
 
         let sink_daa_score_timestamp = session.async_get_sink_daa_score_timestamp().await;
         let is_synced = self.mining_rule_engine.is_sink_recent_and_connected(sink_daa_score_timestamp)
+            && !self.mining_rule_engine.knows_it_is_behind()
             && !session.async_is_consensus_in_transitional_ibd_state().await;
         Ok(GetSyncStatusResponse { is_synced })
     }

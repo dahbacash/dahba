@@ -6,6 +6,7 @@
  */
 
 import { due, keeper } from "./keep";
+import { DATABASE, STORE } from "./files";
 
 /**
  * `keep`: the wallet stays open across a refresh, for this many minutes without use (0 is for as
@@ -19,8 +20,6 @@ type Used = { type: "used" };
 /** Another time was picked in Settings */
 type Keep = { type: "keep"; minutes: number };
 
-const DATABASE = "dahba-wallet";
-const STORE = "files";
 
 function database(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -91,6 +90,9 @@ async function note(command: string, args: Record<string, unknown>) {
     open = true;
     lastUsed = Date.now();
     if (typeof args.password === "string") await kept.remember(args.password).catch(() => undefined);
+    // A wallet that took the place of another: a page that still has the other one open locks,
+    // and asks for this one's password
+    if (command === "create_wallet" && args.replace === true) locks?.postMessage("lock");
   } else if (command === "lock") {
     open = false;
     await kept.forget().catch(() => undefined);

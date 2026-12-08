@@ -666,6 +666,9 @@ impl RpcApi for KaspaRpcClient {
             Unban,
             GetSeqCommitLaneProof,
             GetShieldedFrontier,
+            GetWalletChain,
+            GetWalletSkip,
+            WalletPlace,
         ]
     );
 

@@ -378,6 +378,19 @@ pub struct Params {
     /// every node has to be running before the chain gets there.
     pub token_pools_activation: ForkActivation,
 
+    /// From this DAA score on, a block pays the lower reward: the yearly table that starts at
+    /// `LOWER_REWARD_INITIAL_SUBSIDY` a second and loses a thirtieth each year, in place of the one
+    /// that starts three times as high and loses a tenth (see the reward schedule in
+    /// `kaspa_consensus::processes::coinbase`). Both tables end under the same 21 billion. Never on
+    /// the networks that are made new for each test.
+    pub lower_reward_activation: ForkActivation,
+
+    /// The public key whose signed messages say which block is final (see
+    /// `kaspa_consensus_core::fixed_point`). A node follows no chain that the block of the newest
+    /// such message is not on. None where there is no such key: messages of the kind are then not
+    /// listened to at all, which is also how a network lets go of its key.
+    pub fixed_point_key: Option<[u8; 32]>,
+
     /// The network's first blocks, in order: entry `i` is the hash of the block whose blue score is
     /// `i + 1`. A block with one of these blue scores is valid only if it is that block. Every other
     /// block then has all of them in its past, so nobody can mine another chain from the genesis
@@ -594,6 +607,8 @@ impl Params {
 
             untagged_blocks_activation: self.untagged_blocks_activation,
             token_pools_activation: self.token_pools_activation,
+            lower_reward_activation: self.lower_reward_activation,
+            fixed_point_key: self.fixed_point_key,
 
             // A list from a file lives as long as the program
             launch_chain: overrides.launch_chain.map_or(self.launch_chain, |list| &*list.leak()),
@@ -656,6 +671,43 @@ impl From<NetworkId> for Params {
     }
 }
 
+/// The DAA score from which the main network has tokens with their pools and markets
+pub const TOKEN_POOLS_FROM: u64 = 1_270_000;
+
+/// The DAA score from which a block of the main network pays the lower reward (Dec 8
+/// 2026). It was first set to 3,000,000, and the table's first reward is the largest that keeps the
+/// whole schedule under the cap with the switch there. The switch was then moved up, with the test
+/// network already paying that reward, so the reward stayed and the schedule pays a little less. A
+/// lower score is safe that way; a higher one than 3,000,000 needs a lower first reward.
+pub const LOWER_REWARD_FROM: u64 = 2_060_000;
+
+/// The same for the test network, which goes first
+pub const TESTNET_LOWER_REWARD_FROM: u64 = 7_900;
+
+/// The public key of the main network's fixed points. The secret one is held by one node of the
+/// team's and nowhere in this repository.
+pub const FIXED_POINT_KEY: [u8; 32] = [
+    0x47, 0x5b, 0x4f, 0xf5, 0x68, 0x36, 0xe0, 0xe0, 0x26, 0xeb, 0xb1, 0xea, 0xb0, 0x1c, 0x0a, 0xf3,
+    0xc7, 0xe1, 0x23, 0xc0, 0x00, 0xf6, 0xa6, 0x62, 0xc2, 0xcf, 0xc0, 0x14, 0xcc, 0xbe, 0x9e, 0x9a,
+];
+
+/// The public key of the test network's fixed points: another key, held by that network's node
+pub const TESTNET_FIXED_POINT_KEY: [u8; 32] = [
+    0x01, 0x1e, 0xb8, 0xb2, 0x3b, 0xbe, 0x4e, 0xec, 0xa0, 0x57, 0xe7, 0xb0, 0x24, 0xbe, 0x53, 0x52,
+    0xaa, 0x6d, 0xa7, 0xf1, 0xd2, 0xb3, 0xeb, 0xc4, 0xfa, 0x93, 0x7e, 0x27, 0x53, 0x8a, 0x05, 0xb2,
+];
+
+/// The secret key of the fixed points of the networks that are made new for a test (the simulation
+/// network and the development network), for all to read: a test, or whoever runs such a network on
+/// one machine, starts a node that signs with it. It says nothing on a network people use.
+pub const LOCAL_FIXED_POINT_SECRET: [u8; 32] = [0x46; 32];
+
+/// The public key that goes with `LOCAL_FIXED_POINT_SECRET`
+pub const LOCAL_FIXED_POINT_KEY: [u8; 32] = [
+    0x4b, 0xc2, 0xa3, 0x12, 0x65, 0x15, 0x3f, 0x07, 0xe7, 0x0e, 0x0b, 0xab, 0x08, 0x72, 0x4e, 0x6b,
+    0x85, 0xe2, 0x17, 0xf8, 0xcd, 0x62, 0x8c, 0xeb, 0x62, 0x97, 0x42, 0x47, 0xbb, 0x49, 0x33, 0x82,
+];
+
 pub const MAINNET_PARAMS: Params = Params {
     // A name whose addresses are the team's always-on nodes, on the network's own port. A node
     // asks for it when it starts and whenever it is short of peers; one that hides its address asks
@@ -695,7 +747,13 @@ pub const MAINNET_PARAMS: Params = Params {
     pre_deflationary_phase_base_subsidy: TenBps::pre_deflationary_phase_base_subsidy(),
     public_rewards: false,
     untagged_blocks_activation: ForkActivation::always(),
-    token_pools_activation: ForkActivation::never(),
+    // Tokens with their pools and markets: from this block on (Dec 7 2026). Every node, miner and
+    // wallet of before it has to be of a build that knows the score.
+    token_pools_activation: ForkActivation::new(TOKEN_POOLS_FROM),
+    // The lower reward: from this block on (Dec 8 2026). A node or miner of an older build pays and
+    // expects the reward of before, and is on a chain of its own from this block.
+    lower_reward_activation: ForkActivation::new(LOWER_REWARD_FROM),
+    fixed_point_key: Some(FIXED_POINT_KEY),
     launch_chain: LAUNCH_CHAIN,
     checkpoints: CHECKPOINTS,
     skip_proof_of_work: false,
@@ -746,6 +804,8 @@ pub const TESTNET_PARAMS: Params = Params {
     public_rewards: false,
     untagged_blocks_activation: ForkActivation::always(),
     token_pools_activation: ForkActivation::always(),
+    lower_reward_activation: ForkActivation::new(TESTNET_LOWER_REWARD_FROM),
+    fixed_point_key: Some(TESTNET_FIXED_POINT_KEY),
     launch_chain: &[],
     checkpoints: &[],
     skip_proof_of_work: false,
@@ -794,6 +854,8 @@ pub const SIMNET_PARAMS: Params = Params {
     public_rewards: true, // For simnet only, whose inherited tests and simulator mine to public scripts
     untagged_blocks_activation: ForkActivation::always(),
     token_pools_activation: ForkActivation::always(),
+    lower_reward_activation: ForkActivation::never(),
+    fixed_point_key: Some(LOCAL_FIXED_POINT_KEY),
     launch_chain: &[],
     checkpoints: &[],
     skip_proof_of_work: true, // For simnet only, PoW can be simulated by default
@@ -841,6 +903,8 @@ pub const DEVNET_PARAMS: Params = Params {
     public_rewards: false,
     untagged_blocks_activation: ForkActivation::always(),
     token_pools_activation: ForkActivation::always(),
+    lower_reward_activation: ForkActivation::never(),
+    fixed_point_key: Some(LOCAL_FIXED_POINT_KEY),
     launch_chain: &[],
     checkpoints: &[],
     skip_proof_of_work: false,

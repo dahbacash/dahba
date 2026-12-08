@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import { copyFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { version } from "./package.json";
+import { DESKS } from "./src/desks";
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
@@ -11,11 +12,12 @@ const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
  * for the host (the format Cloudflare Pages and Netlify read), so that what is tried here with
  * `vite preview` is what is served.
  */
-export function headers(nodes: string[]): Record<string, string> {
+export function headers(nodes: string[], desks: string[] = Object.values(DESKS)): Record<string, string> {
   const nodeOrigins = nodes.filter(Boolean).map((node) => new URL(node).origin.replace(/^http/, "ws"));
   return {
     // Only this site's own files run or load, and the page talks to nothing but its node (and
-    // the test network's, where the page was built with one).
+    // the test network's, where the page was built with one) and the desk dollars come in and go
+    // out at.
     // 'wasm-unsafe-eval' is what lets a page run WebAssembly at all; it allows no other code.
     "Content-Security-Policy": [
       "default-src 'none'",
@@ -24,7 +26,7 @@ export function headers(nodes: string[]): Record<string, string> {
       "style-src 'self'",
       "img-src 'self' data:",
       "font-src 'self'",
-      ["connect-src 'self'", ...nodeOrigins].join(" "),
+      ["connect-src 'self'", ...nodeOrigins, ...desks].join(" "),
       "manifest-src 'self'",
       "base-uri 'none'",
       "form-action 'none'",
@@ -46,12 +48,12 @@ export function headers(nodes: string[]): Record<string, string> {
 }
 
 /** Writes the headers beside the built page, for the host to send */
-function headersFile(nodes: string[]): Plugin {
+function headersFile(nodes: string[], desks: string[]): Plugin {
   return {
     name: "dahba-headers",
     apply: "build",
     closeBundle() {
-      const lines = Object.entries(headers(nodes)).map(([name, value]) => `  ${name}: ${value}`);
+      const lines = Object.entries(headers(nodes, desks)).map(([name, value]) => `  ${name}: ${value}`);
       writeFileSync(here("./dist-web/_headers"), `/*\n${lines.join("\n")}\n`);
       // The page a host serves at the site's own address
       copyFileSync(here("./dist-web/web.html"), here("./dist-web/index.html"));
@@ -62,12 +64,14 @@ function headersFile(nodes: string[]): Plugin {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, here("."), "VITE_");
   const nodes = [env.VITE_DAHBA_NODE ?? "", env.VITE_DAHBA_TEST_NODE ?? ""];
+  // A test's build names a desk of its own (see `deskOf`)
+  const desks = [...Object.values(DESKS), env.VITE_DAHBA_DESK ?? ""].filter(Boolean);
   const isolation = {
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Embedder-Policy": "require-corp",
   };
   return {
-    plugins: [react(), headersFile(nodes)],
+    plugins: [react(), headersFile(nodes, desks)],
     publicDir: "web/public",
     define: { __APP_VERSION__: JSON.stringify(version), __WEB__: "true" },
     resolve: {
@@ -87,6 +91,6 @@ export default defineConfig(({ mode }) => {
     // While developing, the page reloads itself with scripts a strict policy would refuse, so only the isolation is on
     server: { port: 1430, strictPort: true, headers: isolation },
     // The built page is tried with everything the host will send
-    preview: { port: 1431, strictPort: true, headers: headers(nodes) },
+    preview: { port: 1431, strictPort: true, headers: headers(nodes, desks) },
   };
 });

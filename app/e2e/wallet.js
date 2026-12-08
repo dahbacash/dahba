@@ -4,8 +4,9 @@
 //
 // Phases: "fresh" (first launch to a locked and reopened wallet), "reopen" (the same data folder
 // after the app was quit), "restore" (another folder, the wallet brought back from its words, and
-// mining with no end), "network" (the switch to the public test network and back; it has its own
-// way to be started).
+// mining with no end), "network" (the switch to the public test network and back, in the open
+// window; it has its own way to be started), "forgot" (a folder of its own: a locked wallet is
+// replaced through "Forgot password?").
 (async () => {
   const say = (line) => window.__TAURI_INTERNALS__.invoke("plugin:event|emit", { event: "e2e-report", payload: String(line) });
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -105,13 +106,13 @@
   const balance = (index) => exact(all(".balance .amount")[index]);
   const note = (root = document) => text(one(".note", root));
   const mine = async (label, said) => {
-    await go("Network");
+    await go("Mining");
     await press(".btn", label);
     await until(`"${said}"`, () => text(one(".card.stack .note")) === said, 120000);
   };
   /** Waits for the wallet to have read the chain up to its last block: the figures then stand still. */
   const settled = async () => {
-    await go("Network");
+    await go("Settings");
     await until("the wallet to be up to date", () => fact("Wallet") === "Up to date", 60000);
     await sleep(700);
   };
@@ -258,81 +259,164 @@
     if (!failed) withText(".nav.update", "Update now").click();
     return;
   }
+  // The app takes the newer version without a press (update.sh, `itself`). A wallet without a
+  // password is made through the backend and left to mine with no end, and nothing is pressed in
+  // the window: update.sh looks for the newer version in the app's place and for its mining.
+  // With EXPECT = { password } the wallet has that password, and is shut in the newer app.
+  if (PHASE === "itself") {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    if (!(await invoke("status")).has_wallet) {
+      await invoke("create_wallet", { phrase: await invoke("new_seed_phrase", { words: 12 }), password: (EXPECT && EXPECT.password) || "" });
+      await say("ok   a wallet was made");
+      location.reload();
+      return;
+    }
+    void invoke("mine", { blocks: 0 }).catch(() => undefined);
+    await say("WAITING");
+    return;
+  }
   /* ---------- the switch to the test network ---------- */
 
   // run.sh starts this phase with E2E_NETWORK=settings: the app runs the network its settings
   // name, which in a new data folder is the main one. Nothing of it reaches the real network: the
   // folder's peer.txt names a node nobody answers at, and its peer-testnet.txt a test network's
-  // node on this machine. The switch starts the app again, and this script with it, so every
-  // start does the step it finds itself at, which is kept in the web view's storage.
+  // node on this machine. The switch happens in the open window: the app does not start again,
+  // and this script, which a new page would end, runs on through every press. (In a folder
+  // without those two files the nodes join the real networks through Tor, and the same holds.)
   if (PHASE === "network") {
     const invoke = window.__TAURI_INTERNALS__.invoke;
-    const AT = "dahba.e2e.network";
     if (!(await invoke("status")).has_wallet) {
-      localStorage.removeItem(AT);
-      // With a password: a wallet that is open stays open through the switch, and none of the
-      // starts below types the password. One that came back locked never shows its screens.
+      // With a password: a wallet that is open stays open through the switch, and nothing below
+      // types the password. One that came back locked never shows its screens.
       await invoke("create_wallet", { phrase: await invoke("new_seed_phrase", { words: 12 }), password: "correct horse battery" });
       await say("ok   a wallet was made, with a password");
       location.reload();
       return;
     }
-    await until("the wallet's screens, open without the password being typed", () => one(".total"), 60000);
-    // Which start this is: the backend says the network, and the address of the first start is
-    // kept from then on. (Kept well before a press: the app closes faster than the web view
-    // puts its storage down.)
-    const first = localStorage.getItem(AT);
-    const at = { step: (await invoke("overview")).test_network ? "test" : first ? "back" : "main", address: first };
+    await until("the wallet's screens", () => one(".total"), 60000);
     // The frame's words, without how far a syncing wallet is ("Syncing 43%, 2 min left")
     const frame = () => text(one(".status")).replace(/ \d+%[\s\S]*$/, "");
-    /** What the app says of its network: the backend, the switch in Settings, the wallet's address */
-    const network = async () => {
+    const row = () => all(".item").find((item) => text(one(".name", item)).startsWith("Testnet"));
+    const first = (await invoke("overview")).public_address;
+    // The open wallet's own screens: put up anew, as after a lock, they would be other elements
+    const wallet = one(".sidebar");
+    /** After a press: the app is on the network, in the same window, with the wallet open */
+    const on = async (name, pressedAt) => {
+      const test = name === "Testnet";
+      // The backend answers once it is on the network; asked again should it answer from the one it left
+      let overview;
+      for (const start = Date.now(); ; await sleep(40)) {
+        overview = await invoke("overview").catch(() => null);
+        if (overview && overview.network === name) break;
+        if (Date.now() - start > 90000) throw new Error(`waited 90 s for the app to be on ${name}`);
+      }
+      const took = Math.round(performance.now() - pressedAt);
+      check(overview.test_network === test, `the app says test network: ${overview.test_network}`);
+      check((await invoke("status")).unlocked, "the wallet is locked");
+      check(wallet && document.contains(wallet), "the wallet's screens were put up anew");
+      check(test ? /^dahbatest1/.test(overview.public_address) : overview.public_address === first, `its address is ${overview.public_address}, and was ${first}`);
+      await until(`the frame to name ${name}`, () => (test ? /estnet$/ : /^(?!.*estnet)/).test(frame()), 60000);
+      return `${took} ms, the frame says "${frame()}"`;
+    };
+    await step("a new wallet is on the main network", async () => {
       const overview = await invoke("overview");
-      await go("Settings");
-      const row = await until("the Testnet row", () => all(".item").find((item) => text(one(".name", item)).startsWith("Testnet")));
-      return { says: overview.network, test: overview.test_network, address: overview.public_address, toggle: one("input.switch", row) };
-    };
-    /** Presses the switch. The app closes and opens again on the other network, and this page goes with it. */
-    const switched = async (now) => {
-      await sleep(2500);
-      now.toggle.click();
-      await sleep(30000);
-      throw new Error("30 s after the press the app is still open");
-    };
-    let now;
-    if (at.step === "main") {
-      await step("a new wallet is on the main network", async () => {
-        localStorage.setItem(AT, (await invoke("overview")).public_address);
-        now = await network();
-        check(now.says === "Mainnet" && now.test === false, `the app says "${now.says}"`);
-        check(!now.toggle.checked, "the switch is on");
-        check(/^dahba1/.test(now.address), `its address is ${now.address}`);
-        return frame();
+      check(overview.network === "Mainnet" && overview.test_network === false, `the app says "${overview.network}"`);
+      check(/^dahba1/.test(first), `its address is ${first}`);
+      return frame();
+    });
+    // Twice there and back: the second time each network's node starts on files it had open before
+    for (const round of [1, 2]) {
+      await step(`${round}: the switch in Settings goes to Testnet, in the open window`, async () => {
+        await go("Settings");
+        const toggle = one("input.switch", await until("the Testnet row", row));
+        check(!toggle.checked, "the switch is on");
+        await sleep(round === 1 ? 2500 : 0);
+        const pressedAt = performance.now();
+        toggle.click();
+        const said = await on("Testnet", pressedAt);
+        await until("Settings to stay the page, its switch on", () => one("input.switch", row())?.checked, 3000);
+        return said;
       });
-      await step("the switch starts the app again", () => switched(now));
-    } else if (at.step === "test") {
-      await step("the app came back on the test network", async () => {
-        now = await network();
-        check(now.says === "Testnet" && now.test === true, `the app says "${now.says}"`);
-        check(now.toggle.checked, "the switch is off");
-        check(/^dahbatest1/.test(now.address), `its address is ${now.address}`);
-        await until("the frame to name the test network", () => /estnet$/.test(frame()), 60000);
-        return frame();
+      await step(`${round}: a press on the frame's network word leads back to Mainnet`, async () => {
+        one("button.status").click();
+        const back = await until("the button of the other network", () => withText(".network-pick button", "Switch to Mainnet"));
+        const pressedAt = performance.now();
+        back.click();
+        const said = await on("Mainnet", pressedAt);
+        await until("the pick to close", () => !one(".network-pick"), 5000);
+        await until("the switch in Settings to go off", () => row() && !one("input.switch", row()).checked, 3000);
+        return said;
       });
-      await step("the switch leads back", () => switched(now));
-    } else {
-      await step("back on the main network, with the same wallet", async () => {
-        now = await network();
-        check(now.says === "Mainnet" && now.test === false, `the app says "${now.says}"`);
-        check(!now.toggle.checked, "the switch is on");
-        check(now.address === at.address, `its address is ${now.address}, and was ${at.address}`);
-        return frame();
-      });
-      localStorage.removeItem(AT);
-      await say(`frames watched: ${frames}`);
-      for (const blink of [...new Set(blinks)]) await say(`BLINK ${blink}`);
     }
-    // Said by the last start, and by an earlier one only when the app did not start again
+    await say(`frames watched: ${frames}`);
+    for (const blink of [...new Set(blinks)]) await say(`BLINK ${blink}`);
+    await say(failed ? "DONE with a failure" : "DONE all passed");
+    return;
+  }
+  // A password that was forgotten, in a folder of its own: run.sh <app> forgot <folder> <report>.
+  // The wallet is made through the backend, with a password, and locked; from there on every
+  // press is on the screens.
+  if (PHASE === "forgot") {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const NEW_PASSWORD = "another horse battery";
+    if (!(await invoke("status")).has_wallet) {
+      await invoke("create_wallet", { phrase: await invoke("new_seed_phrase", { words: 12 }), password: PASSWORD });
+      await say("ok   a wallet was made, with a password");
+      location.reload();
+      return;
+    }
+    let first;
+    await step("the locked screen offers it, and going back leaves the wallet as it was", async () => {
+      await until("the wallet's screens", () => one(".total"), 60000);
+      first = (await invoke("overview")).public_address;
+      await press(".nav", "Lock");
+      await until("the lock screen", () => one(".hero") && !one(".total"), 10000);
+      await press(".forgot", "Forgot password?");
+      await until("the two ways on", () => withText(".btn", "Restore with seed phrase") && withText(".btn", "Create a new wallet"));
+      check(text(one(".hero h1")) === "Forgot password?", `the heading reads "${text(one(".hero h1"))}"`);
+      await press(".btn", "Restore with seed phrase");
+      await press(".back", "Back");
+      await press(".back", "Back");
+      await until("the lock screen again", () => withText(".btn", "Unlock"), 10000);
+      await type(one("input"), PASSWORD);
+      await press(".btn", "Unlock");
+      await until("Home", () => one(".total"), 60000);
+      check((await invoke("overview")).public_address === first, "going back changed the wallet");
+    });
+    await step("a new wallet takes its place, once the box says so", async () => {
+      await press(".nav", "Lock");
+      await until("the lock screen", () => one(".hero") && !one(".total"), 10000);
+      await press(".forgot", "Forgot password?");
+      await press(".btn", "Create a new wallet");
+      await until("the words", () => all(".words span").length === 12);
+      const [password, again] = all(".pair input");
+      await type(password, NEW_PASSWORD);
+      await type(again, NEW_PASSWORD);
+      const [wrote, replace] = all(".check input");
+      check(replace && /^Replace the wallet on this computer/.test(text(replace.parentElement)), "there is no box that says the wallet is replaced");
+      wrote.click();
+      await press(".btn", "Create wallet");
+      check(one(".check.missed") && !one(".total"), "the unticked box was let through");
+      check((await invoke("status")).has_wallet && !(await invoke("status")).unlocked, "the wallet was touched before the box was ticked");
+      // The box that was missed is drawn anew, to move once more: it is another element now
+      all(".check input")[1].click();
+      await press(".btn", "Create wallet");
+      await until("Home", () => one(".total"), 60000);
+      const now = (await invoke("overview")).public_address;
+      check(now !== first, "the wallet is the one of before");
+      return `${first.slice(0, 16)}... gave way to ${now.slice(0, 16)}...`;
+    });
+    await step("the password of before opens nothing, the new one does", async () => {
+      await press(".nav", "Lock");
+      await until("the lock screen", () => one(".hero") && !one(".total"), 10000);
+      await type(one("input"), PASSWORD);
+      await press(".btn", "Unlock");
+      const wrong = await until("a refusal", () => one(".note.error") && note(), 20000);
+      await type(one("input"), NEW_PASSWORD);
+      await press(".btn", "Unlock");
+      await until("Home", () => one(".total"), 60000);
+      return `"${wrong}"`;
+    });
     await say(failed ? "DONE with a failure" : "DONE all passed");
     return;
   }
@@ -441,7 +525,7 @@
       await go("Transactions");
       check(text(one(".empty")) === "No transactions yet", "the empty list of transactions says something else");
       await go("Home");
-      check(all(".nav").map(text).join(",") === "Home,Transactions,Network,Settings,Lock", `sidebar: ${all(".nav").map(text)}`);
+      check(all(".nav").map(text).join(",") === "Home,Transactions,Mining,Settings,Lock", `sidebar: ${all(".nav").map(text)}`);
       return `network line: ${text(one(".status"))}`;
     });
     await step("first addresses", async () => {
@@ -477,8 +561,10 @@
       return `"${refused}"`;
     });
     await step("mine 200 blocks", async () => {
-      await go("Network");
+      // The chain's figures are in Settings, the mining in its own place
+      await go("Settings");
       const before = number(fact("Blocks"));
+      await go("Mining");
       const flips = [];
       const watcher = new MutationObserver(() => flips.push(text(one(".status"))));
       watcher.observe(one(".status"), { childList: true, subtree: true, characterData: true });
@@ -497,8 +583,10 @@
     });
     await step("mine 1 block", async () => {
       const before = number(fact("Blocks"));
+      await go("Mining");
       await press(".btn", "Mine 1 block");
       await until("Mined 1 block", () => text(one(".card.stack .note")) === "Mined 1 block", 60000);
+      await go("Settings");
       await until("one more block", () => number(fact("Blocks")) === before + 1, 10000);
     });
     await step("home after mining", async () => {
@@ -636,9 +724,8 @@
       await press(".item .btn", "Hide");
       return `"${wrong}"`;
     });
-    await step("settings: combining by hand, and the switch is remembered", async () => {
-      check(one(".switch").checked, "combining does not start switched on");
-      one(".switch").click();
+    await step("settings: combining is off, as this folder's settings say, and is done by hand", async () => {
+      check(!one(".switch").checked, "combining is switched on");
       const pieces = () => number(text(one(".note", withText(".item", /^Mined coins/))));
       await until("the row for combining by hand", () => withText(".item", /^Mined coins/), 5000);
       const before = pieces();
@@ -654,7 +741,7 @@
         if (pieces() <= before - 10 + blocks) break;
         check(blocks < 6, `six blocks later there are ${pieces()} pieces, there were ${before}`);
       }
-      check(!one(".switch").checked, "the switch went back on by itself");
+      check(!one(".switch").checked, "the switch went on by itself");
       return `${before} pieces became ${pieces()}`;
     });
     await step("lock and unlock", async () => {
@@ -681,7 +768,7 @@
       await go("Home");
       facts.public = balance(0);
       facts.private = balance(1);
-      await go("Network");
+      await go("Settings");
       facts.blocks = number(fact("Blocks"));
       await say(`FACTS ${JSON.stringify(facts)}`);
     });
@@ -698,7 +785,7 @@
       await go("Home");
       check(same(balance(0), EXPECT.public) && same(balance(1), EXPECT.private), `balances ${balance(0)} / ${balance(1)}, not ${EXPECT.public} / ${EXPECT.private}`);
       await go("Settings");
-      check(!one(".switch").checked, "the combining switch was not remembered");
+      check(!one(".switch").checked, "combining was switched on by a restart");
       return `public ${EXPECT.public}, private ${EXPECT.private}, blocks ${EXPECT.blocks}`;
     });
     await step("a payment after the restart", async () => {

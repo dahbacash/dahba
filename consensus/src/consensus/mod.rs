@@ -1,12 +1,14 @@
 pub mod cache_policy_builder;
 pub mod ctl;
 pub mod factory;
+pub mod other_rules;
 pub mod services;
 pub mod storage;
 pub mod test_consensus;
 
 #[cfg(feature = "devnet-prealloc")]
 mod utxo_set_override;
+mod wallet_tree;
 
 use crate::{
     config::Config,
@@ -279,6 +281,7 @@ impl Consensus {
             notification_root.clone(),
             counters.clone(),
             mining_rules,
+            config.fixed_point.clone(),
         ));
 
         let pruning_processor = Arc::new(PruningProcessor::new(
@@ -777,6 +780,39 @@ impl ConsensusApi for Consensus {
             current = parent;
         };
         entry.and_then(|entry| ShieldedTip::from_utxo(&outpoint, &entry)).map(|tip| (block, tip)).ok_or(missing)
+    }
+
+    fn get_wallet_chain(&self, low: Hash, min_confirmation_count: Option<u64>) -> ConsensusResult<(bool, Vec<u8>, u64)> {
+        use kaspa_consensus_core::wallet_chain::encode;
+
+        // One answer covers a stretch of the size the general chain call is served in
+        let limit = (self.config.mergeset_size_limit() as usize).saturating_mul(10);
+        let ChainPath { mut added, removed } = self.get_virtual_chain_from_block(low, Some(limit))?;
+        if let Some(wanted) = min_confirmation_count.filter(|wanted| *wanted > 0) {
+            let _guard = self.pruning_lock.blocking_read();
+            let sink_blue_score = self.get_sink_blue_score();
+            while let Some(newest) = added.last() {
+                let blue_score = self.headers_store.get_blue_score(*newest).unwrap();
+                if sink_blue_score.saturating_sub(blue_score) > wanted {
+                    break;
+                }
+                added.pop();
+            }
+        }
+        // Making a leaf takes most of a millisecond. An answer makes so many and no more, and ends
+        // where it would take more (the wallet asks on from there): the first wallet to read an
+        // old stretch of the chain does not keep a small server busy for seconds at a time.
+        const LEAVES_MADE_FOR_AN_ANSWER: usize = 512;
+        let blocks = self.wallet_chain_records(added, limit, Some(LEAVES_MADE_FOR_AN_ANSWER))?;
+        Ok((!removed.is_empty(), encode(&blocks), blocks.len() as u64))
+    }
+
+    fn get_wallet_skip(&self, low: Hash, min_confirmation_count: Option<u64>, short: bool) -> ConsensusResult<(bool, Vec<u8>)> {
+        self.wallet_skip(low, min_confirmation_count, short)
+    }
+
+    fn keep_wallet_tree_level(&self) -> ConsensusResult<Option<bool>> {
+        self.keep_wallet_tree()
     }
 
     fn get_sink_blue_score(&self) -> u64 {

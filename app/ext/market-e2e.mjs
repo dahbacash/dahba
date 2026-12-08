@@ -277,7 +277,7 @@ try {
   });
   log("the window showed", JSON.stringify(shown), "and the page got", JSON.stringify(answer));
   check("the window shows the launch's cost, line by line", shown?.["Kept in the market"] === "1 DAH" && shown["Starting market cap"] === "2,500 DAH" && shown["Your first buy"] === "50 DAH" && shown["Creator fee"] === "2%" && shown.Total === `${price.value.total} DAH`);
-  check("its lines add up to its total", Math.abs(["Kept in the market", "Your first buy", "Kept with your tokens", "Network fee"].reduce((sum, name) => sum + number((shown?.[name] ?? "0").replace(" DAH", "")), 0) - number(price.value.total)) < 1e-6);
+  check("its lines add up to its total", Math.abs(["Kept in the market", "Your first buy", "Refundable deposit", "Network fee"].reduce((sum, name) => sum + number((shown?.[name] ?? "0").replace(" DAH", "")), 0) - number(price.value.total)) < 1e-6);
   check("Launch: the page gets the token's id", answer.ok && /^[0-9a-f]{64}$/.test(answer.value.token));
   const gem = answer.value.token;
   check("the window closed at the press", !alice.context.pages().some((page) => page.url().includes("/approve.html")));
@@ -315,7 +315,7 @@ try {
     await button(window, "Buy").click();
   });
   log("the window showed", JSON.stringify(shown), "and the page got", JSON.stringify(answer));
-  check("the window shows the buy's cost, line by line", shown?.["You get"] === `${number(buyPrice.value.tokens).toLocaleString("en-US", { maximumFractionDigits: 8 })} GEM` && shown.Buy === `${buyPrice.value.traded} DAH` && shown["Trade fee"] === `${buyPrice.value.market_fee} DAH` && shown["Kept with your tokens"] === "1 DAH" && shown.Total === `${buyPrice.value.total} DAH`);
+  check("the window shows the buy's cost, line by line", shown?.["You get"] === `${number(buyPrice.value.tokens).toLocaleString("en-US", { maximumFractionDigits: 8 })} GEM` && shown.Buy === `${buyPrice.value.traded} DAH` && shown["Trade fee"] === `${buyPrice.value.market_fee} DAH` && shown["Refundable deposit"] === "1 DAH" && shown.Total === `${buyPrice.value.total} DAH`);
   check("Buy: the page gets what was bought", answer.ok && answer.value.tokens === buyPrice.value.tokens && answer.value.coins === "100");
   await until("bob's tokens", async () => (await token(bob, gem))?.held === buyPrice.value.tokens);
   await until("bob's coins to settle", async () => {

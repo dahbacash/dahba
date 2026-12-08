@@ -3,9 +3,9 @@ use crate::Error;
 use kaspa_miner::xoshiro256starstar::Xoshiro256StarStar;
 use kaspa_miner::Worker;
 use log::{info, warn};
+use opencl3::command_queue::CommandQueue;
 #[cfg(not(target_os = "macos"))]
 use opencl3::command_queue::CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE;
-use opencl3::command_queue::CommandQueue;
 use opencl3::context::Context;
 use opencl3::device::Device;
 use opencl3::event::{release_event, retain_event, wait_for_events};
@@ -58,67 +58,75 @@ impl Worker for OpenCLGPUWorker {
                 .collect::<Vec<cl_uchar>>(),
             false => matrix.iter().flat_map(|row| row.map(|v| v as cl_uchar)).collect::<Vec<cl_uchar>>(),
         };
-        self.queue
-            .enqueue_write_buffer(&mut self.final_nonce, CL_BLOCKING, 0, &[0, 0], &[])
-            .map_err(|e| e.to_string())
-            .unwrap()
-            .wait()
-            .unwrap();
-        self.queue
-            .enqueue_write_buffer(&mut self.hash_header, CL_BLOCKING, 0, hash_header, &[])
-            .map_err(|e| e.to_string())
-            .unwrap()
-            .wait()
-            .unwrap();
-        self.queue
-            .enqueue_write_buffer(&mut self.matrix, CL_BLOCKING, 0, cl_uchar_matrix.as_slice(), &[])
-            .map_err(|e| e.to_string())
-            .unwrap()
-            .wait()
-            .unwrap();
-        let copy_target = self
-            .queue
-            .enqueue_write_buffer(&mut self.target, CL_BLOCKING, 0, target, &[])
-            .map_err(|e| e.to_string())
-            .unwrap();
-
-        self.events = vec![copy_target.get()];
-        for event in &self.events {
-            retain_event(*event).unwrap();
-        }
-    }
-
-    fn calculate_hash(&mut self, _nonces: Option<&Vec<u64>>, nonce_mask: u64, nonce_fixed: u64) {
-        if self.random == NonceGenEnum::Lean {
+        // SAFETY: each write is blocking and no longer than its buffer (2 numbers, 72 bytes, 64 x 64 bytes,
+        // 4 numbers)
+        unsafe {
             self.queue
-                .enqueue_write_buffer(&mut self.random_state, CL_BLOCKING, 0, &[thread_rng().next_u64()], &[])
+                .enqueue_write_buffer(&mut self.final_nonce, CL_BLOCKING, 0, &[0, 0], &[])
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .wait()
+                .unwrap();
+            self.queue
+                .enqueue_write_buffer(&mut self.hash_header, CL_BLOCKING, 0, hash_header, &[])
+                .map_err(|e| e.to_string())
+                .unwrap()
+                .wait()
+                .unwrap();
+            self.queue
+                .enqueue_write_buffer(&mut self.matrix, CL_BLOCKING, 0, cl_uchar_matrix.as_slice(), &[])
                 .map_err(|e| e.to_string())
                 .unwrap()
                 .wait()
                 .unwrap();
         }
-        let random_type: cl_uchar = match self.random {
-            NonceGenEnum::Lean => 0,
-            NonceGenEnum::Xoshiro => 1,
-        };
-        let kernel_event = ExecuteKernel::new(&self.heavy_hash)
-            .set_arg(&(self.local_size as u64))
-            .set_arg(&nonce_mask)
-            .set_arg(&nonce_fixed)
-            .set_arg(&self.hash_header)
-            .set_arg(&self.matrix)
-            .set_arg(&self.target)
-            .set_arg(&random_type)
-            .set_arg(&self.random_state)
-            .set_arg(&self.final_nonce)
-            .set_arg(&self.final_hash)
-            .set_global_work_size(self.workload)
-            .set_event_wait_list(self.events.borrow())
-            .enqueue_nd_range(&self.queue)
+        // SAFETY: as above
+        let copy_target = unsafe { self.queue.enqueue_write_buffer(&mut self.target, CL_BLOCKING, 0, target, &[]) }
             .map_err(|e| e.to_string())
             .unwrap();
 
-        kernel_event.wait().unwrap();
+        self.events = vec![copy_target.get()];
+        for event in &self.events {
+            // SAFETY: the event is alive, `copy_target` still holds it
+            unsafe { retain_event(*event) }.unwrap();
+        }
+    }
+
+    fn calculate_hash(&mut self, _nonces: Option<&Vec<u64>>, nonce_mask: u64, nonce_fixed: u64) {
+        // SAFETY: the arguments are the ones the kernel's source names, in its order and of its types;
+        // the buffers outlive the run, which is waited for here
+        unsafe {
+            if self.random == NonceGenEnum::Lean {
+                self.queue
+                    .enqueue_write_buffer(&mut self.random_state, CL_BLOCKING, 0, &[thread_rng().next_u64()], &[])
+                    .map_err(|e| e.to_string())
+                    .unwrap()
+                    .wait()
+                    .unwrap();
+            }
+            let random_type: cl_uchar = match self.random {
+                NonceGenEnum::Lean => 0,
+                NonceGenEnum::Xoshiro => 1,
+            };
+            let kernel_event = ExecuteKernel::new(&self.heavy_hash)
+                .set_arg(&(self.local_size as u64))
+                .set_arg(&nonce_mask)
+                .set_arg(&nonce_fixed)
+                .set_arg(&self.hash_header)
+                .set_arg(&self.matrix)
+                .set_arg(&self.target)
+                .set_arg(&random_type)
+                .set_arg(&self.random_state)
+                .set_arg(&self.final_nonce)
+                .set_arg(&self.final_hash)
+                .set_global_work_size(self.workload)
+                .set_event_wait_list(self.events.borrow())
+                .enqueue_nd_range(&self.queue)
+                .map_err(|e| e.to_string())
+                .unwrap();
+
+            kernel_event.wait().unwrap();
+        }
 
         /*let mut nonces = [0u64; 1];
         let mut hash = [[0u64; 4]];
@@ -136,7 +144,8 @@ impl Worker for OpenCLGPUWorker {
     fn sync(&self) -> Result<(), Error> {
         wait_for_events(&self.events).map_err(|e| format!("waiting error code {}", e))?;
         for event in &self.events {
-            release_event(*event).unwrap();
+            // SAFETY: every event in the list was retained when it was put there
+            unsafe { release_event(*event) }.unwrap();
         }
         Ok(())
     }
@@ -146,8 +155,8 @@ impl Worker for OpenCLGPUWorker {
     }
 
     fn copy_output_to(&mut self, nonces: &mut Vec<u64>) -> Result<(), Error> {
-        self.queue
-            .enqueue_read_buffer(&self.final_nonce, CL_BLOCKING, 0, nonces, &[])
+        // SAFETY: the read is blocking, and `nonces` is no longer than the buffer
+        unsafe { self.queue.enqueue_read_buffer(&self.final_nonce, CL_BLOCKING, 0, nonces, &[]) }
             .map_err(|e| e.to_string())
             .unwrap();
         Ok(())
@@ -206,25 +215,28 @@ impl OpenCLGPUWorker {
 
         // Apple's OpenCL stops at version 1.2, which has only the older call
         #[cfg(not(target_os = "macos"))]
-        let queue =
+        let queue = unsafe {
             CommandQueue::create_with_properties(&context, device.id(), CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, 0)
-                .unwrap_or_else(|_| panic!("{}::CommandQueue::create_with_properties failed", name));
+        }
+        .unwrap_or_else(|_| panic!("{}::CommandQueue::create_with_properties failed", name));
         #[cfg(target_os = "macos")]
         #[allow(deprecated)]
-        let queue = CommandQueue::create(&context, device.id(), 0)
+        let queue = unsafe { CommandQueue::create(&context, device.id(), 0) }
             .unwrap_or_else(|e| panic!("{}::CommandQueue::create failed: {}", name, e));
 
+        // SAFETY (the buffers below): no host memory is handed over (the pointer is null), OpenCL
+        // makes its own
         // The found nonce, then the flag the kernel's threads race for
-        let final_nonce = Buffer::<cl_ulong>::create(context_ref, CL_MEM_READ_WRITE, 2, ptr::null_mut())
+        let final_nonce = unsafe { Buffer::<cl_ulong>::create(context_ref, CL_MEM_READ_WRITE, 2, ptr::null_mut()) }
             .expect("Buffer allocation failed");
-        let final_hash = Buffer::<[cl_ulong; 4]>::create(context_ref, CL_MEM_WRITE_ONLY, 1, ptr::null_mut())
+        let final_hash = unsafe { Buffer::<[cl_ulong; 4]>::create(context_ref, CL_MEM_WRITE_ONLY, 1, ptr::null_mut()) }
             .expect("Buffer allocation failed");
 
-        let hash_header = Buffer::<cl_uchar>::create(context_ref, CL_MEM_READ_ONLY, 72, ptr::null_mut())
+        let hash_header = unsafe { Buffer::<cl_uchar>::create(context_ref, CL_MEM_READ_ONLY, 72, ptr::null_mut()) }
             .expect("Buffer allocation failed");
-        let matrix = Buffer::<cl_uchar>::create(context_ref, CL_MEM_READ_ONLY, 64 * 64, ptr::null_mut())
+        let matrix = unsafe { Buffer::<cl_uchar>::create(context_ref, CL_MEM_READ_ONLY, 64 * 64, ptr::null_mut()) }
             .expect("Buffer allocation failed");
-        let target = Buffer::<cl_ulong>::create(context_ref, CL_MEM_READ_ONLY, 4, ptr::null_mut())
+        let target = unsafe { Buffer::<cl_ulong>::create(context_ref, CL_MEM_READ_ONLY, 4, ptr::null_mut()) }
             .expect("Buffer allocation failed");
 
         let mut seed = [1u64; 4];
@@ -233,27 +245,31 @@ impl OpenCLGPUWorker {
         let random_state = match random {
             NonceGenEnum::Xoshiro => {
                 info!("Using xoshiro for nonce-generation");
-                let random_state =
+                let random_state = unsafe {
                     Buffer::<cl_ulong>::create(context_ref, CL_MEM_READ_WRITE, 4 * chosen_workload, ptr::null_mut())
-                        .expect("Buffer allocation failed");
+                }
+                .expect("Buffer allocation failed");
                 let rand_state =
                     Xoshiro256StarStar::new(&seed).iter_jump_state().take(chosen_workload).collect::<Vec<[u64; 4]>>();
                 let mut random_state_local: *mut c_void = std::ptr::null_mut::<c_void>();
                 info!("{}: Generating initial seed. This may take some time.", name);
 
-                queue
-                    .enqueue_map_buffer(
-                        &random_state,
-                        CL_BLOCKING,
-                        CL_MAP_WRITE,
-                        0,
-                        32 * chosen_workload,
-                        &mut random_state_local,
-                        &[],
-                    )
-                    .map_err(|e| e.to_string())?
-                    .wait()
-                    .unwrap();
+                // SAFETY: the mapped length is the buffer's own (32 bytes for each of the workload's states)
+                unsafe {
+                    queue
+                        .enqueue_map_buffer(
+                            &random_state,
+                            CL_BLOCKING,
+                            CL_MAP_WRITE,
+                            0,
+                            32 * chosen_workload,
+                            &mut random_state_local,
+                            &[],
+                        )
+                        .map_err(|e| e.to_string())?
+                        .wait()
+                        .unwrap();
+                }
                 if random_state_local.is_null() {
                     return Err(format!("{}::could not load random state vector to memory. Consider changing random or lowering workload", name).into());
                 }
@@ -261,25 +277,32 @@ impl OpenCLGPUWorker {
                     random_state_local.copy_from(rand_state.as_ptr() as *mut c_void, 32 * chosen_workload);
                 }
                 // queue.enqueue_svm_unmap(&random_state,&[]).map_err(|e| e.to_string())?;
-                queue
-                    .enqueue_unmap_mem_object(random_state.get(), random_state_local, &[])
-                    .map_err(|e| e.to_string())
-                    .unwrap()
-                    .wait()
-                    .unwrap();
+                // SAFETY: the pointer is the one the map call gave for this buffer
+                unsafe {
+                    queue
+                        .enqueue_unmap_mem_object(random_state.get(), random_state_local, &[])
+                        .map_err(|e| e.to_string())
+                        .unwrap()
+                        .wait()
+                        .unwrap();
+                }
                 info!("{}: Done generating initial seed", name);
                 random_state
             }
             NonceGenEnum::Lean => {
                 info!("Using lean nonce-generation");
-                let mut random_state = Buffer::<cl_ulong>::create(context_ref, CL_MEM_READ_WRITE, 1, ptr::null_mut())
-                    .expect("Buffer allocation failed");
-                queue
-                    .enqueue_write_buffer(&mut random_state, CL_BLOCKING, 0, &[thread_rng().next_u64()], &[])
-                    .map_err(|e| e.to_string())
-                    .unwrap()
-                    .wait()
-                    .unwrap();
+                let mut random_state =
+                    unsafe { Buffer::<cl_ulong>::create(context_ref, CL_MEM_READ_WRITE, 1, ptr::null_mut()) }
+                        .expect("Buffer allocation failed");
+                // SAFETY: the buffer holds one number and one is written; the write is blocking
+                unsafe {
+                    queue
+                        .enqueue_write_buffer(&mut random_state, CL_BLOCKING, 0, &[thread_rng().next_u64()], &[])
+                        .map_err(|e| e.to_string())
+                        .unwrap()
+                        .wait()
+                        .unwrap();
+                }
                 random_state
             }
         };
@@ -347,11 +370,19 @@ fn from_source(context: &Context, device: &Device, options: &str) -> Result<Prog
 
     info!("Build OpenCL with {}{}", compile_options, card_options);
 
-    match Program::create_and_build_from_source(context, PROGRAM_SOURCE, (compile_options.clone() + &card_options).as_str()) {
+    match Program::create_and_build_from_source(
+        context,
+        PROGRAM_SOURCE,
+        (compile_options.clone() + &card_options).as_str(),
+    ) {
         Ok(program) => Ok(program),
         Err(e) if !card_options.is_empty() => {
             // A driver that refuses a fast path still runs the plain kernel, only slower
-            warn!("Building the kernel with {} failed ({}). Building the plain kernel instead.", card_options.trim(), e);
+            warn!(
+                "Building the kernel with {} failed ({}). Building the plain kernel instead.",
+                card_options.trim(),
+                e
+            );
             Program::create_and_build_from_source(context, PROGRAM_SOURCE, compile_options.as_str())
         }
         Err(e) => Err(e),

@@ -9,8 +9,8 @@
 //! changes. One block is enough for good, since every later proof carries it; newer ones may be
 //! added, and none may be taken out or changed unless the chain is started over.
 //!
-//! Empty until the chain has such a block: until then (and at least until block 1,512,000, when
-//! the first block is pruned) a new node reads every header from the first block.
+//! It was empty until December 7, 2026: up to block 1,512,000, when the first block was pruned, a
+//! new node read every header from the first block. Past that a new node needs a block named here.
 
 #[allow(unused_imports)]
 use super::launch_chain::hash;
@@ -18,6 +18,11 @@ use kaspa_hashes::Hash;
 
 #[rustfmt::skip]
 pub const CHECKPOINTS: &[Hash] = &[
+    // The first pruning point after the first block: the first chain block at blue score 432,000
+    // (DAA score 436,331, December 6, 2026). Named on December 7, 2026 at DAA score 2,013,663, when
+    // the team's nodes, which read every header from the first block, had held it as their
+    // pruning point for some hours.
+    hash("9d5dc7f7147a97972f0cd09bb1b432643c1c91ae18ad1768bf33fbf61633845b"),
 ];
 
 #[cfg(test)]

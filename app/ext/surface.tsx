@@ -13,14 +13,15 @@ void chrome.windows
   .then((current) => (windowId = current.id))
   .catch(() => undefined);
 
-/** The wallet in a tab of its own: the one already open if there is one */
-export async function openTab() {
+/** The wallet in a tab of its own: the one already open if there is one. `at`: the end of its address, as "#forgot". */
+export async function openTab(at = "") {
   const open = (await chrome.runtime.getContexts({ contextTypes: ["TAB"] }).catch(() => [])).find((tab) => tab.documentUrl?.includes("/tab.html"));
+  const url = chrome.runtime.getURL("tab.html") + at;
   if (open) {
-    await chrome.tabs.update(open.tabId, { active: true });
+    await chrome.tabs.update(open.tabId, at ? { active: true, url } : { active: true });
     await chrome.windows.update(open.windowId, { focused: true });
   } else {
-    await chrome.tabs.create({ url: chrome.runtime.getURL("tab.html") });
+    await chrome.tabs.create({ url });
   }
 }
 

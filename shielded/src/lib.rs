@@ -19,6 +19,7 @@ pub mod address;
 pub mod encoding;
 mod pool;
 pub mod reward;
+pub mod scan;
 mod tx;
 mod verify;
 

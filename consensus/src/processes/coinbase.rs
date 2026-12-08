@@ -47,6 +47,12 @@ pub struct CoinbaseManager {
     /// This score is required here long-term (and not only for the actual forking), in
     /// order to correctly determine the subsidy month from the live DAA score of the network   
     crescendo_activation_daa_score: u64,
+
+    /// From when a block pays the lower reward (see `Params::lower_reward_activation`)
+    lower_reward_activation: ForkActivation,
+    /// What a block pays from then on, one entry for each year since the launch phase ended, down
+    /// to the first year that pays nothing
+    lower_reward_by_year: Vec<u64>,
 }
 
 /// Struct used to streamline payload parsing
@@ -76,6 +82,7 @@ impl CoinbaseManager {
         bps_history: ForkedParam<u64>,
         public_rewards: bool,
         untagged_blocks_activation: ForkActivation,
+        lower_reward_activation: ForkActivation,
     ) -> Self {
         // Precomputed subsidy by month table for the actual block per second rate
         // Here values are rounded up so that we keep the same number of rewarding months as in the original 1 BPS table.
@@ -96,6 +103,9 @@ impl CoinbaseManager {
             subsidy_by_month_table_before,
             subsidy_by_month_table_after,
             crescendo_activation_daa_score: bps_history.activation().daa_score(),
+            lower_reward_activation,
+            // Rounded up to whole sompi a block, as the tables above are
+            lower_reward_by_year: lower_reward_by_year().map(|a_second| a_second.div_ceil(bps_history.after())).collect(),
         }
     }
 
@@ -277,6 +287,10 @@ impl CoinbaseManager {
         }
 
         let subsidy_month = self.subsidy_month(daa_score) as usize;
+        if self.lower_reward_activation.is_active(daa_score) {
+            // Past the table's last year a block pays nothing
+            return self.lower_reward_by_year.get(subsidy_month / 12).copied().unwrap_or(0);
+        }
         let subsidy_table = if self.bps_history.activation().is_active(daa_score) {
             &self.subsidy_by_month_table_after
         } else {
@@ -350,8 +364,35 @@ impl CoinbaseManager {
       was found beside one of the main network's launch blocks, and the node names them.
 
     The starting value is the largest that leaves this room.
+
+    3. The lower reward (Dec 2026). From the DAA score `Params::lower_reward_activation` on, a block is paid
+       by a second table in place of the one above: `LOWER_REWARD_INITIAL_SUBSIDY` a second in the first
+       year, and each year after twenty-nine thirtieths of the year before (rounded down). Its years are
+       the same years as the first table's, counted from the end of the launch phase, so the first step
+       down comes one year after the launch whenever the switch was. It pays for 546 years.
+
+       The first table paid a third of its coins in its first four years. This one starts at a third of
+       that reward and gives the coins out over a far longer time: half of them are out after 20 years.
+       The total is the same. On the main network the launch phase, the blocks of the first table up to
+       the switch and all of this table together pay 20,989,962,419.08880000 coins, under the same room
+       as before (and 3,377,570 under what a switch at 3,000,000 would have paid, see below). The step down at the switch is covered by that room like a yearly step: the blocks
+       found at the same moment around it get the higher reward, and all the steps there will ever be
+       still add up to no more than 2K times the first table's first reward.
+
+       The starting value is the largest that leaves the room with the switch at 3,000,000, the score
+       the main network was first given. Its switch was then moved up and the value kept, which pays
+       less and so stays under the room. A later score needs a lower value, worked out again (the test
+       `the_lower_reward_leaves_the_same_room` says by how much it misses).
 */
 const DEFLATIONARY_PHASE_INITIAL_SUBSIDY: u64 = 5_388_033_310;
+
+/// What the lower reward's table pays a second in its first year: 17.94872903 coins
+const LOWER_REWARD_INITIAL_SUBSIDY: u64 = 1_794_872_903;
+
+/// The lower reward a second, year by year, until it is nothing
+fn lower_reward_by_year() -> impl Iterator<Item = u64> {
+    std::iter::successors(Some(LOWER_REWARD_INITIAL_SUBSIDY), |reward| Some(reward * 29 / 30)).take_while(|reward| *reward > 0)
+}
 
 const SUBSIDY_BY_MONTH_TABLE: [u64; SUBSIDY_BY_MONTH_TABLE_SIZE] = subsidy_by_month_table();
 
@@ -411,7 +452,9 @@ mod tests {
         const NINETEEN_PERCENT: u64 = MAX_SOMPI / 100 * 19;
         const LAUNCH_BLOCKS_COVERED: u64 = 1;
         for network_id in NetworkId::iter() {
-            let params: Params = network_id.into();
+            // The first table by itself, as if no block ever paid the lower reward
+            let mut params: Params = network_id.into();
+            params.lower_reward_activation = ForkActivation::never();
             let cbm = create_manager(&params);
             let bps = cbm.bps().after();
 
@@ -450,6 +493,85 @@ mod tests {
             assert_eq!(cbm.subsidy_by_month_table_after[197 * 12], 0, "nothing after it");
             assert_eq!(*cbm.subsidy_by_month_table_after.last().unwrap(), 0, "blocks past the table get nothing");
         }
+    }
+
+    /// The lower reward: what a block pays around the switch and at the yearly steps, and that the launch
+    /// phase, the first table's blocks up to the switch and the whole second table stay under 21 billion
+    /// by the same room. On the main network the table also starts at the largest reward that does.
+    #[test]
+    fn the_lower_reward_leaves_the_same_room() {
+        use kaspa_consensus_core::config::params::LOWER_REWARD_FROM;
+        const ROOM: u64 = 6_660_000 * SOMPI_PER_KASPA;
+        const BLOCKS_PER_YEAR: u64 = 12 * SECONDS_PER_MONTH * 10;
+
+        let main: Params = NetworkId::new(NetworkType::Mainnet).into();
+        assert_eq!(main.lower_reward_activation, ForkActivation::new(LOWER_REWARD_FROM));
+        // Never on the networks that tests make new, whose tests count the first table's rewards
+        assert_eq!(SIMNET_PARAMS.lower_reward_activation, ForkActivation::never());
+        assert_eq!(DEVNET_PARAMS.lower_reward_activation, ForkActivation::never());
+
+        // What the whole schedule pays with the switch at `from`
+        let paid = |params: &Params, from: u64| -> u128 {
+            let cbm = create_manager(params);
+            let launch_blocks = params.deflationary_phase_daa_score;
+            assert!(from > launch_blocks && from < launch_blocks + BLOCKS_PER_YEAR, "the switch is in the first year");
+            let launch = launch_blocks as u128 * params.pre_deflationary_phase_base_subsidy as u128;
+            let first_table = (from - launch_blocks) as u128 * cbm.subsidy_by_month_table_after[0] as u128;
+            let second_table: u128 = cbm
+                .lower_reward_by_year
+                .iter()
+                .enumerate()
+                .map(|(year, a_block)| {
+                    let blocks = if year == 0 { BLOCKS_PER_YEAR - (from - launch_blocks) } else { BLOCKS_PER_YEAR };
+                    *a_block as u128 * blocks as u128
+                })
+                .sum();
+            launch + first_table + second_table
+        };
+
+        // The first reward was worked out for a switch at 3,000,000, where it is the largest that leaves
+        // the room. One sompi more a block is ten more a second in the table's first year, and every
+        // later year grows with it: about 94 coins over the 546 years. It cannot land closer than that.
+        let worked_out_for = paid(&main, 3_000_000);
+        assert_eq!(worked_out_for, 2_099_333_998_986_480_000, "20,993,339,989.86480000 coins");
+        assert!(worked_out_for <= (MAX_SOMPI - ROOM) as u128);
+        assert!(worked_out_for > (MAX_SOMPI - ROOM - 100 * SOMPI_PER_KASPA) as u128, "the largest first reward that leaves the room");
+        // The switch came sooner, with the same reward: each block between the two scores pays the
+        // lower reward in place of the higher one, so the schedule pays that much less
+        let total = paid(&main, LOWER_REWARD_FROM);
+        assert_eq!(total, 2_098_996_241_908_880_000, "20,989,962,419.08880000 coins in all");
+        assert_eq!(worked_out_for - total, (3_000_000 - LOWER_REWARD_FROM) as u128 * (538_803_331 - 179_487_291));
+        assert!(total <= (MAX_SOMPI - ROOM) as u128);
+
+        // The reward as the blocks go by
+        let cbm = create_manager(&main);
+        let launch_blocks = main.deflationary_phase_daa_score;
+        assert_eq!(cbm.calc_block_subsidy(launch_blocks - 1), 665_000_000_000_000, "the launch phase is as it was");
+        assert_eq!(cbm.calc_block_subsidy(launch_blocks), 538_803_331);
+        assert_eq!(cbm.calc_block_subsidy(LOWER_REWARD_FROM - 1), 538_803_331, "5.38803331 coins up to the switch");
+        assert_eq!(cbm.calc_block_subsidy(LOWER_REWARD_FROM), 179_487_291, "1.79487291 coins from it");
+        assert_eq!(cbm.calc_block_subsidy(launch_blocks + BLOCKS_PER_YEAR - 1), 179_487_291, "the same to the end of the first year");
+        assert_eq!(cbm.calc_block_subsidy(launch_blocks + BLOCKS_PER_YEAR), 173_504_381, "a thirtieth less in the second");
+        assert_eq!(cbm.calc_block_subsidy(launch_blocks + 2 * BLOCKS_PER_YEAR), 167_720_902, "and again in the third");
+        assert_eq!(cbm.lower_reward_by_year.len(), 546, "546 years of rewards");
+        assert_eq!(cbm.calc_block_subsidy(launch_blocks + 546 * BLOCKS_PER_YEAR - 1), 1, "the last of them pays a sompi a block");
+        assert_eq!(cbm.calc_block_subsidy(launch_blocks + 546 * BLOCKS_PER_YEAR), 0, "nothing after it");
+        assert_eq!(cbm.calc_block_subsidy(u64::MAX), 0);
+        // What a day pays at ten blocks a second
+        assert_eq!(179_487_291u64 * 10 * 86_400 / SOMPI_PER_KASPA, 1_550_770, "coins a day at ten blocks a second");
+
+        // The test network switches at a score of its own. Its coins are worth nothing and its launch
+        // phase is long over, so it is held to the cap, not to the room.
+        let testnet: Params = NetworkId::with_suffix(NetworkType::Testnet, 10).into();
+        let from = testnet.lower_reward_activation;
+        if from != ForkActivation::never() && from != ForkActivation::always() {
+            assert!(paid(&testnet, from.daa_score()) <= MAX_SOMPI as u128);
+        }
+
+        // A manager that is never switched pays the first table for good
+        let mut never = main.clone();
+        never.lower_reward_activation = ForkActivation::never();
+        assert_eq!(create_manager(&never).calc_block_subsidy(LOWER_REWARD_FROM), 538_803_331);
     }
 
     #[test]
@@ -559,6 +681,8 @@ mod tests {
                 // We test activation scenarios in verify_crescendo_emission_schedule
                 params.crescendo_activation = ForkActivation::never();
             }
+            // The first table (the lower reward has its own test)
+            params.lower_reward_activation = ForkActivation::never();
             let cbm = create_manager(&params);
             let bps = params.bps_history().before();
 
@@ -719,6 +843,7 @@ mod tests {
             params.bps_history(),
             params.public_rewards,
             params.untagged_blocks_activation,
+            params.lower_reward_activation,
         );
         let private = dahba_shielded::reward::template_only_script();
         let public = ScriptPublicKey::new(0, scriptvec![33, 255]);
@@ -835,11 +960,21 @@ mod tests {
             // These tests are about payload bytes and amounts, with the public scripts they came with
             true,
             params.untagged_blocks_activation,
+            params.lower_reward_activation,
         )
     }
 
     /// Return a CoinbaseManager with legacy golang 1 BPS properties
     fn create_legacy_manager() -> CoinbaseManager {
-        CoinbaseManager::new(150, 204, 15778800 - 259200, 50000000000, ForkedParam::new_const(1), true, ForkActivation::never())
+        CoinbaseManager::new(
+            150,
+            204,
+            15778800 - 259200,
+            50000000000,
+            ForkedParam::new_const(1),
+            true,
+            ForkActivation::never(),
+            ForkActivation::never(),
+        )
     }
 }

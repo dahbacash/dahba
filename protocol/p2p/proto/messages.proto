@@ -62,6 +62,7 @@ message KaspadMessage {
     PruningPointProofChunksEndMessage pruningPointProofChunksEnd = 65;
     TrustedDataChunkMessage trustedDataChunk = 66;
     TrustedDataChunksEndMessage trustedDataChunksEnd = 67;
+    FixedPointMessage fixedPoint = 68;
   }
 }
 

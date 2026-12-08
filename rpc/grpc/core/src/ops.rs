@@ -92,6 +92,9 @@ pub enum KaspadPayloadOps {
     GetBlockRewardInfo,
     GetSeqCommitLaneProof,
     GetShieldedFrontier,
+    GetWalletChain,
+    GetWalletSkip,
+    WalletPlace,
 
     // Subscription commands for starting/stopping notifications
     NotifyBlockAdded,

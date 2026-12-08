@@ -1635,6 +1635,54 @@ mod mockery {
 
     test!(GetShieldedFrontierResponse);
 
+    impl Mock for GetWalletChainRequest {
+        fn mock() -> Self {
+            GetWalletChainRequest { start_hash: mock(), min_confirmation_count: mock() }
+        }
+    }
+
+    test!(GetWalletChainRequest);
+
+    impl Mock for GetWalletChainResponse {
+        fn mock() -> Self {
+            GetWalletChainResponse { removed: mock(), blocks: vec![mock(), mock(), mock(), mock()], block_count: mock() }
+        }
+    }
+
+    test!(GetWalletChainResponse);
+
+    impl Mock for GetWalletSkipRequest {
+        fn mock() -> Self {
+            GetWalletSkipRequest { start_hash: mock(), min_confirmation_count: mock(), short: true }
+        }
+    }
+
+    test!(GetWalletSkipRequest);
+
+    impl Mock for GetWalletSkipResponse {
+        fn mock() -> Self {
+            GetWalletSkipResponse { removed: mock(), skip: vec![mock(), mock(), mock(), mock()] }
+        }
+    }
+
+    test!(GetWalletSkipResponse);
+
+    impl Mock for WalletPlaceRequest {
+        fn mock() -> Self {
+            WalletPlaceRequest { name: mock(), secret: Some(mock()), version: mock(), place: vec![mock(), mock(), mock()], relay: mock() }
+        }
+    }
+
+    test!(WalletPlaceRequest);
+
+    impl Mock for WalletPlaceResponse {
+        fn mock() -> Self {
+            WalletPlaceResponse { version: mock(), place: vec![mock(), mock(), mock(), mock()] }
+        }
+    }
+
+    test!(WalletPlaceResponse);
+
     struct Misalign;
 
     impl Mock for Misalign {

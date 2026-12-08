@@ -1,0 +1,26 @@
+{
+  "name": "dahba-keeper-dollars",
+  "private": true,
+  "type": "module",
+  "description": "The half of the keeper that holds the dollars: deposit addresses on Solana and Base, sweeps to the treasury, payouts, and the market's chart",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "node --test test/*.test.ts",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@scure/bip39": "^1.6.0",
+    "@solana/spl-token": "0.4.15",
+    "@solana/web3.js": "1.99.0",
+    "bs58": "^6.0.0",
+    "micro-key-producer": "^0.7.6",
+    "viem": "~2.39.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

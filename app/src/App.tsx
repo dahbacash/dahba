@@ -11,6 +11,14 @@ import {
   type Overview,
   type Payment,
   type Quote,
+  type Side,
+  type Swap as SwapOf,
+  type SwapQuote,
+  type TokenPayment,
+  type TokenQuote,
+  type TokenRow,
+  type Tokens,
+  type Traded,
   type Transactions,
   type UpdateProgress,
   type UpdateStatus,
@@ -22,6 +30,7 @@ import {
   api,
   brief,
   cleanAmount,
+  CHART_LINK,
   explorerLink,
   inFull,
   pretty,
@@ -29,15 +38,16 @@ import {
   shorten,
   sum,
 } from "./api";
+import { type Account, type Chain, type Deposit, type Info, type PayoutFee, type Withdrawal, cents, chainOf, cleanUnits, desk, deskOf, fromUnits, live, toUnits, units, usd } from "./dollars";
 import logo from "./logo.svg";
 import wordmark from "./wordmark.svg";
-import { type OnWay, forgetOnWay, keepOnWay, onWayNow, onWayOn, sentNow, stillOnWay, watchOnWay } from "./onway";
+import { type OnWay, forgetOnWay, keepOnWay, lostNow, onWayNow, onWayOn, sentNow, stillOnWay, watchOnWay } from "./onway";
 
 /** The places the sidebar leads to */
-type View = "home" | "transactions" | "network" | "settings";
+type View = "home" | "transactions" | "mining" | "settings";
 
 /** What is done in a window over the place it was asked for */
-type Action = "send" | "receive" | "move";
+type Action = "send" | "receive" | "move" | "swap";
 
 /**
  * `waiting`: the mining waits until the app's node has the chain, and does no work meanwhile.
@@ -66,6 +76,11 @@ export type Extras = {
    * starts its engine anew at every refresh, and would be empty for that long. Left out means no.
    */
   startsWhereItWas?: boolean;
+  /**
+   * Called at "Forgot password?" in place of the steps that follow it, by a screen that cannot
+   * hold them: a popup closes at a click beside it, and a seed phrase being typed would go with it.
+   */
+  forgot?: () => void;
 };
 
 const BALANCES = ["public", "private"] as const;
@@ -77,17 +92,20 @@ const icons: Record<string, ReactNode> = {
   send: <path d="M5 19 19 5m0 0H8m11 0v11" />,
   receive: <path d="M19 5 5 19m0 0h11M5 19V8" />,
   move: <path d="M7 7h11m0 0-3-3m3 3-3 3M17 17H6m0 0 3-3m-3 3 3 3" />,
+  // One coin for another
+  turn: <path d="M8 4v15m0 0-3.5-3.5M8 19l3.5-3.5M16 20V5m0 0-3.5 3.5M16 5l3.5 3.5" />,
   transactions: <path d="M4 6h16M4 12h16M4 18h10" />,
   // What a row of the transactions was, where the way the coins went does not say it
   mined: <path d="M12 3 4.5 7.2v9.6L12 21l7.5-4.2V7.2zM4.5 7.2 12 11.5l7.5-4.3M12 11.5V21" />,
   combined: <path d="M6 4v3.5a6 6 0 0 0 6 6m6-9.5v3.5a6 6 0 0 1-6 6m0 0V20" />,
   filter: <path d="M4 5.5h16l-6.2 7.3v5.7l-3.6-1.8v-3.9z" />,
-  network: (
+  // A pickaxe
+  mining: (
     <>
-      <circle cx="12" cy="5.5" r="2.3" />
-      <circle cx="5.5" cy="18" r="2.3" />
-      <circle cx="18.5" cy="18" r="2.3" />
-      <path d="M10.9 7.5 6.6 16M13.1 7.5l4.3 8.5M7.8 18h8.4" />
+      <path d="m14 13-8.4 8.4a1 1 0 0 1-3-3L11 10" />
+      <path d="M16 4a13 13 0 0 0-10.1-1.6c-1.4.3-1.1 2.1.3 2.6A19.9 19.9 0 0 1 12 8" />
+      <path d="M16 12a19.9 19.9 0 0 1 3 5.8c.5 1.4 2.3 1.7 2.6.3A13 13 0 0 0 20 8" />
+      <path d="M18.4 3.4a1.2 1.2 0 0 0-1.7 0l-5.3 5.3a1.2 1.2 0 0 0 0 1.7l2.3 2.3a1.2 1.2 0 0 0 1.7 0l5.3-5.3a1.2 1.2 0 0 0 0-1.7z" />
     </>
   ),
   settings: <path d="M4 7h10m4 0h2M4 17h2m4 0h10M14 4v6M10 14v6" />,
@@ -113,6 +131,16 @@ const icons: Record<string, ReactNode> = {
   ),
   close: <path d="M6 6l12 12M18 6 6 18" />,
   down: <path d="m6 9.5 6 6 6-6" />,
+  arrowDown: <path d="M12 5v14m0 0-6-6m6 6 6-6" />,
+  // The price over time
+  chart: <path d="M4 19h16M7 15V9m5 6V5m5 10v-4" />,
+  // What is pressed is copied
+  copy: (
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15V6a2 2 0 0 1 2-2h8" />
+    </>
+  ),
   // A page that opens outside the wallet
   out: <path d="M14 4.5h5.5V10M19.5 4.5 11 13M9.5 6.5H6A1.5 1.5 0 0 0 4.5 8v10A1.5 1.5 0 0 0 6 19.5h10a1.5 1.5 0 0 0 1.5-1.5v-3.5" />,
   info: (
@@ -153,12 +181,67 @@ function useCopied(text: string): [boolean, () => void] {
   return [copied, copy];
 }
 
+/** An address in a line of its own. A press anywhere on it copies it, and the line says so. */
+function AddressLine({ value }: { value: string }) {
+  const [copied, copy] = useCopied(value);
+  return (
+    <button type="button" className="address-line" onClick={copy} disabled={!value} title="Copy">
+      <span className="address mono">{value}</span>
+      <span className="address-copy">
+        <Icon name="copy" />
+        {copied ? "Copied" : "Copy"}
+      </span>
+    </button>
+  );
+}
+
+/**
+ * Work that goes through steps everybody can name: a bar in as many pieces as there are steps.
+ * The ones done are full, the one under way (`at`, counted from 0) moves, the rest wait.
+ * With nothing under way it is not seen, and keeps its room.
+ */
+function Steps({ of, at }: { of: number; at: number | null }) {
+  return (
+    <div className={at === null ? "steps idle" : "steps"} role="progressbar" aria-valuemin={0} aria-valuemax={of} aria-valuenow={at ?? 0}>
+      {Array.from({ length: of }, (_, step) => (
+        <i key={step} className={at === null ? "" : step < at ? "full" : step === at ? "moving" : ""} />
+      ))}
+    </div>
+  );
+}
+
+/** The mark of a chain dollars come from and go to */
+function ChainMark({ chain }: { chain: Chain }) {
+  return chain === "solana" ? (
+    <svg className="chain-logo" viewBox="0 0 32 32" aria-hidden>
+      <defs>
+        <linearGradient id="solana-mark" x1="5" y1="27" x2="27" y2="5" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#9945ff" />
+          <stop offset="1" stopColor="#14f195" />
+        </linearGradient>
+      </defs>
+      <path
+        fill="url(#solana-mark)"
+        d="M8.5 21.3a.9.9 0 0 1 .6-.3h18.5a.45.45 0 0 1 .3.8l-3.7 3.7a.9.9 0 0 1-.6.3H5.1a.45.45 0 0 1-.3-.8zm0-14.8a.9.9 0 0 1 .6-.3h18.5a.45.45 0 0 1 .3.8l-3.7 3.7a.9.9 0 0 1-.6.3H5.1a.45.45 0 0 1-.3-.8zm15.4 7.4a.9.9 0 0 0-.6-.3H4.8a.45.45 0 0 0-.3.8l3.7 3.7a.9.9 0 0 0 .6.3h18.5a.45.45 0 0 0 .3-.8z"
+      />
+    </svg>
+  ) : (
+    <svg className="chain-logo" viewBox="0 0 32 32" aria-hidden>
+      <circle cx="16" cy="16" r="16" fill="#0052ff" />
+      <path fill="#fff" d="M15.97 27C22.06 27 27 22.08 27 16S22.06 5 15.97 5C10.2 5 5.46 9.43 5 15.07h14.58v1.86H5C5.46 22.57 10.2 27 15.97 27z" />
+    </svg>
+  );
+}
+
 /** Text that copies itself when clicked, and says so on the spot without changing its size. */
 function Copy({ text, children, className = "" }: { text: string; children: ReactNode; className?: string }) {
   const [copied, copy] = useCopied(text);
   return (
     <button type="button" className={`copy ${className}`} onClick={copy} title="Copy">
-      <span className={copied ? "gone" : ""}>{children}</span>
+      <span className={copied ? "gone" : ""}>
+        <Icon name="copy" />
+        {children}
+      </span>
       {copied && <span>Copied</span>}
     </button>
   );
@@ -303,6 +386,63 @@ function useOnWay(activity: ActivityRow[]): OnWay[] {
   const count = waiting.length;
   useEffect(() => keepOnWay(stillOnWay(onWayNow(), new Set(activity.map((row) => row.id)))), [count, activity]);
   return waiting;
+}
+
+/** How long after it was sent a payment that is in no block is asked about, and how often from then on */
+const [ASKED_AFTER, ASKS_EVERY] = [90_000, 20_000];
+
+/**
+ * Finds the payments that were not sent after all. One that is in no block a good while after it
+ * was sent is asked about: where the node holds it no longer (it was started anew, or let the
+ * payment go), nothing of it left the wallet, and the list says "Not sent" where it said "On its
+ * way". Only a wallet that is up to date asks, or a payment in a block it has not read yet would
+ * count as gone; and only the second answer in a row is believed. Nothing is asked while nothing
+ * is that old.
+ */
+function useNotSent(data: Overview | null) {
+  const all = useSyncExternalStore(watchOnWay, onWayNow);
+  const [now, setNow] = useState(() => Date.now());
+  const landed = new Set(data?.activity.map((row) => row.id));
+  const waiting = all.filter((entry) => !entry.lost && !landed.has(entry.id));
+  const old = waiting.filter((entry) => now - entry.time >= ASKED_AFTER).map((entry) => entry.id);
+  const upToDate = data?.up_to_date ?? false;
+  const misses = useRef(new Map<string, number>());
+  // The moment the youngest of them is old enough is waited for, and nothing else is
+  const next = waiting.filter((entry) => now - entry.time < ASKED_AFTER).reduce((soonest, entry) => Math.min(soonest, entry.time + ASKED_AFTER), Infinity);
+  useEffect(() => {
+    if (next === Infinity) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, next - Date.now()) + 50);
+    return () => clearTimeout(timer);
+  }, [next]);
+  const key = old.join(",");
+  useEffect(() => {
+    if (!upToDate || old.length === 0) return;
+    let alive = true;
+    const ask = () =>
+      void api
+        .waits(old)
+        .then((held) => {
+          if (!alive) return;
+          const gone: string[] = [];
+          for (const id of old) {
+            if (held.includes(id)) misses.current.delete(id);
+            else {
+              const times = (misses.current.get(id) ?? 0) + 1;
+              misses.current.set(id, times);
+              if (times >= 2) gone.push(id);
+            }
+          }
+          if (gone.length > 0) lostNow(gone);
+        })
+        .catch(() => undefined);
+    ask();
+    const timer = setInterval(ask, ASKS_EVERY);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+    // `key` stands for the payments asked about
+  }, [key, upToDate]);
 }
 
 /**
@@ -651,13 +791,26 @@ function missedClass(missing: boolean, count: number): string {
 
 /* ---------- before the wallet is open ---------- */
 
-function Welcome({ onDone }: { onDone: () => void }) {
+/** Where the wallet is kept, as the screens say it */
+const HERE = __WEB__ ? "in this browser" : "on this computer";
+
+/**
+ * The first screens: a wallet is made or restored.
+ *
+ * `replacing`: the same steps under a password that was forgotten, which nothing can bring back.
+ * The wallet they end in takes the place of the locked one, at the last press and not before, so
+ * going back leaves everything as it was.
+ */
+function Welcome({ onDone, replacing = false, onBack }: { onDone: () => void; replacing?: boolean; onBack?: () => void }) {
   const [step, setStep] = useState<"start" | "create" | "restore">("start");
   const [phrase, setPhrase] = useState("");
   const [words, setWords] = useState<WordCount>(12);
   const [saved, setSaved] = useState(false);
   // How many times the wallet was asked for before the box was ticked: each one points at the box again
   const [missed, setMissed] = useState(0);
+  // The same for the box that says the wallet here now is replaced
+  const [agreed, setAgreed] = useState(false);
+  const [missedAgreed, setMissedAgreed] = useState(0);
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");
   // In a browser the wallet always has a password; how many times it was asked for without one
@@ -665,16 +818,24 @@ function Welcome({ onDone }: { onDone: () => void }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // The words of a new wallet come from the wallet's engine, which in a browser may still be on
+  // its way when this screen stands: the press then waits for it, behind a bar
+  const [starting, setStarting] = useState(false);
   const begin = async (next: "create" | "restore") => {
+    if (starting) return;
     setError("");
+    setStarting(next === "create");
     try {
       setPhrase(next === "create" ? await api.newSeedPhrase(words) : "");
       setSaved(false);
       setMissed(0);
+      setAgreed(false);
+      setMissedAgreed(0);
       setStep(next);
     } catch (err) {
       setError(message(err));
     }
+    setStarting(false);
   };
 
   /** A new phrase of the other length. The words on screen are replaced, so they must be written down again. */
@@ -692,13 +853,14 @@ function Welcome({ onDone }: { onDone: () => void }) {
 
   const finish = async () => {
     if (step === "create" && !saved) return setMissed((count) => count + 1);
+    if (replacing && !agreed) return setMissedAgreed((count) => count + 1);
     if (__WEB__ && password.length < 8) return setMissedPassword((count) => count + 1);
     if (password && password.length < 8) return setError("Use a password of at least 8 characters, or none.");
     if (password !== again) return setError("The two passwords are different.");
     setBusy(true);
     setError("");
     try {
-      await api.createWallet(phrase.trim(), password);
+      await api.createWallet(phrase.trim(), password, replacing);
       forgetOnWay();
       // A restored wallet has the whole chain to read before its figures are its own. One made
       // just now holds nothing, and says so while it reads.
@@ -709,6 +871,40 @@ function Welcome({ onDone }: { onDone: () => void }) {
     }
     setBusy(false);
   };
+
+  const back = (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M15 5l-7 7 7 7" />
+    </svg>
+  );
+
+  if (step === "start" && replacing) {
+    return (
+      <div className="center">
+        <div className="box">
+          <button className="back" onClick={onBack}>
+            {back}
+            Back
+          </button>
+          <div className="hero">
+            <img src={logo} alt="" />
+            <h1>Forgot password?</h1>
+          </div>
+          <p className="muted forgot-note">
+            A password cannot be reset. Restore your wallet with its seed phrase and set a new password, or start a new wallet. Either one replaces the wallet {HERE}. Without its seed phrase, its coins are lost.
+          </p>
+          <button className="btn primary wide big" onClick={() => void begin("restore")}>
+            Restore with seed phrase
+          </button>
+          <button className="btn wide big" onClick={() => void begin("create")}>
+            Create a new wallet
+          </button>
+          <Bar active={starting} />
+          <p className="note error">{error}</p>
+        </div>
+      </div>
+    );
+  }
 
   if (step === "start") {
     return (
@@ -724,6 +920,7 @@ function Welcome({ onDone }: { onDone: () => void }) {
           <button className="btn wide big" onClick={() => void begin("restore")}>
             I already have a wallet
           </button>
+          <Bar active={starting} />
           <p className="note error">{error}</p>
         </div>
       </div>
@@ -735,9 +932,7 @@ function Welcome({ onDone }: { onDone: () => void }) {
     <div className="center tight">
       <div className="box setup">
         <button className="back" onClick={() => setStep("start")} disabled={busy}>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M15 5l-7 7 7 7" />
-          </svg>
+          {back}
           Back
         </button>
         <div className="row between">
@@ -795,6 +990,15 @@ function Welcome({ onDone }: { onDone: () => void }) {
             </span>
           </label>
         )}
+        {replacing && (
+          <label key={`agreed-${missedAgreed}`} className={`check ${missedAgreed && !agreed ? "missed" : ""}`}>
+            <input type="checkbox" checked={agreed} onChange={(event) => setAgreed(event.target.checked)} />
+            Replace the wallet {HERE}
+            <span className="star" title="Required">
+              *
+            </span>
+          </label>
+        )}
         <button className="btn primary wide big" onClick={() => void finish()} disabled={busy}>
           {creating ? "Create wallet" : "Restore wallet"}
         </button>
@@ -803,7 +1007,8 @@ function Welcome({ onDone }: { onDone: () => void }) {
   );
 }
 
-function Unlock({ onDone, typeAtOnce = false }: { onDone: () => void; typeAtOnce?: boolean }) {
+/** `onForgot`: there where a wallet can take the place of this one, for a password that was forgotten */
+function Unlock({ onDone, typeAtOnce = false, onForgot }: { onDone: () => void; typeAtOnce?: boolean; onForgot?: () => void }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -845,6 +1050,11 @@ function Unlock({ onDone, typeAtOnce = false }: { onDone: () => void; typeAtOnce
           <button className="btn primary wide big" disabled={busy}>
             Unlock
           </button>
+          {onForgot && (
+            <button type="button" className="forgot" onClick={onForgot} disabled={busy}>
+              Forgot password?
+            </button>
+          )}
         </div>
       </form>
     </div>
@@ -855,7 +1065,7 @@ function Unlock({ onDone, typeAtOnce = false }: { onDone: () => void; typeAtOnce
 
 /* ---------- transactions ---------- */
 
-/** The presses above the list. Each shows the kinds named, and "All" every kind. */
+/** The presses above the list. Each shows the kinds named, and "All" every kind but the quiet ones. */
 const GROUPS: readonly [string, readonly Kind[]][] = [
   ["Sent", ["sent", "sent_privately"]],
   ["Received", ["received", "received_privately"]],
@@ -877,17 +1087,34 @@ const KIND_WORDS: Record<Kind, string> = {
 const ROWS = 200;
 /** The most the wallet hands out at once */
 const ROWS_AT_MOST = 2000;
+/**
+ * The kinds that are the wallet's own housekeeping and no payment of the user's. They are out of
+ * the list, under "All" too, until their tick under "More" is set.
+ */
+const QUIET: readonly Kind[] = ["combined"];
 /** The kinds not shown, kept in this browser. Kept by what is left out, so that a kind a later version adds shows. */
-const HIDDEN = "dahba.transactions";
+const HIDDEN = "dahba.transactions.2";
+/** Where the pick was kept while the quiet kinds were shown like any other */
+const HIDDEN_BEFORE = "dahba.transactions";
+
+function keptKinds(key: string): Kind[] | null {
+  try {
+    const list: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+    return Array.isArray(list) ? KINDS.filter((kind) => list.includes(kind)) : null;
+  } catch {
+    return null;
+  }
+}
 
 function keptHidden(): Kind[] {
-  try {
-    const list: unknown = JSON.parse(localStorage.getItem(HIDDEN) ?? "[]");
-    const hidden = Array.isArray(list) ? KINDS.filter((kind) => list.includes(kind)) : [];
-    return hidden.length < KINDS.length ? hidden : [];
-  } catch {
-    return [];
-  }
+  // A pick of before the quiet kinds went out of the list is kept, with them left out
+  const hidden = keptKinds(HIDDEN) ?? KINDS.filter((kind) => QUIET.includes(kind) || keptKinds(HIDDEN_BEFORE)?.includes(kind));
+  return hidden.length < KINDS.length ? hidden : [...QUIET];
+}
+
+/** Whether `hidden` is what "All" shows: every kind but the quiet ones */
+function showsAll(hidden: readonly Kind[]): boolean {
+  return KINDS.every((kind) => hidden.includes(kind) === QUIET.includes(kind));
 }
 
 /** Whether leaving `hidden` out shows exactly `kinds` */
@@ -977,7 +1204,7 @@ function MoreKinds({ hidden, show }: { hidden: readonly Kind[]; show: (hidden: K
   const [open, setOpen] = useState(false);
   const [place, setPlace] = useState<CSSProperties>();
   // Lit when what is shown is none of the presses beside it
-  const own = hidden.length > 0 && !GROUPS.some(([, kinds]) => showsOnly(hidden, kinds));
+  const own = !showsAll(hidden) && !GROUPS.some(([, kinds]) => showsOnly(hidden, kinds));
 
   useLayoutEffect(() => {
     const at = button.current?.getBoundingClientRect();
@@ -1012,8 +1239,8 @@ function MoreKinds({ hidden, show }: { hidden: readonly Kind[]; show: (hidden: K
 
   const tick = (kind: Kind) => {
     const next = KINDS.filter((each) => (each === kind ? !hidden.includes(each) : hidden.includes(each)));
-    // With the last tick taken away there would be nothing to show: that is every kind again
-    show(next.length === KINDS.length ? [] : next);
+    // With the last tick taken away there would be nothing to show: that is "All" again
+    show(next.length === KINDS.length ? [...QUIET] : next);
   };
 
   return (
@@ -1087,7 +1314,7 @@ function NetworkLine({ data, children }: { data: Overview; children: ReactNode }
   if (data.test_network === undefined) return <div className="status">{children}</div>;
 
   const other = data.test_network ? "Mainnet" : "Testnet";
-  // The wallet starts again on the other network, so this seldom comes back, and with an error when that failed
+  // The desktop app is on the other network when this comes back; a wallet in a browser starts again there
   const go = () => {
     setSwitching(true);
     setError("");
@@ -1126,6 +1353,7 @@ function NetworkLine({ data, children }: { data: Overview; children: ReactNode }
               <Icon name="move" />
               Switch to {other}
             </button>
+            <Bar active={switching} />
             {error && <div className="note error">{error}</div>}
           </div>,
           document.body,
@@ -1139,7 +1367,7 @@ function KindPicks({ hidden, show }: { hidden: readonly Kind[]; show: (hidden: K
   return (
     <div className="picks">
       <div className="segments compact" role="group" aria-label="Kinds shown">
-        <button type="button" className={hidden.length === 0 ? "on" : ""} aria-pressed={hidden.length === 0} onClick={() => show([])}>
+        <button type="button" className={showsAll(hidden) ? "on" : ""} aria-pressed={showsAll(hidden)} onClick={() => show([...QUIET])}>
           All
         </button>
         {GROUPS.map(([name, kinds]) => {
@@ -1165,13 +1393,31 @@ function glyphOf(row: ActivityRow): string {
 function TransactionList({ history, landed, now, explore, reading }: { history: History; landed: ActivityRow[]; now: number; explore: boolean; reading: boolean }) {
   const [exact, toggle] = useExact();
   const { list, hidden } = history;
-  // What was sent and is in no block yet comes first, said as still going on
-  const coming = useOnWay(landed)
+  // What was sent and is in no block yet comes first. It was sent, so it says so, and that it is on its way.
+  const sentOnes = useOnWay(landed);
+  // The ones the node let go: they were not sent
+  const lost = new Set(sentOnes.filter((sent) => sent.lost).map((sent) => sent.id));
+  const coming = sentOnes
     .map((sent): ActivityRow => {
       const from = sent.from === "private";
       return {
         id: sent.id,
-        kind: sent.own ? (from ? "Moving to public" : "Moving to private") : from ? "Sending privately" : "Sending",
+        // One that was not sent after all is named as what it was to be
+        kind: sent.lost
+          ? sent.own
+            ? from
+              ? "Move to public"
+              : "Move to private"
+            : from
+              ? "Private payment"
+              : "Payment"
+          : sent.own
+            ? from
+              ? "Moved to public"
+              : "Moved to private"
+            : from
+              ? "Sent privately"
+              : "Sent",
         type: sent.own ? (from ? "moved_to_public" : "moved_to_private") : from ? "sent_privately" : "sent",
         direction: sent.own ? "move" : "out",
         amount: sent.amount,
@@ -1192,7 +1438,7 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
       </div>
     );
   }
-  if (rows.length === 0) return <div className="empty">{hidden.length === 0 ? "No transactions yet" : "No transactions of this kind"}</div>;
+  if (rows.length === 0) return <div className="empty">{hidden.every((kind) => QUIET.includes(kind)) ? "No transactions yet" : "No transactions of this kind"}</div>;
   return (
     <>
       {rows.map((row, index) => {
@@ -1203,7 +1449,17 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
               <Icon name={glyphOf(row)} />
             </div>
             <div>
-              <div className="what">{row.kind}</div>
+              <div className="what">
+                {row.kind}
+                {index < coming.length &&
+                  (lost.has(row.id) ? (
+                    <span className="pending failed" title="No block took it and nothing left your wallet. Send it again.">
+                      Not sent
+                    </span>
+                  ) : (
+                    <span className="pending">On its way</span>
+                  ))}
+              </div>
               {/* Which one, and its page on the explorer once a block has it: the explorer knows the main network alone */}
               <div className="ref">
                 <Copy text={row.id} className="muted mono">
@@ -1213,7 +1469,7 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
               </div>
             </div>
             {/* A phone draws a very long amount smaller, by the two lengths, so that it and the words beside it stay whole */}
-            <div className={`amt figure ${row.direction}`} style={{ "--kind": row.kind.length, "--chars": amount.shown.length + 1 } as CSSProperties} {...amount.props}>
+            <div className={`amt figure ${row.direction}`} style={{ "--kind": row.kind.length + (index < coming.length ? 11 : 0), "--chars": amount.shown.length + 1 } as CSSProperties} {...amount.props}>
               {row.direction === "in" ? "+" : row.direction === "out" ? "-" : ""}
               {amount.shown} <span className="unit">{TICKER}</span>
             </div>
@@ -1234,6 +1490,8 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
 
 /** How long the line for what can be spent stays after everything can be: longer than the ten seconds new rewards take */
 const PART_STAYS = 20_000;
+/** Said of what a browser wallet can send, where it holds less than it counts */
+const COUNTED_ONLY = "This browser counts most of your mined coins without holding them. To send those, use the Dahba app on a computer.";
 
 /** What Home is drawn from before the wallet has said anything: no figure of it is shown */
 const NOTHING_YET: Overview = {
@@ -1256,23 +1514,43 @@ const NOTHING_YET: Overview = {
   up_to_date: false,
 };
 
+/** How long a payment's form has to stand unchanged before the payment is proven ahead of the press */
+const PROVES_AHEAD_AFTER = 700;
+
 /** In the place of a figure the wallet cannot tell yet: as tall as the figure, so nothing moves when it comes */
 function Unread() {
   return <span className="unread" role="img" aria-label="Not read yet" />;
 }
 
-function Home({ data, act, reading }: { data: Overview; act: (action: Action) => void; reading: boolean }) {
+function Home({ data, act, reading, dollars }: { data: Overview; act: (action: Action) => void; reading: boolean; dollars: Dollars | null }) {
   const [exact, toggle] = useExact();
   // The figures of this screen go up while mining, so they keep their decimals and their width
   const total = figure(data.total, exact, toggle, true);
   const onWay = useOnWay(data.activity);
+  const arriving = useArriving(dollars);
+  // With a price, the wallet is a list of what it holds and the figure at the top is what all of
+  // it is worth. The price is the market's, read off the chain.
+  const price = dollars?.price ?? null;
+  const held = dollars ? Number(dollars.token.held) : 0;
+  // The wallet has yet to say what it holds of the dollar token: a bar stands where that comes
+  const pending = dollars !== null && !dollars.settled;
+  // In the list of coins Dahba is one line with one balance. Its two balances show under it at a
+  // press on the line, and stay as they were left in this browser.
+  const [parts, setParts] = useState(() => kept<boolean>(HOME_PARTS) === true);
+  const showParts = () => {
+    setParts(!parts);
+    keep(HOME_PARTS, !parts);
+  };
   // While mining, the newest rewards cannot be spent for some seconds, and then they can: the
   // line that says what can be spent would go and come back each time, so it stays a while
   const parted = { public: useLingering(data.public !== data.public_spendable, PART_STAYS), private: useLingering(data.private !== data.private_spendable, PART_STAYS) };
+  // A browser wallet that mined a great deal counts most of those coins without holding them:
+  // what it can send is less than what it has for good, so the line stays
+  const countedOnly = (kind: Balance) => kind === "private" && (data.counted_only ?? 0) > 0;
   const balance = (kind: Balance, all: string, spendable: string) => {
     const [whole, free] = [figure(all, exact, toggle, true), figure(spendable, exact, toggle, true)];
     // What was moved here from the other balance and is in no block yet
-    const moved = onWay.filter((sent) => sent.own && sent.from !== kind).map((sent) => sent.amount);
+    const moved = onWay.filter((sent) => sent.own && !sent.lost && sent.from !== kind).map((sent) => sent.amount);
     const coming = figure(sum(moved), exact, toggle, true);
     return (
       <div className="balance">
@@ -1282,6 +1560,13 @@ function Home({ data, act, reading }: { data: Overview; act: (action: Action) =>
             <div className="amount">
               <Unread />
             </div>
+          ) : dollars && price !== null ? (
+            <>
+              <div className="amount">{usd(Number(all) * price)}</div>
+              <div className="muted figure" {...whole.props}>
+                {whole.shown} {TICKER}
+              </div>
+            </>
           ) : (
             <div className="amount figure" {...whole.props}>
               {whole.shown} <span className="unit">{TICKER}</span>
@@ -1292,8 +1577,10 @@ function Home({ data, act, reading }: { data: Overview; act: (action: Action) =>
               +{coming.shown} on its way
             </div>
           ) : (
-            parted[kind] && (
-              <div className="muted figure" {...free.props}>
+            // Said only where it reads as another figure than the balance: twice the same says nothing
+            (parted[kind] || countedOnly(kind)) &&
+            free.shown !== whole.shown && (
+              <div className="muted figure" {...free.props} {...(countedOnly(kind) ? { title: COUNTED_ONLY } : {})}>
                 {free.shown} available
               </div>
             )
@@ -1302,10 +1589,11 @@ function Home({ data, act, reading }: { data: Overview; act: (action: Action) =>
       </div>
     );
   };
+  const coming = arriving.reduce((total, deposit) => total + BigInt(deposit.amount), 0n);
   return (
     <div className="page">
       <div>
-        <h2>Total balance</h2>
+        <h2>{price !== null ? "Total value" : "Total balance"}</h2>
         {/*
           A phone sizes the whole amount so that it stays on one line. It goes by the length of the whole
           coins and counts all eight decimals, so the size holds while the decimals come and go.
@@ -1313,7 +1601,11 @@ function Home({ data, act, reading }: { data: Overview; act: (action: Action) =>
         {reading ? (
           <div className="total">
             <Unread />
-            <small>{TICKER}</small>
+            {price === null && <small>{TICKER}</small>}
+          </div>
+        ) : price !== null ? (
+          <div className="total" data-usd style={{ "--chars": usd(Number(data.total) * price + held).length + 2 } as CSSProperties}>
+            {usd(Number(data.total) * price + held)}
           </div>
         ) : (
           <div className="total figure" style={{ "--chars": exact ? pretty(data.total).split(".")[0].length + 9 : total.shown.length } as CSSProperties} {...total.props}>
@@ -1322,7 +1614,7 @@ function Home({ data, act, reading }: { data: Overview; act: (action: Action) =>
           </div>
         )}
       </div>
-      <div className="actions">
+      <div className={dollars ? "actions four" : "actions"}>
         <button className="btn primary" onClick={() => act("send")}>
           <Icon name="send" />
           Send
@@ -1331,15 +1623,76 @@ function Home({ data, act, reading }: { data: Overview; act: (action: Action) =>
           <Icon name="receive" />
           Receive
         </button>
+        {dollars && (
+          <button className="btn" onClick={() => act("swap")}>
+            <Icon name="turn" />
+            Swap
+          </button>
+        )}
         <button className="btn" onClick={() => act("move")}>
           <Icon name="move" />
           Move
         </button>
       </div>
 
-      <div className="card balances">
-        {balance("public", data.public, data.public_spendable)}
-        {balance("private", data.private, data.private_spendable)}
+      <div className={dollars ? "card balances coins" : "card balances"}>
+        {dollars && (
+          <button type="button" className={parts ? "coin press open" : "coin press"} onClick={showParts} aria-expanded={parts} title={parts ? undefined : "Public and private"}>
+            <img className="coin-logo" src={logo} alt="" />
+            <div className="coin-name">
+              <span className="coin-title">
+                Dahba
+                <Icon name="down" />
+              </span>
+              <span className="muted">{price !== null && usd(price)}</span>
+            </div>
+            <div className="right">
+              {reading ? (
+                <div className="amount">
+                  <Unread />
+                </div>
+              ) : (
+                <>
+                  <div className="amount">{price !== null ? usd(Number(data.total) * price) : `${total.shown} ${TICKER}`}</div>
+                  {price !== null && (
+                    <div className="muted" data-exact={data.total}>
+                      {total.shown} {TICKER}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </button>
+        )}
+        {(!dollars || parts) && balance("public", data.public, data.public_spendable)}
+        {(!dollars || parts) && balance("private", data.private, data.private_spendable)}
+        {dollars && (
+          <div className="coin">
+            <DollarMark />
+            <div className="coin-name">
+              USD Coin
+              <span className="muted">$1.00</span>
+            </div>
+            <div className="right">
+              {reading || pending ? (
+                <div className="amount">
+                  <Unread />
+                </div>
+              ) : (
+                <>
+                  <div className="amount">{usd(held)}</div>
+                  {coming > 0n ? (
+                    <div className="muted coming">+{units(String(coming), dollars.token.decimals)} on its way</div>
+                  ) : (
+                    <div className="muted">
+                      {cents(dollars.token.held)} {dollars.token.ticker}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1349,7 +1702,7 @@ function Home({ data, act, reading }: { data: Overview; act: (action: Action) =>
  * The window that pays: to an address (Send), or with `own` from one of the wallet's balances to the
  * other (Move). It prices itself as it is filled in, and its one button sends.
  */
-function Pay({ data, own, onClose }: { data: Overview; own: boolean; onClose: () => void }) {
+function Pay({ data, own, coins, onClose }: { data: Overview; own: boolean; coins?: ReactNode; onClose: () => void }) {
   const spendable = (kind: Balance) => (kind === "public" ? data.public_spendable : data.private_spendable);
   // Starts on the balance that has something in it
   const [from, setFrom] = useState<Balance>(() => (Number(spendable("public")) > 0 || !(Number(spendable("private")) > 0) ? "public" : "private"));
@@ -1370,6 +1723,8 @@ function Pay({ data, own, onClose }: { data: Overview; own: boolean; onClose: ()
     return () => void stop.then((off) => off());
   }, []);
   const [sentId, setSentId] = useState("");
+  // What the payment that went out cost, as it was priced at the press
+  const [paid, setPaid] = useState<Quote | null>(null);
   // The form's height, kept for what replaces it, so that the window does not change size
   const form = useRef<HTMLFormElement>(null);
   const [formHeight, setFormHeight] = useState(0);
@@ -1407,9 +1762,14 @@ function Pay({ data, own, onClose }: { data: Overview; own: boolean; onClose: ()
           setError(message(err));
         });
     }, 250);
+    // Once the form has stood as it is for a moment, the payment is proven while it is read: the
+    // proof is most of the wait of a private payment, and the press then only has to send it.
+    // What cannot be paid is not proven, and an app from before this has no such call.
+    const ahead = setTimeout(() => void api.proveAhead(payment).catch(() => undefined), PROVES_AHEAD_AFTER);
     return () => {
       stale = true;
       clearTimeout(timer);
+      clearTimeout(ahead);
     };
     // `key` stands for every field of the payment
   }, [key, complete]);
@@ -1428,6 +1788,7 @@ function Pay({ data, own, onClose }: { data: Overview; own: boolean; onClose: ()
       setError("");
       const id = await api.send(payment, current.fee);
       sentNow({ id, amount, from, own, time: Date.now() });
+      setPaid(current);
       setSentId(id);
       setFormHeight(form.current?.getBoundingClientRect().height ?? 0);
       setStage("sent");
@@ -1460,11 +1821,37 @@ function Pay({ data, own, onClose }: { data: Overview; own: boolean; onClose: ()
             <div className="sum">
               <Amount value={amount} />
             </div>
-            <div className="muted">{own ? <Kind kind={other(from)} /> : <span className="mono">{shorten(to.trim(), 14, 10)}</span>}</div>
+            {own && (
+              <div className="muted">
+                <Kind kind={other(from)} />
+              </div>
+            )}
           </div>
           <div className="lines">
+            {!own && (
+              <>
+                <div className="row">
+                  <span className="muted">From</span>
+                  <Kind kind={from} />
+                </div>
+                <div className="row">
+                  <span className="muted">To</span>
+                  <Copy text={to.trim()} className="mono">
+                    {shorten(to.trim(), 10, 8)}
+                  </Copy>
+                </div>
+              </>
+            )}
             <div className="row">
-              <span className="muted">Transaction</span>
+              <span className="muted">Network fee</span>
+              <span>{paid && <Amount value={paid.fee} />}</span>
+            </div>
+            <div className="row">
+              <span className="muted">Total</span>
+              <span>{paid && <Amount value={paid.total} />}</span>
+            </div>
+            <div className="row">
+              <span className="muted">{paid && paid.transactions > 1 ? `Last of ${paid.transactions} transactions` : "Transaction"}</span>
               <div className="ref">
                 <Copy text={sentId} className="mono">
                   {shorten(sentId, 10, 8)}
@@ -1491,6 +1878,7 @@ function Pay({ data, own, onClose }: { data: Overview; own: boolean; onClose: ()
           void send();
         }}
       >
+        {coins}
         {own ? (
           <div className="segments">
             {BALANCES.map((kind) => (
@@ -1580,7 +1968,7 @@ function Pay({ data, own, onClose }: { data: Overview; own: boolean; onClose: ()
 /** Which address the Receive window showed last, kept for the next time it opens */
 const RECEIVE_KIND = "dahba.receive";
 
-function Receive({ data, onClose }: { data: Overview; onClose: () => void }) {
+function Receive({ data, coins, onClose }: { data: Overview; coins?: ReactNode; onClose: () => void }) {
   const [kind, setKind] = useState<Balance>(() => {
     try {
       return localStorage.getItem(RECEIVE_KIND) === "private" ? "private" : "public";
@@ -1607,6 +1995,7 @@ function Receive({ data, onClose }: { data: Overview; onClose: () => void }) {
 
   return (
     <Dialog title="Receive" onClose={onClose}>
+      {coins}
       <div className="segments">
         {BALANCES.map((each) => (
           <button type="button" key={each} className={kind === each ? "on" : ""} onClick={() => pick(each)}>
@@ -1617,11 +2006,968 @@ function Receive({ data, onClose }: { data: Overview; onClose: () => void }) {
       <div className="qr">
         <QRCodeSVG value={value} size={156} level="M" />
       </div>
-      <div className="address mono">{value}</div>
+      <AddressLine value={value} />
       <div className="foot">
         <p className="note error">{error}</p>
-        <CopyButton text={value} label="Copy address" className="primary wide big" />
+        {/* The room of the bar a payment of dollars in has, so that the window is one size whichever coin is picked */}
+        {coins && <Steps of={DEPOSIT_STEPS.length} at={null} />}
         <button type="button" className="btn wide big" onClick={fresh}>
+          New address
+        </button>
+      </div>
+    </Dialog>
+  );
+}
+
+/* ---------- dollars ---------- */
+
+/** What the wallet knows of dollars on its network. A network without them has none of this. */
+type Dollars = {
+  /** The desk of the network */
+  at: string;
+  info: Info;
+  /** The token that stands for a dollar, as the wallet reads it off the chain, with what the wallet holds */
+  token: TokenRow;
+  /** Dollars for one coin, from the market on the chain; null while the market has no price */
+  price: number | null;
+  /** The address the wallet's dollars are paid to: its first, the same in every app of the same phrase */
+  address: string;
+  /**
+   * False for what this app showed last, standing in until the wallet has said what it holds: the
+   * screen is drawn as it will be, with bars where its figures come. It holds nothing and has no address.
+   */
+  settled: boolean;
+};
+
+/** The network and the token this app showed dollars for last, kept for the next opening */
+const DESK_SHOWN = "dahba.desk.shown";
+
+/** What the desk last said of itself, kept so that the next opening does not wait for it */
+const DESK_INFO = "dahba.desk";
+/** Set once the wallet has asked where to pay dollars in: from then on it listens for them */
+const DESK_ASKED = "dahba.desk.asked";
+
+function kept<T>(key: string): T | null {
+  try {
+    return JSON.parse(localStorage.getItem(key) ?? "null") as T | null;
+  } catch {
+    return null;
+  }
+}
+
+function keep(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // It is then known until the wallet is closed
+  }
+}
+
+const keptInfo = (at: string) => {
+  const was = kept<{ at: string; info: Info }>(DESK_INFO);
+  return was?.at === at ? was.info : null;
+};
+
+/**
+ * The dollars of the wallet's network. The token, its price and what the wallet holds are read off
+ * the chain by the wallet itself: `tokens`, read together with its balances whenever the wallet says
+ * something changed. The desk is asked once which token it is.
+ */
+function useDollars(network: string | undefined, upToDate: boolean, tokens: Tokens | null): Dollars | null {
+  // Before the wallet has said which network it is on, the one this app showed dollars for last
+  const [shown] = useState(() => kept<{ network: string; token: TokenRow }>(DESK_SHOWN));
+  const at = network ? deskOf(network) : shown ? deskOf(shown.network) : null;
+  const [info, setInfo] = useState<Info | null>(() => (at ? keptInfo(at) : null));
+  useEffect(() => {
+    if (!at) return setInfo(null);
+    let alive = true;
+    setInfo(keptInfo(at));
+    desk
+      .info(at)
+      .then((told) => {
+        if (!alive) return;
+        setInfo(told);
+        keep(DESK_INFO, { at, info: told });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [at]);
+  const token = info?.token && tokens?.on ? tokens.tokens.find((row) => row.id === info.token) : undefined;
+  const [id, ticker, decimals, tokenPrice] = [token?.id, token?.ticker, token?.decimals, token?.price];
+  useEffect(() => {
+    if (network && token) keep(DESK_SHOWN, { network, token: { ...token, held: "0" } });
+    // Kept anew when what the screen is drawn from changes, not with every balance
+  }, [network, id, ticker, decimals, tokenPrice]);
+  if (!at || !info) return null;
+  if (token && tokens) return { at, info, token, price: token.price > 0 ? 1 / token.price : null, address: tokens.first_address, settled: true };
+  // A wallet that has read the chain and shows no tokens has none to show (it began late on a node
+  // that dropped the first blocks): it is the wallet of before dollars
+  if (tokens && upToDate) return null;
+  // The wallet cannot say yet what it holds: it has not answered, or it is still reading the chain,
+  // which can take minutes. The desk says which token the dollar is and what a coin costs, so Home
+  // is drawn as it will be, with a bar where the dollars come: it does not go back to the two
+  // balances of before every time the wallet reads.
+  const last = shown && (network === undefined || network === shown.network) && shown.token.id === info.token ? shown.token : null;
+  if (!last && info.token && info.ticker && info.decimals !== null && typeof info.price === "number" && info.price > 0) {
+    const standIn: TokenRow = { id: info.token, name: info.ticker, ticker: info.ticker, decimals: info.decimals, price: 1 / info.price, coins: "0", in_market: "0", held: "0" };
+    return { at, info, token: standIn, price: info.price, address: "", settled: false };
+  }
+  if (last) {
+    return { at, info, token: last, price: last.price > 0 ? 1 / last.price : null, address: "", settled: false };
+  }
+  return null;
+}
+
+/**
+ * What a swap that just went out changes, for the balances to show at once: the wallet itself
+ * reads it off the chain some seconds later. `heldBefore`: the dollars the chain's figures held
+ * when it went out. While they still say that, the swap is not in them.
+ */
+type Ahead = { ids: string[]; heldBefore: string; decimals: number; tokens: bigint; coins: bigint; price: number; time: number };
+
+/** A swap that went out as `traded`, priced as `cost`, on top of one that is still ahead of the chain */
+function aheadOf(traded: Traded, cost: SwapQuote, decimals: number, heldBefore: string, was: Ahead | null): Ahead {
+  const sompi = (amount: string) => (amount.startsWith("-") ? -1n : 1n) * (toUnits(amount.replace("-", ""), 8) ?? 0n);
+  const buy = cost.side === "buy";
+  // Of several transactions the earlier ones are in the chain's figures by now: the trade is the
+  // last, with its share of the fee, and a buy's deposit is its own
+  const fee = sompi(cost.network_fee) / BigInt(Math.max(1, cost.transactions));
+  const under = buy || cost.transactions === 1 ? sompi(cost.under) : 0n;
+  const coins = (buy ? -sompi(traded.coins) : sompi(traded.coins)) - under - fee;
+  const tokens = (buy ? 1n : -1n) * (toUnits(traded.tokens, decimals) ?? 0n);
+  const on = was && was.heldBefore === heldBefore ? was : null;
+  return { ids: [...(on?.ids ?? []), traded.id], heldBefore, decimals, tokens: tokens + (on?.tokens ?? 0n), coins: coins + (on?.coins ?? 0n), price: cost.price_after, time: Date.now() };
+}
+
+const plus = (amount: string, more: bigint, decimals: number): string => {
+  const now = toUnits(amount, decimals);
+  return now === null ? amount : fromUnits(now + more > 0n ? now + more : 0n, decimals);
+};
+
+/** The balances with a swap that the chain's figures do not have yet. A swap pays from the public balance and pays into it. */
+function coinsAhead(data: Overview, ahead: Ahead): Overview {
+  return { ...data, total: plus(data.total, ahead.coins, 8), public: plus(data.public, ahead.coins, 8) };
+}
+
+/** The dollars with such a swap: what is held, and the price it leaves the market at */
+function dollarsAhead(dollars: Dollars, ahead: Ahead): Dollars {
+  const price = ahead.price > 0 ? ahead.price : dollars.token.price;
+  return { ...dollars, token: { ...dollars.token, held: plus(dollars.token.held, ahead.tokens, ahead.decimals), price }, price: price > 0 ? 1 / price : null };
+}
+
+/**
+ * The dollars on their way into the wallet: paid in on another chain, and not yet on Dahba. Only a
+ * wallet that has asked where to pay in listens, and it is told: nothing is asked on a timer.
+ */
+function useArriving(dollars: Dollars | null): Deposit[] {
+  const [deposits, setDeposits] = useState<Deposit[]>([]);
+  const [at, first] = [dollars?.at, dollars?.address];
+  // The address the wallet shows to pay in at: its first, or the newest it asked for
+  const address = useSyncExternalStore(watchAsked, () => (first ? paidInAt(first) : ""));
+  const asked = useSyncExternalStore(watchAsked, () => (address ? askedNow() === address : false));
+  useEffect(() => {
+    if (!at || !address || !asked) return setDeposits([]);
+    return live(at, { address }, { account: (account) => setDeposits(account.deposits.filter((deposit) => deposit.status === "arriving")) });
+  }, [at, address, asked]);
+  return deposits;
+}
+
+/**
+ * The Dahba address dollars are paid in for. Every wallet has one from its first address, the same
+ * in every app that holds the seed phrase. A wallet that asked for a new one is paid in at that
+ * from then on, in this app: the addresses of before stay good, and what is paid to them comes
+ * to the wallet all the same.
+ */
+const DESK_PAID_AT = "dahba.desk.paid-at";
+function paidInAt(first: string): string {
+  const was = kept<{ first: string; address: string }>(DESK_PAID_AT);
+  return was && was.first === first && typeof was.address === "string" && was.address ? was.address : first;
+}
+
+const askedWatchers = new Set<() => void>();
+const askedNow = () => kept<string>(DESK_ASKED);
+const watchAsked = (watcher: () => void) => {
+  askedWatchers.add(watcher);
+  return () => void askedWatchers.delete(watcher);
+};
+function hasAsked(address: string) {
+  if (askedNow() === address) return;
+  keep(DESK_ASKED, address);
+  for (const watcher of askedWatchers) watcher();
+}
+
+/** The mark of USD Coin */
+function DollarMark() {
+  return (
+    <svg className="coin-logo" viewBox="0 0 32 32" aria-hidden>
+      <circle cx="16" cy="16" r="16" fill="#2775ca" />
+      <path
+        d="M12.6 6.3a10.3 10.3 0 0 0 0 19.4M19.4 6.3a10.3 10.3 0 0 1 0 19.4M19.3 13.2c-.3-1.3-1.5-2.1-3.3-2.1-2 0-3.2.9-3.2 2.4 0 3.4 6.6 1.5 6.6 5 0 1.5-1.3 2.5-3.4 2.5-2 0-3.3-.9-3.5-2.4M16 9v2.1m0 9.9v2"
+        fill="none"
+        stroke="#fff"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+/** A coin of the wallet by its mark and its ticker */
+function CoinName({ dollar, ticker }: { dollar: boolean; ticker: string }) {
+  return (
+    <span className="coin-tag">
+      {dollar ? <DollarMark /> : <img className="coin-logo" src={logo} alt="" />}
+      {ticker}
+    </span>
+  );
+}
+
+/** The choice of which coin a window is about, at the top of it */
+function CoinPick({ dollar, pick, ticker, disabled = false }: { dollar: boolean; pick: (dollar: boolean) => void; ticker: string; disabled?: boolean }) {
+  return (
+    <div className="segments" role="group" aria-label="Coin">
+      {[false, true].map((each) => (
+        <button type="button" key={String(each)} className={dollar === each ? "on" : ""} onClick={() => pick(each)} disabled={disabled}>
+          <CoinName dollar={each} ticker={each ? ticker : TICKER} />
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** An amount with no more decimals than say something at its size: from 100 up two, under that six. Cut, never rounded up. */
+function inShort(amount: string): string {
+  const [whole, fraction = ""] = amount.split(".");
+  const kept = fraction.slice(0, whole.length >= 3 ? 2 : 6).replace(/0+$/, "");
+  return kept ? `${whole}.${kept}` : whole;
+}
+
+/** A little under an amount, in the same decimals: what a swap must bring for it to go out */
+function atLeast(amount: string, decimals: number): string {
+  const all = toUnits(amount, decimals);
+  return all === null ? "0" : fromUnits((all * 99n) / 100n, decimals);
+}
+
+/** From this much worse than the market's price, a swap says in red what that costs */
+const IMPACT_WARNS = 0.05;
+/** From here its button says that it is pressed all the same */
+const IMPACT_IS_LARGE = 0.15;
+
+/**
+ * How much of what a swap pays is lost to the price it trades at, as a part of one: the pool's
+ * price moves against a trade while it goes through, the more the larger the trade is beside the
+ * pool. It is what is paid, at the market's price, less what comes back, over what is paid: never
+ * more than all of it. The pool's fee is not in it: that has its own line.
+ */
+function impactOf(quote: SwapQuote): number | null {
+  const [tokens, coins, fee] = [Number(quote.tokens), Number(quote.coins), Number(quote.market_fee)];
+  const buy = quote.side === "buy";
+  // What traded for what, before the fee
+  const [moved, paid] = quote.fee_in_tokens ? [buy ? tokens + fee : tokens - fee, coins] : [tokens, buy ? coins - fee : coins + fee];
+  if (!(quote.price_now > 0) || !(moved > 0) || !(paid > 0)) return null;
+  const price = paid / moved;
+  // `price` and the market's are coins for one token: a buy pays coins, a sale gets them
+  return Math.max(0, buy ? 1 - quote.price_now / price : 1 - price / quote.price_now);
+}
+
+/** A part of one as a percentage with the digits that say something: 0.31%, 31.2% */
+function percent(part: number): string {
+  const of100 = part * 100;
+  if (of100 < 0.01) return "<0.01%";
+  return `${of100.toFixed(of100 < 10 ? 2 : 1)}%`;
+}
+
+/**
+ * The window that swaps coins for dollars and back. It prices itself as it is filled in, and its
+ * one button swaps. Whatever the swap takes first, the wallet does by itself.
+ */
+function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: Dollars; onSwapped: (traded: Traded, cost: SwapQuote) => void; onClose: () => void }) {
+  const { token, price } = dollars;
+  // A swap out of coins pays them from one balance: whichever holds more
+  const coins = Number(data.private_spendable) > Number(data.public_spendable) ? data.private_spendable : data.public_spendable;
+  // "buy" pays coins for dollars, "sell" pays dollars for coins. Starts on what the wallet has.
+  const [side, setSide] = useState<Side>(() => (Number(token.held) > 0 && !(Number(coins) > 0) ? "sell" : "buy"));
+  const [amount, setAmount] = useState("");
+  const [quote, setQuote] = useState<SwapQuote | null>(null);
+  const [quoted, setQuoted] = useState("");
+  const [error, setError] = useState("");
+  const [stage, setStage] = useState<"edit" | "sending" | "sent">("edit");
+  const [missed, setMissed] = useState(0);
+  const [sentCount, setSentCount] = useState(0);
+  const [traded, setTraded] = useState<Traded | null>(null);
+  // What the trade that went out cost, as it was priced at the press
+  const [cost, setCost] = useState<SwapQuote | null>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const [formHeight, setFormHeight] = useState(0);
+  useEffect(() => {
+    const stop = listen<{ done: number; total: number }>("send-progress", (event) => setSentCount(event.payload.done));
+    return () => void stop.then((off) => off());
+  }, []);
+
+  const buy = side === "buy";
+  const [pays, gets] = buy ? [TICKER, token.ticker] : [token.ticker, TICKER];
+  const swap: SwapOf = { token: token.id, side, amount };
+  const complete = Number(amount) > 0;
+  const key = JSON.stringify(swap);
+  const priced = (result: SwapQuote) => {
+    setQuote(result);
+    setQuoted(key);
+  };
+
+  // Price the swap a moment after the typing stops
+  useEffect(() => {
+    if (!complete) {
+      setQuote(null);
+      setError("");
+      return;
+    }
+    let stale = false;
+    const timer = setTimeout(() => {
+      api
+        .swapQuote(swap)
+        .then((result) => {
+          if (stale) return;
+          priced(result);
+          setError("");
+        })
+        .catch((err) => {
+          if (stale) return;
+          setQuote(null);
+          setError(message(err));
+        });
+    }, 250);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+    // `key` stands for every field of the swap
+  }, [key, complete]);
+
+  const brings = (of: SwapQuote) => (buy ? of.tokens : of.coins);
+  const send = async () => {
+    if (!complete) return setMissed((count) => count + 1);
+    setStage("sending");
+    setSentCount(0);
+    try {
+      // Pressed before the price for the last keystroke came in: ask for it now
+      let current = quote;
+      if (!current || quoted !== key) {
+        current = await api.swapQuote(swap);
+        priced(current);
+      }
+      setError("");
+      const done = await api.swap(swap, atLeast(brings(current), buy ? token.decimals : 8));
+      onSwapped(done, current);
+      setCost(current);
+      setTraded(done);
+      setFormHeight(form.current?.getBoundingClientRect().height ?? 0);
+      setStage("sent");
+    } catch (err) {
+      setError(message(err));
+      setStage("edit");
+      // The price may be what changed, so show the current one
+      api
+        .swapQuote(swap)
+        .then(priced)
+        .catch(() => undefined);
+    }
+  };
+
+  const turn = () => {
+    setSide(buy ? "sell" : "buy");
+    setAmount("");
+    setQuote(null);
+    setError("");
+  };
+  // All of the dollars; of the coins, all but what stays under the dollars and what the fees take.
+  // Or a part of that.
+  const fill = (percent: number) => {
+    if (buy) {
+      const most = Math.floor((Math.max(0, Math.floor(Number(coins)) - 6) * percent) / 100);
+      return setAmount(most > 0 ? String(most) : "");
+    }
+    const all = toUnits(token.held, token.decimals) ?? 0n;
+    setAmount(all > 0n ? fromUnits((all * BigInt(percent)) / 100n, token.decimals) : "");
+  };
+  // What an amount of either coin is worth in dollars, for the line under it
+  const worth = (of: string, dollar: boolean) => (Number(of) > 0 ? (dollar ? usd(Number(of)) : price !== null ? usd(Number(of) * price) : "") : "");
+  const balanceOf = (dollar: boolean) => (dollar ? `${cents(token.held)} ${token.ticker}` : `${pretty(buy ? coins : data.total)} ${TICKER}`);
+  const sending = stage === "sending";
+  const several = quote !== null && quote.transactions > 1;
+  const shown = quote && quoted === key ? quote : null;
+  // A pool gives no more than it holds and takes no more than that costs: of an amount past that,
+  // the swap takes only this much and the rest stays in the wallet
+  const takes = shown ? (buy ? shown.coins : shown.tokens) : null;
+  const payDecimals = buy ? 8 : token.decimals;
+  const less = takes !== null && (toUnits(takes, payDecimals) ?? 0n) < (toUnits(amount, payDecimals) ?? 0n);
+  const impact = shown ? impactOf(shown) : null;
+  const warns = impact !== null && impact >= IMPACT_WARNS;
+  // What the price impact costs, in dollars: that part of what is paid
+  const lost = warns && takes !== null ? (buy ? (price !== null ? Number(takes) * price * impact : null) : Number(takes) * impact) : null;
+  const said = sending ? "" : lost !== null ? `You lose about ${usd(lost)} to price impact.` : less && takes !== null ? `The pool only has ${gets} for ${pretty(inShort(takes))} ${pays}.` : "";
+
+  if (stage === "sent" && traded) {
+    const [got, gave] = buy ? [traded.tokens, traded.coins] : [traded.coins, traded.tokens];
+    return (
+      <Dialog title="Swapped" onClose={onClose}>
+        <div className="form" style={{ minHeight: formHeight }}>
+          <div className="done">
+            <div className="tick">
+              <Icon name="check" />
+            </div>
+            <div className="sum">
+              {pretty(got)} <span className="unit">{gets}</span>
+            </div>
+            <div className="muted">
+              for {pretty(gave)} {pays}
+            </div>
+          </div>
+          <div className="lines">
+            <div className="row">
+              <span className="muted">Pool fee</span>
+              <span>{cost && `${pretty(cost.market_fee)} ${cost.fee_in_tokens ? token.ticker : TICKER}`}</span>
+            </div>
+            <div className="row">
+              <span className="muted">Network fee</span>
+              <span>{cost && <Amount value={cost.network_fee} />}</span>
+            </div>
+            <div className="row">
+              <span className="muted">Transaction</span>
+              <div className="ref">
+                <Copy text={traded.id} className="mono">
+                  {shorten(traded.id, 10, 8)}
+                </Copy>
+                {onExplorer(data) && <Explore id={traded.id} />}
+              </div>
+            </div>
+          </div>
+          <button className="btn primary wide big" onClick={onClose}>
+            Done
+          </button>
+        </div>
+      </Dialog>
+    );
+  }
+
+  return (
+    <Dialog title="Swap" busy={sending} onClose={onClose}>
+      <form
+        ref={form}
+        className="form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void send();
+        }}
+      >
+        <div className="swap-boxes">
+          <label className={`swap-box ${missedClass(!complete, missed)}`}>
+            <span className="row between">
+              <span className="swap-name">You pay</span>
+              <span className="swap-fills">
+                <button type="button" className="link small" onClick={() => fill(50)} disabled={sending}>
+                  50%
+                </button>
+                <button type="button" className="link small" onClick={() => fill(100)} disabled={sending}>
+                  Max
+                </button>
+              </span>
+            </span>
+            <span className="swap-amount">
+              <input
+                inputMode="decimal"
+                placeholder="0"
+                value={amount}
+                onChange={(event) => setAmount(buy ? cleanAmount(event.target.value) : cleanUnits(event.target.value, token.decimals))}
+                disabled={sending}
+                data-first
+              />
+              <CoinName dollar={!buy} ticker={pays} />
+            </span>
+            <span className="row between swap-under">
+              <span>{worth(less && takes !== null ? takes : amount, !buy)}</span>
+              <span>Balance {balanceOf(!buy)}</span>
+            </span>
+          </label>
+          <button type="button" className="turn" onClick={turn} disabled={sending} aria-label={`Swap ${gets} for ${pays}`} title="The other way">
+            <Icon name="arrowDown" />
+          </button>
+          <div className="swap-box">
+            <span className="row between">
+              <span className="swap-name">You get</span>
+            </span>
+            <span className="swap-amount">
+              <output className={shown ? "" : "none"} title={shown ? `${pretty(brings(shown))} ${gets}` : undefined}>
+                {shown ? pretty(inShort(brings(shown))) : "0"}
+              </output>
+              <CoinName dollar={buy} ticker={gets} />
+            </span>
+            <span className="row between swap-under">
+              <span>{shown ? worth(brings(shown), buy) : ""}</span>
+              <span>Balance {buy ? balanceOf(true) : `${pretty(data.total)} ${TICKER}`}</span>
+            </span>
+          </div>
+        </div>
+        <div className="lines">
+          <div className="row">
+            <span className="muted">Price</span>
+            <div className="ref">
+              <span>{shown && shown.price > 0 ? `1 ${TICKER} = ${usd(1 / shown.price)}` : price !== null ? `1 ${TICKER} = ${usd(price)}` : ""}</span>
+              {/* The chart of this price, in the browser: on the main network, which is the one it is of */}
+              {onExplorer(data) && (
+                <a
+                  className="explore"
+                  href={CHART_LINK}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="Chart"
+                  title="Chart"
+                  onClick={(event) => {
+                    if (__WEB__) return;
+                    event.preventDefault();
+                    void api.chart().catch(() => {});
+                  }}
+                >
+                  <Icon name="chart" />
+                </a>
+              )}
+            </div>
+          </div>
+          <div className="row">
+            <span className="muted">Price impact</span>
+            <span className={warns ? "warns" : undefined}>{impact !== null && percent(impact)}</span>
+          </div>
+          <div className="row">
+            <span className="muted">Pool fee</span>
+            <span>{shown && `${pretty(shown.market_fee)} ${shown.fee_in_tokens ? token.ticker : TICKER}`}</span>
+          </div>
+          <div className="row">
+            <span className="muted">Network fee</span>
+            <span>{shown && <Amount value={shown.network_fee} />}</span>
+          </div>
+          {shown && shown.under !== "0" && (
+            <div className="row">
+              <span className="muted">{shown.under.startsWith("-") ? "Deposit refund" : "Refundable deposit"}</span>
+              <span>
+                <Amount value={shown.under.replace("-", "")} />
+              </span>
+            </div>
+          )}
+        </div>
+        <div className="foot">
+          <p className={`note ${error || (said && lost !== null) ? "error" : ""}`}>{error || said || (several ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
+          <Bar active={sending} progress={sending && several ? sentCount / quote.transactions : undefined} />
+          <button className="btn primary wide big" disabled={sending}>
+            {impact !== null && impact >= IMPACT_IS_LARGE ? "Swap anyway" : "Swap"}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+const CHAIN_NAMES: Record<Chain, string> = { solana: "Solana", base: "Base" };
+
+/**
+ * The window that sends dollars: to a Dahba address, where they stay dollars on Dahba, or to a
+ * Solana or Base address, where they are paid out as USDC. The address says which.
+ */
+function PayDollars({ data, dollars, coins, onClose }: { data: Overview; dollars: Dollars; coins: ReactNode; onClose: () => void }) {
+  const { token, info, at } = dollars;
+  const [to, setTo] = useState("");
+  const [amount, setAmount] = useState("");
+  // What paying out to the address costs, for an address of another chain
+  const [payout, setPayout] = useState<PayoutFee | null>(null);
+  const [quote, setQuote] = useState<TokenQuote | null>(null);
+  const [quoted, setQuoted] = useState("");
+  const [error, setError] = useState("");
+  const [stage, setStage] = useState<"edit" | "sending" | "sent">("edit");
+  const [missed, setMissed] = useState(0);
+  const [sentCount, setSentCount] = useState(0);
+  const [sentId, setSentId] = useState("");
+  // How far a payment out is, as the desk tells it
+  const [out, setOut] = useState<Withdrawal | null>(null);
+  // What the payment that went out cost, as it was priced at the press
+  const [cost, setCost] = useState<TokenQuote | null>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const [formHeight, setFormHeight] = useState(0);
+  useEffect(() => {
+    const stop = listen<{ done: number; total: number }>("send-progress", (event) => setSentCount(event.payload.done));
+    return () => void stop.then((off) => off());
+  }, []);
+
+  const address = to.trim();
+  const chain = chainOf(address);
+  const noAmount = !(Number(amount) > 0);
+  const noAddress = address === "";
+  const complete = !noAmount && !noAddress;
+  const key = JSON.stringify([address, amount]);
+
+  /** The payment on Dahba: to the address itself, or to the desk with a note that says where to pay out */
+  const priceIt = async (): Promise<[TokenPayment, TokenQuote, PayoutFee | null]> => {
+    let fee: PayoutFee | null = null;
+    let payment: TokenPayment = { token: token.id, to: address, amount };
+    if (chain) {
+      if (!info.send_to) throw "Dollars cannot be paid out right now.";
+      fee = await desk.payoutFee(at, address);
+      if (fee.paused) throw `${CHAIN_NAMES[fee.chain]} is paused right now. Try again later.`;
+      const all = toUnits(amount, token.decimals);
+      if (all === null || all <= BigInt(fee.fee)) throw `Send more than the payout fee of ${units(fee.fee, token.decimals)} ${token.ticker}.`;
+      payment = { token: token.id, to: info.send_to, amount, note: fee.note };
+    }
+    return [payment, await api.tokenQuote(payment), fee];
+  };
+  const priced = (result: TokenQuote, fee: PayoutFee | null) => {
+    setQuote(result);
+    setPayout(fee);
+    setQuoted(key);
+  };
+
+  // Price the payment a moment after the typing stops
+  useEffect(() => {
+    if (!complete) {
+      setQuote(null);
+      setPayout(null);
+      setError("");
+      return;
+    }
+    let stale = false;
+    const timer = setTimeout(() => {
+      priceIt()
+        .then(([, result, fee]) => {
+          if (stale) return;
+          priced(result, fee);
+          setError("");
+        })
+        .catch((err) => {
+          if (stale) return;
+          setQuote(null);
+          setError(message(err));
+        });
+    }, 250);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+    // `key` stands for every field of the payment
+  }, [key, complete]);
+
+  // A payment out is followed to its end: the desk says when it moves on
+  useEffect(() => {
+    if (stage !== "sent" || !payout || !sentId) return;
+    return live(at, { withdrawal: sentId }, { withdrawal: setOut });
+  }, [stage, sentId]);
+
+  const send = async () => {
+    if (!complete) return setMissed((count) => count + 1);
+    setStage("sending");
+    setSentCount(0);
+    try {
+      // Priced again at the press: the fee of the other chain is the one of this moment
+      const [payment, result, fee] = await priceIt();
+      priced(result, fee);
+      setError("");
+      const id = await api.tokenSend(payment);
+      setCost(result);
+      setSentId(id);
+      setFormHeight(form.current?.getBoundingClientRect().height ?? 0);
+      setStage("sent");
+    } catch (err) {
+      setError(message(err));
+      setStage("edit");
+    }
+  };
+
+  const sending = stage === "sending";
+  const several = quote !== null && quote.transactions > 1;
+  const shown = quote && quoted === key ? quote : null;
+  const fee = shown ? payout : null;
+  const arrives = fee ? fromUnits((toUnits(amount, token.decimals) ?? 0n) - BigInt(fee.fee), token.decimals) : amount;
+
+  if (stage === "sent") {
+    const paid = out?.status === "paid";
+    const held = out?.status === "held" ? out.why || "It was not paid out." : "";
+    const confirming = out?.status === "confirming" ? out : null;
+    const title = !payout ? "Sent" : paid ? "Paid" : held ? "Not paid" : "On its way";
+    return (
+      <Dialog title={title} onClose={onClose}>
+        <div className="form" style={{ minHeight: formHeight }}>
+          <div className="done">
+            <div className={!payout || paid ? "tick" : "tick coming"}>
+              <Icon name={!payout || paid ? "check" : "clock"} />
+            </div>
+            <div className="sum">
+              {cents(arrives)} <span className="unit">{payout ? "USDC" : token.ticker}</span>
+            </div>
+          </div>
+          <div className="lines">
+            <div className="row">
+              <span className="muted">{payout ? `To, on ${CHAIN_NAMES[payout.chain]}` : "To"}</span>
+              <Copy text={address} className="mono">
+                {shorten(address, 10, 8)}
+              </Copy>
+            </div>
+            {payout && (
+              <div className="row">
+                <span className="muted">Payout fee</span>
+                <span>{`${units(payout.fee, token.decimals)} USDC`}</span>
+              </div>
+            )}
+            <div className="row">
+              <span className="muted">Network fee</span>
+              <span>{cost && <Amount value={cost.network_fee} />}</span>
+            </div>
+            <div className="row">
+              <span className="muted">Transaction</span>
+              <div className="ref">
+                <Copy text={sentId} className="mono">
+                  {shorten(sentId, 10, 8)}
+                </Copy>
+                {onExplorer(data) && <Explore id={sentId} />}
+              </div>
+            </div>
+            {payout && (
+              <div className="row">
+                <span className="muted">{paid ? `On ${CHAIN_NAMES[payout.chain]}` : "Status"}</span>
+                {out?.status === "paid" && out.out_tx ? (
+                  <Copy text={out.out_tx} className="mono">
+                    {shorten(out.out_tx, 10, 8)}
+                  </Copy>
+                ) : (
+                  <span>{confirming ? `Confirming, ${Math.min(99, Math.floor((confirming.blocks / Math.max(1, confirming.of)) * 100))}%` : out?.status === "sending" ? `Sending on ${CHAIN_NAMES[payout.chain]}` : held ? "" : "Confirming"}</span>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="foot">
+            <p className={`note ${held ? "error" : ""}`}>{held}</p>
+            <Bar active={!!payout && !paid && !held} progress={confirming ? confirming.blocks / Math.max(1, confirming.of) : undefined} />
+            <button className="btn primary wide big" onClick={onClose}>
+              Done
+            </button>
+          </div>
+        </div>
+      </Dialog>
+    );
+  }
+
+  return (
+    <Dialog title="Send" busy={sending} onClose={onClose}>
+      <form
+        ref={form}
+        className="form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void send();
+        }}
+      >
+        {coins}
+        <label className="field">
+          <span className="row between">
+            To
+            {chain && <span>{CHAIN_NAMES[chain]}</span>}
+          </span>
+          <input
+            className={`mono ${missedClass(noAddress, missed)}`}
+            placeholder="Dahba, Solana or Base address"
+            value={to}
+            onChange={(event) => setTo(event.target.value)}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            disabled={sending}
+            data-first
+          />
+        </label>
+        <label className="field">
+          <span className="row between">
+            Amount
+            <button type="button" className="link small" onClick={() => setAmount(token.held)} disabled={sending}>
+              {cents(token.held)} {token.ticker}
+            </button>
+          </span>
+          <div className="amount-input">
+            <input className={missedClass(noAmount, missed)} inputMode="decimal" placeholder="0" value={amount} onChange={(event) => setAmount(cleanUnits(event.target.value, token.decimals))} disabled={sending} />
+            <span>{token.ticker}</span>
+          </div>
+        </label>
+        <div className="lines">
+          {chain && (
+            <>
+              <div className="row">
+                <span className="muted">Payout fee</span>
+                <span>{fee && `${units(fee.fee, token.decimals)} USDC`}</span>
+              </div>
+              <div className="row">
+                <span className="muted">They get</span>
+                <span>{fee && `${cents(arrives)} USDC`}</span>
+              </div>
+            </>
+          )}
+          <div className="row">
+            <span className="muted">Network fee</span>
+            <span>{shown && <Amount value={shown.network_fee} />}</span>
+          </div>
+          {shown && shown.under !== "0" && !shown.under.startsWith("-") && (
+            <div className="row">
+              <span className="muted">Sent with it</span>
+              <span>
+                <Amount value={shown.under} />
+              </span>
+            </div>
+          )}
+        </div>
+        <div className="foot">
+          <p className={`note ${error ? "error" : ""}`}>{error || (several ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
+          <Bar active={sending} progress={sending && several ? sentCount / quote.transactions : undefined} />
+          <button className="btn primary wide big" disabled={sending}>
+            Send
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+/** Whether Dahba's two balances show under it on Home */
+const HOME_PARTS = "dahba.home.parts";
+
+/** Which chain the Receive window showed last for dollars, kept for the next time it opens */
+const RECEIVE_CHAIN = "dahba.receive.chain";
+
+/**
+ * The window that takes dollars in: an address on Solana and one on Base, which are this wallet's
+ * for good. USDC paid to either shows in the wallet as dollars.
+ */
+/**
+ * What a payment in goes through, as the bar shows it piece by piece: it arrives on its chain (the
+ * first piece is full as soon as it is seen), it is taken in, and it is paid out on Dahba. Each
+ * says what is happening while its piece moves.
+ */
+const DEPOSIT_STEPS: ((chain: string) => string)[] = [(chain) => `seen on ${chain}`, (chain) => `arrived on ${chain}`, () => "on its way to your wallet"];
+
+function ReceiveDollars({ dollars, coins, onClose }: { dollars: Dollars; coins: ReactNode; onClose: () => void }) {
+  const { at, info, token } = dollars;
+  const chains = info.chains.length > 0 ? info.chains : [];
+  const [chain, setChain] = useState<Chain>(() => {
+    const was = kept<Chain>(RECEIVE_CHAIN);
+    return chains.some((each) => each.chain === was) && was ? was : (chains[0]?.chain ?? "solana");
+  });
+  const [account, setAccount] = useState<Account | null>(null);
+  const [error, setError] = useState("");
+  // The address of the wallet's that the dollars are paid in for
+  const [paidAt, setPaidAt] = useState(() => paidInAt(dollars.address));
+  const [making, setMaking] = useState(false);
+  // The payments in seen on their way while this window is open: once they are all in the wallet,
+  // the window says what was received
+  const [watched, setWatched] = useState<string[]>([]);
+  const foot = useRef<HTMLDivElement>(null);
+  const tall = useRef(0);
+  useEffect(() => {
+    const coming = (account?.deposits ?? []).filter((deposit) => deposit.status === "arriving" && !watched.includes(deposit.id)).map((deposit) => deposit.id);
+    if (coming.length > 0) setWatched([...watched, ...coming]);
+  }, [account, watched]);
+  // The room the window's own part takes, for what was received to stand in
+  useEffect(() => {
+    const [end, first] = [foot.current, foot.current?.parentElement?.children[1]];
+    if (end && first) tall.current = end.getBoundingClientRect().bottom - first.getBoundingClientRect().top;
+  });
+  useEffect(() => {
+    let alive = true;
+    let close = () => undefined as void;
+    setAccount(null);
+    desk
+      .account(at, paidAt)
+      .then((told) => {
+        if (!alive) return;
+        setAccount(told);
+        setError("");
+        hasAsked(paidAt);
+        // From here on the desk says when a payment comes in
+        close = live(at, { address: paidAt }, { account: setAccount });
+      })
+      .catch((err) => alive && setError(message(err)));
+    return () => {
+      alive = false;
+      close();
+    };
+  }, [at, paidAt]);
+
+  // A new address on each chain: for a new address of the wallet's own. The ones of before stay good.
+  const fresh = async () => {
+    setError("");
+    setMaking(true);
+    try {
+      const made = await api.newPublicAddress();
+      // Asked here, so that an address the desk gives none for is not kept
+      await desk.account(at, made);
+      keep(DESK_PAID_AT, { first: dollars.address, address: made });
+      setPaidAt(made);
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setMaking(false);
+    }
+  };
+
+  const pick = (next: Chain) => {
+    setChain(next);
+    keep(RECEIVE_CHAIN, next);
+  };
+  const value = account ? account[chain] : "";
+  const paused = chains.find((each) => each.chain === chain)?.paused ?? false;
+  const arriving = account?.deposits.filter((deposit) => deposit.status === "arriving") ?? [];
+  const said = error || (paused ? `${CHAIN_NAMES[chain]} is paused right now.` : "");
+  // How far what is on its way is: the one that is least far, where there are several
+  const least = arriving.reduce<Deposit | null>((least, deposit) => (least && (least.step ?? 1) <= (deposit.step ?? 1) ? least : deposit), null);
+  const step = least ? Math.min(DEPOSIT_STEPS.length - 1, Math.max(1, least.step ?? 1)) : null;
+  const onWay = `${units(String(arriving.reduce((total, deposit) => total + BigInt(deposit.amount), 0n)), token.decimals)} USDC`;
+  const came = account?.deposits.filter((deposit) => deposit.status === "done" && watched.includes(deposit.id)) ?? [];
+
+  if (came.length > 0 && arriving.length === 0) {
+    const from = [...new Set(came.map((deposit) => CHAIN_NAMES[deposit.chain]))];
+    return (
+      <Dialog title="Received" onClose={onClose}>
+        <div className="form" style={{ minHeight: tall.current }}>
+          <div className="done">
+            <div className="tick">
+              <Icon name="check" />
+            </div>
+            <div className="sum">
+              {units(String(came.reduce((total, deposit) => total + BigInt(deposit.amount), 0n)), token.decimals)} <span className="unit">{token.ticker}</span>
+            </div>
+            <div className="muted">from {from.join(" and ")}</div>
+          </div>
+          <button className="btn primary wide big" onClick={onClose}>
+            Done
+          </button>
+        </div>
+      </Dialog>
+    );
+  }
+
+  return (
+    <Dialog title="Receive" onClose={onClose}>
+      {coins}
+      <div className="segments">
+        {chains.map((each) => (
+          <button type="button" key={each.chain} className={chain === each.chain ? "on" : ""} onClick={() => pick(each.chain)}>
+            <span className="coin-tag">
+              <ChainMark chain={each.chain} />
+              {CHAIN_NAMES[each.chain]}
+            </span>
+          </button>
+        ))}
+      </div>
+      <div className={`qr ${value ? "" : "waiting"}`}>{value ? <QRCodeSVG value={value} size={156} level="M" /> : <span style={{ width: 156, height: 156, display: "block" }} />}</div>
+      <AddressLine value={value} />
+      <div className="foot" ref={foot}>
+        <p className={`note ${said ? "error" : ""}`}>
+          {said || (least && step !== null ? `${onWay} ${DEPOSIT_STEPS[step](CHAIN_NAMES[least.chain])}` : `Send USDC on ${CHAIN_NAMES[chain]} only.`)}
+        </p>
+        <Steps of={DEPOSIT_STEPS.length} at={step} />
+        <button type="button" className="btn wide big" onClick={() => void fresh()} disabled={making}>
           New address
         </button>
       </div>
@@ -1631,6 +2977,12 @@ function Receive({ data, onClose }: { data: Overview; onClose: () => void }) {
 
 /** How many seconds of hashrate the small chart holds */
 const RATES_KEPT = 60;
+/** What the app answers a start with while it mines */
+const ALREADY_MINING = "Already mining.";
+/** A figure this soon after the mining ended is a late one of it */
+const LATE_FIGURES = 3000;
+/** No figure for this long: mining this page did not start has ended (an app that says when it ends is not waited on this long) */
+const QUIET_MEANS_ENDED = 15000;
 
 /**
  * The hashrate of the last minute as a line, the newest at the right. It moves a step with each
@@ -1661,27 +3013,96 @@ function Spark({ values }: { values: number[] }) {
   );
 }
 
-function Network({
+/** How many blocks the network aims at each second */
+const BLOCKS_A_SECOND = 10;
+
+/** One mining from its start: when it began, when its newest figure came, and its hashrate summed, counted and at its best */
+type Run = { since: number; at: number; sum: number; count: number; best: number };
+
+/** Coins as a figure that moves is read: two decimals that stay, 1,234.50 or 8.40M */
+const moving = (coins: number) => brief(coins.toFixed(8), true);
+
+/** A stretch of time in its two largest parts: 42s, 12m 05s, 3h 07m, 2d 4h */
+function lasted(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const two = (value: number) => String(value).padStart(2, "0");
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${two(seconds % 60)}s`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ${two(Math.floor((seconds % 3600) / 60))}m`;
+  return `${Math.floor(seconds / 86400)}d ${Math.floor((seconds % 86400) / 3600)}h`;
+}
+
+/** How long one of something takes, in round words: 0.4 seconds, 12 seconds, 3 minutes, 5 hours, 3 days */
+function takes(seconds: number): string {
+  const count = (value: number, word: string) => `${value} ${word}${value === 1 ? "" : "s"}`;
+  if (seconds < 9.95) return `${Math.max(0.1, seconds).toFixed(1)} seconds`;
+  if (seconds < 90) return count(Math.round(seconds), "second");
+  if (seconds < 5400) return count(Math.round(seconds / 60), "minute");
+  if (seconds < 172800) return count(Math.round(seconds / 3600), "hour");
+  return count(Math.round(seconds / 86400), "day");
+}
+
+/** What a block paid when this app last looked, and on which network: known at once at the next opening */
+const REWARD = "dahba.reward";
+
+/**
+ * What one block pays right now: the wallet's newest mining reward says it. Asked when the mining
+ * figures are opened, and for a wallet that has no reward yet, again with each change (`changed`)
+ * until its first one is in. Null until then.
+ */
+function useReward(open: boolean, changed: number, network: string | undefined): number | null {
+  const [told, setTold] = useState(() => kept<{ network: string; reward: number }>(REWARD));
+  const reward = told && told.network === network && told.reward > 0 ? told.reward : null;
+  const again = reward === null ? changed : 0;
+  useEffect(() => {
+    if (!open || !network) return;
+    let alive = true;
+    api
+      .transactions(["mined"], 1)
+      .then((list) => {
+        const newest = Number(list.rows[0]?.amount);
+        if (!alive || !(newest > 0)) return;
+        setTold({ network, reward: newest });
+        keep(REWARD, { network, reward: newest });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [open, again, network]);
+  return reward;
+}
+
+function Mining({
   data,
   mining,
   mined,
-  syncing,
   error,
   miner,
   stats,
   rates,
+  run,
+  reward,
+  price,
   mine,
   stop,
+  mineWith,
 }: {
   data: Overview;
   mining: Mining | null;
   mined: number;
-  syncing: boolean;
   error: string;
   /** What mines here, the newest figures of a mining that is going on, and its hashrate second by second */
   miner: Miner | null;
   stats: MiningStats | null;
   rates: number[];
+  /** The mining that is going on, or the last one */
+  run: Run | null;
+  /** What one block pays, and dollars for one coin: null where not known */
+  reward: number | null;
+  price: number | null;
+  /** Takes the pick of what mines: "fastest", "processor" or a graphics card's name */
+  mineWith: (how: string) => void;
   mine: (blocks: number) => void;
   stop: () => void;
 }) {
@@ -1692,13 +3113,34 @@ function Network({
   // While mining the app tells newer figures of the network than the ones it gave when asked
   const networkRate = (mining && stats ? stats.network_hashrate : null) ?? miner?.network_hashrate ?? null;
   const difficulty = (mining && stats ? stats.difficulty : null) ?? miner?.difficulty ?? null;
+  // A card that was picked takes over some seconds into a mining: the mining's own figures say when
+  const card = mining && stats && stats.card !== undefined ? stats.card : (miner?.card ?? null);
   // The network's figure is taken over its last blocks, so right after a start it can be below this app's own
   const share = hashing && stats && networkRate ? Math.min(100, (stats.hashrate / networkRate) * 100) : 0;
   const unit = ([figure, letter]: [string, string], of = "") => `${figure}${letter || of ? " " : ""}${letter}${of}`;
+  // What this mining can expect: its part of the network's work, over the last minute so that the
+  // figures stand still, is its part of the network's blocks
+  const steady = hashing && rates.length > 0 ? rates.reduce((sum, each) => sum + each, 0) / rates.length : 0;
+  const found = networkRate ? Math.min(1, steady / networkRate) * BLOCKS_A_SECOND : 0;
+  // Coins, and what they come to in dollars where the coin has a price
+  const worth = (coins: number | null) =>
+    coins !== null && (
+      <span className="earns">
+        {price !== null && <span className="muted">{usd(coins * price)}</span>}
+        <b>
+          {moving(coins)} {TICKER}
+        </b>
+      </span>
+    );
+  // Until the wallet has had a reward, what a block pays is not known, and no coins are said
+  const paid = (blocks: number) => (reward === null ? null : blocks * reward);
+  const earned = (seconds: number) => worth(paid(found * seconds));
   // One block is found in a moment, so what stays on screen afterwards is what tells that it was.
   // It stays through the next single block too, so that the line does not go out and come back.
   const counting = mining !== null && mining.total !== 1;
   const blocks = (count: number) => `${count.toLocaleString()} ${count === 1 ? "block" : "blocks"}`;
+  // What this mining found, or the one before it
+  const blocksFound = mining ? mining.done : mined;
   // On the real network the app first has to find the others and fetch the blocks it lacks. It
   // says how far that is, and it mines through the network's own node meanwhile when it can.
   const fetched = mining?.fetched ?? null;
@@ -1722,25 +3164,7 @@ function Network({
           : "";
   return (
     <div className="page">
-      <h1>Network</h1>
-      <div className="card list facts">
-        <div className="item">
-          <span className="muted">Network</span>
-          <b>{data.network}</b>
-        </div>
-        <div className="item">
-          <span className="muted">Blocks</span>
-          <b>{data.blocks.toLocaleString()}</b>
-        </div>
-        <div className="item">
-          <span className="muted">Connected nodes</span>
-          <b>{data.peers}</b>
-        </div>
-        <div className="item">
-          <span className="muted">Wallet</span>
-          <b>{syncing ? "Syncing" : "Up to date"}</b>
-        </div>
-      </div>
+      <h1>Mining</h1>
       <div className="card stack">
         {!data.test && (
           <div className="mining-now">
@@ -1781,34 +3205,103 @@ function Network({
         <p className={`note ${error ? "error" : counting ? "" : "ok"}`}>{said}</p>
       </div>
       {!data.test && (
-        <div className="card list facts">
-          {miner?.processor !== "" && (
+        <>
+          <div className="card list facts">
             <div className="item">
-              <span className="muted">Processor</span>
-              <b>{miner?.processor}</b>
+              <span className="muted">Estimated per minute</span>
+              {earned(60)}
             </div>
-          )}
-          <div className="item">
-            <span className="muted">Threads</span>
-            <b>{miner && `${miner.threads} of ${miner.of_threads}`}</b>
+            <div className="item">
+              <span className="muted">Estimated per hour</span>
+              {earned(3600)}
+            </div>
+            <div className="item">
+              <span className="muted">Estimated per day</span>
+              {earned(86400)}
+            </div>
+            <div className="item">
+              <span className="muted">A block about every</span>
+              <b>{found > 0 && takes(1 / found)}</b>
+            </div>
           </div>
-          <div className="item">
-            <span className="muted">Algorithm</span>
-            <b>{miner?.algorithm}</b>
+          <div className="card list facts">
+            <div className="item">
+              <span className="muted">Time mining</span>
+              <b>{lasted(run ? run.at - run.since : 0)}</b>
+            </div>
+            <div className="item">
+              <span className="muted">Blocks found</span>
+              <b>{blocksFound.toLocaleString()}</b>
+            </div>
+            <div className="item">
+              <span className="muted">Coins mined</span>
+              {worth(paid(blocksFound))}
+            </div>
+            <div className="item">
+              <span className="muted">Average hashrate</span>
+              <b>{unit(scaled(run ? run.sum / run.count : 0), "H/s")}</b>
+            </div>
+            <div className="item">
+              <span className="muted">Best hashrate</span>
+              <b>{unit(scaled(run?.best ?? 0), "H/s")}</b>
+            </div>
           </div>
-          <div className="item">
-            <span className="muted">Network hashrate</span>
-            <b>{networkRate !== null && unit(scaled(networkRate), "H/s")}</b>
+          <div className="card list facts">
+            {miner && miner.cards?.length > 0 && (
+              <div className="item">
+                <span className="muted">Mine with</span>
+                <select className="pick" aria-label="Mine with" value={miner.with} onChange={(event) => mineWith(event.target.value)}>
+                  <option value="fastest">Fastest</option>
+                  <option value="processor">Processor</option>
+                  {miner.cards.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {card ? (
+              <div className="item">
+                <span className="muted">Graphics card</span>
+                <b>{card}</b>
+              </div>
+            ) : (
+              <>
+                {miner?.processor !== "" && (
+                  <div className="item">
+                    <span className="muted">Processor</span>
+                    <b>{miner?.processor}</b>
+                  </div>
+                )}
+                <div className="item">
+                  <span className="muted">Threads</span>
+                  <b>{miner && `${miner.threads} of ${miner.of_threads}`}</b>
+                </div>
+              </>
+            )}
+            <div className="item">
+              <span className="muted">Algorithm</span>
+              <b>{miner?.algorithm}</b>
+            </div>
+            <div className="item">
+              <span className="muted">Block reward</span>
+              <b>{reward !== null && `${pretty(String(reward))} ${TICKER}`}</b>
+            </div>
+            <div className="item">
+              <span className="muted">Network hashrate</span>
+              <b>{networkRate !== null && unit(scaled(networkRate), "H/s")}</b>
+            </div>
+            <div className="item">
+              <span className="muted">Your share</span>
+              <b>{share > 0 && share < 0.01 ? "Under 0.01%" : `${share >= 99.95 || share === 0 ? share.toFixed(0) : share >= 9.995 ? share.toFixed(1) : share.toFixed(2)}%`}</b>
+            </div>
+            <div className="item">
+              <span className="muted">Difficulty</span>
+              <b>{difficulty !== null && unit(scaled(difficulty))}</b>
+            </div>
           </div>
-          <div className="item">
-            <span className="muted">Your share</span>
-            <b>{share > 0 && share < 0.01 ? "Under 0.01%" : `${share >= 99.95 || share === 0 ? share.toFixed(0) : share >= 9.995 ? share.toFixed(1) : share.toFixed(2)}%`}</b>
-          </div>
-          <div className="item">
-            <span className="muted">Difficulty</span>
-            <b>{difficulty !== null && unit(scaled(difficulty))}</b>
-          </div>
-        </div>
+        </>
       )}
     </div>
   );
@@ -1830,6 +3323,29 @@ type Update = {
   install: () => void;
   setAutomatic: (on: boolean) => void;
 };
+
+/**
+ * Tells the desktop app when a key or a button is pressed in its window, whatever the window shows.
+ * The app takes an update by itself when nobody is at the window.
+ */
+function useTouches() {
+  // At most once in ten seconds, however much is typed
+  useEffect(() => {
+    if (__WEB__) return;
+    let told = 0;
+    const touched = () => {
+      if (Date.now() - told < 10_000) return;
+      told = Date.now();
+      // A program from before it took updates by itself has no ear for this
+      api.touched().catch(() => undefined);
+    };
+    const kinds = ["pointerdown", "keydown", "wheel"] as const;
+    for (const kind of kinds) window.addEventListener(kind, touched, { capture: true, passive: true });
+    return () => {
+      for (const kind of kinds) window.removeEventListener(kind, touched, { capture: true });
+    };
+  }, []);
+}
 
 function useUpdate(): Update {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
@@ -1897,10 +3413,11 @@ function useUpdate(): Update {
     setStatus((now) => now && { ...now, automatic: on });
     api.setCheckUpdates(on).catch(() => setStatus((now) => now && { ...now, automatic: !on }));
   };
-  return { status, progress, installing, checking, said, failed, check, look, install, setAutomatic };
+  // Also one the app takes by itself shows as under way
+  return { status, progress, installing: installing || status?.installing === true, checking, said, failed, check, look, install, setAutomatic };
 }
 
-function Settings({ data, hasPassword, extras, update }: { data: Overview; hasPassword: boolean; extras: Extras; update: Update }) {
+function Settings({ data, hasPassword, extras, update, syncing }: { data: Overview; hasPassword: boolean; extras: Extras; update: Update; syncing: boolean }) {
   const [password, setPassword] = useState("");
   const [phrase, setPhrase] = useState("");
   const [error, setError] = useState("");
@@ -1918,7 +3435,7 @@ function Settings({ data, hasPassword, extras, update }: { data: Overview; hasPa
   useEffect(() => setAuto(data.auto_combine), [data.auto_combine]);
   const [combining, setCombining] = useState(false);
   const [combineError, setCombineError] = useState("");
-  // The wallet starts again on the other network; the switch goes back if it could not
+  // The switch goes back if the wallet could not go to the other network
   const [testNetwork, setTestNetwork] = useState(data.test_network === true);
   useEffect(() => setTestNetwork(data.test_network === true), [data.test_network]);
   const [networkError, setNetworkError] = useState("");
@@ -2069,9 +3586,9 @@ function Settings({ data, hasPassword, extras, update }: { data: Overview; hasPa
             </div>
             <div className="item switched">
               <div>
-                <div className="name">Check for updates automatically</div>
+                <div className="name">Update automatically</div>
               </div>
-              <Toggle on={update.status.automatic} onChange={update.setAutomatic} label="Check for updates automatically" />
+              <Toggle on={update.status.automatic} onChange={update.setAutomatic} label="Update automatically" />
             </div>
           </>
         )}
@@ -2079,7 +3596,7 @@ function Settings({ data, hasPassword, extras, update }: { data: Overview; hasPa
           <div className="item switched">
             <div>
               <Name
-                info={`A copy of Dahba for trying things out. Its coins are worth nothing, and it is started over now and then. Your wallet is the same on both networks, with a balance of its own on each. The ${__WEB__ ? "wallet" : "app"} starts again when you switch.`}
+                info={`A copy of Dahba for trying things out. Its coins are worth nothing, and it is started over now and then. Your wallet is the same on both networks, with a balance of its own on each.${__WEB__ ? " The wallet starts again when you switch." : ""}`}
               >
                 Testnet
               </Name>
@@ -2090,7 +3607,29 @@ function Settings({ data, hasPassword, extras, update }: { data: Overview; hasPa
         )}
         {extras.settings}
       </div>
-      <Bar active={combining || update.installing} progress={update.installing ? update.progress : undefined} />
+      {/* The node is the desktop app's; a browser has none to tell of */}
+      {!__WEB__ && (
+        <div className="card list facts">
+          <div className="item">
+            <span className="muted">Network</span>
+            <b>{data.network}</b>
+          </div>
+          <div className="item">
+            <span className="muted">Blocks</span>
+            <b>{data.blocks.toLocaleString()}</b>
+          </div>
+          <div className="item">
+            <span className="muted">Connected nodes</span>
+            <b>{data.peers}</b>
+          </div>
+          <div className="item">
+            <span className="muted">Wallet</span>
+            <b>{syncing ? "Syncing" : "Up to date"}</b>
+          </div>
+        </div>
+      )}
+      {/* An update shows its bar under its line in the sidebar, and only there */}
+      <Bar active={combining} />
       <p className="muted">Dahba {__APP_VERSION__}</p>
     </div>
   );
@@ -2098,8 +3637,62 @@ function Settings({ data, hasPassword, extras, update }: { data: Overview; hasPa
 
 function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPassword: boolean; extras: Extras }) {
   const [view, setView] = useState<View>("home");
+  // A place opens at its top, however far the one before it was scrolled
+  const content = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (content.current) content.current.scrollTop = 0;
+  }, [view]);
   const [action, setAction] = useState<Action | null>(null);
-  const [data, setData] = useState<Overview | null>(null);
+  // The balances as the wallet has read them off the chain
+  const [real, setData] = useState<Overview | null>(null);
+  const [tokens, setTokens] = useState<Tokens | null>(null);
+  const chain = useDollars(real?.network, real?.up_to_date ?? false, tokens);
+  // A swap that went out shows at once, until the wallet has read it off the chain
+  const [ahead, setAhead] = useState<Ahead | null>(null);
+  const heldNow = chain?.settled ? chain.token.held : null;
+  const held = useRef(heldNow);
+  held.current = heldNow;
+  const leads = ahead !== null && heldNow === ahead.heldBefore;
+  // However long a block takes to take it, the swap stays on screen: a slow network must not show
+  // the figures of before again. Only a swap that was not sent after all goes, found as a payment
+  // is (`useNotSent`): in no block a good while after it went out, and twice in a row not held
+  // by the node any more. Nothing was traded then, and the chain's figures are the true ones.
+  const [aheadIsOld, setAheadIsOld] = useState(false);
+  useEffect(() => {
+    setAheadIsOld(false);
+    if (!ahead) return;
+    // The chain's figures have it: the dollars held say so
+    if (!leads) return setAhead(null);
+    const timer = setTimeout(() => setAheadIsOld(true), Math.max(0, ahead.time + ASKED_AFTER - Date.now()));
+    return () => clearTimeout(timer);
+  }, [ahead, leads]);
+  const readUp = real?.up_to_date ?? false;
+  useEffect(() => {
+    if (!ahead || !aheadIsOld || !readUp) return;
+    let [alive, misses] = [true, 0];
+    const ask = () =>
+      void api
+        .waits(ahead.ids)
+        .then((waiting) => {
+          if (!alive) return;
+          misses = waiting.length > 0 ? 0 : misses + 1;
+          if (misses >= 2) setAhead(null);
+        })
+        .catch(() => undefined);
+    ask();
+    const timer = setInterval(ask, ASKS_EVERY);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [ahead, aheadIsOld, readUp]);
+  const swapped = (traded: Traded, cost: SwapQuote) => {
+    const [before, decimals] = [held.current, chain?.token.decimals];
+    if (before === null || decimals === undefined) return;
+    setAhead((was) => aheadOf(traded, cost, decimals, before, was));
+  };
+  const data = real && ahead && leads ? coinsAhead(real, ahead) : real;
+  const dollars = chain && ahead && leads ? dollarsAhead(chain, ahead) : chain;
   const [now, setNow] = useState(Date.now());
   // Mining goes on while other screens are looked at, so what is known about it is kept here
   const [mining, setMining] = useState<Mining | null>(null);
@@ -2110,16 +3703,52 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
   const [miner, setMiner] = useState<Miner | null>(null);
   const [stats, setStats] = useState<MiningStats | null>(null);
   const [rates, setRates] = useState<number[]>([]);
+  const [run, setRun] = useState<Run | null>(null);
   // A figure that arrives after the mining ended belongs to nothing
   const hashing = useRef(false);
+  // Mining that goes on in the app without this page having started it: the page is loaded anew
+  // under it when newer screens arrive. Its end has no answer here, so the app's word for it is
+  // waited for, and from an app that has no such word yet, its figures staying away.
+  const taken = useRef(false);
+  const quiet = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const endedAt = useRef(0);
+  const ended = () => {
+    clearTimeout(quiet.current);
+    taken.current = false;
+    hashing.current = false;
+    endedAt.current = Date.now();
+    setMining(null);
+  };
+  const takeOn = () => {
+    if (hashing.current) return;
+    taken.current = true;
+    hashing.current = true;
+    setMiningError("");
+    setStats(null);
+    setRates([]);
+    setRun(null);
+    setMining((now) => now ?? { done: 0, total: 0 });
+  };
+  // Figures come once a second while the app mines
+  const endsIfQuiet = (ms: number) => {
+    clearTimeout(quiet.current);
+    if (taken.current) quiet.current = setTimeout(ended, ms);
+  };
   // The wallet is a step behind for a moment with every new block; only falling behind for longer is said
   const syncing = useLasting(data !== null && !data.up_to_date, 1500);
   const reading = useReading(data, syncing);
   // How far a wallet that reads the chain is, and about how long the rest takes
   const part = syncing && data?.read_part != null && data.read_part < 1 ? data.read_part : null;
   const left = useLeft(syncing ? data?.read_part : null);
+  // The payments show already; the coins this wallet may have mined are still being looked for
+  const checking = !syncing && data?.checking_part != null && data.checking_part < 1 ? data.checking_part : null;
+  const checkingLeft = useLeft(checking);
+  useNotSent(data);
   const update = useUpdate();
   const history = useHistory();
+  const reward = useReward(!__WEB__ && view === "mining", now, data?.network);
+  // Which coin the Send and Receive windows are about: the wallet's own, until dollars are picked
+  const [dollar, setDollar] = useState(false);
 
   // The backend says when something changed; nothing is asked on a timer, except again after a failure
   useEffect(() => {
@@ -2127,12 +3756,16 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
     let retry: ReturnType<typeof setTimeout> | undefined;
     const refresh = () => {
       clearTimeout(retry);
-      // The balances and the list of transactions are read together and change on screen together
-      Promise.all([api.overview(), history.read()])
-        .then(([overview, putList]) => {
+      // The balances, the tokens and the list of transactions are read together and change on
+      // screen together. An app from before tokens has no answer for them: it has no dollars.
+      const told = api.tokens().catch(() => null);
+      Promise.all([api.overview(), history.read(), told])
+        .then(([overview, putList, tokens]) => {
           if (!alive) return;
           onWayOn(overview.network);
           setData(overview);
+          // What was read last stays where one reading fails
+          if (tokens) setTokens(tokens);
           setNow(Date.now());
           putList();
         })
@@ -2144,10 +3777,22 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
     const stops = [
       listen("wallet-changed", refresh),
       listen<Mining>("mining-progress", (event) => setMining((now) => now && event.payload)),
+      listen<number | null>("mining-ended", (event) => {
+        if (!taken.current) return;
+        if (event.payload !== null) setMined(event.payload);
+        ended();
+      }),
       listen<MiningStats>("mining-stats", (event) => {
-        if (!hashing.current) return;
+        // Right after an end it is a late figure; any later, the app is mining
+        if (!hashing.current && Date.now() - endedAt.current < LATE_FIGURES) return;
+        takeOn();
+        endsIfQuiet(QUIET_MEANS_ENDED);
         setStats(event.payload);
         setRates((now) => [...now, event.payload.hashrate].slice(-RATES_KEPT));
+        setRun((was) => {
+          const [at, rate] = [Date.now(), event.payload.hashrate];
+          return was ? { since: was.since, at, sum: was.sum + rate, count: was.count + 1, best: Math.max(was.best, rate) } : { since: at, at, sum: rate, count: 1, best: rate };
+        });
       }),
     ];
     // A change told before the listening began would be missed, so ask once more when it has
@@ -2155,6 +3800,7 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
     return () => {
       alive = false;
       clearTimeout(retry);
+      clearTimeout(quiet.current);
       for (const stop of stops) void stop.then((off) => off());
     };
   }, []);
@@ -2164,24 +3810,50 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
     setMining({ done: 0, total: blocks });
     setStats(null);
     setRates([]);
+    setRun(null);
     hashing.current = true;
     api
       .mine(blocks)
-      .then(setMined)
-      .catch((err) => setMiningError(message(err)))
-      .finally(() => {
-        hashing.current = false;
-        setMining(null);
+      .then((found) => {
+        setMined(found);
+        ended();
+      })
+      .catch((err) => {
+        ended();
+        // The app mines already, and this page did not know: now it does
+        if (message(err) === ALREADY_MINING) {
+          takeOn();
+          endsIfQuiet(QUIET_MEANS_ENDED);
+        } else setMiningError(message(err));
       });
+  };
+  // The pick shows at the press; what the app then says it mines with is what stays
+  const mineWith = (how: string) => {
+    setMiner((was) => was && { ...was, with: how });
+    const asked = () =>
+      api
+        .miner()
+        .then(setMiner)
+        .catch(() => undefined);
+    api.setMineWith(how).then(asked, asked);
   };
   // The node and the mining are the desktop app's. What mines is asked at the start, and again each
   // time the place with its figures is opened, since the network's figures move.
   useEffect(() => {
-    if (__WEB__ || (view !== "network" && miner !== null)) return;
+    if (__WEB__ || (view !== "mining" && miner !== null)) return;
     let alive = true;
     api
       .miner()
-      .then((told) => alive && setMiner(told))
+      .then((told) => {
+        if (!alive) return;
+        setMiner(told);
+        if (told.mining) {
+          takeOn();
+          endsIfQuiet(QUIET_MEANS_ENDED);
+        }
+        // The app started again for a newer version of itself while it mined: it mines on
+        else if (told.resumes && !hashing.current) mine(0);
+      })
       .catch(() => undefined);
     return () => {
       alive = false;
@@ -2189,25 +3861,36 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
     // Only a change of place asks again
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view]);
-  const stopMining = () => void api.stopMining().catch(() => undefined);
+  const stopMining = () =>
+    void api
+      .stopMining()
+      .then(() => endsIfQuiet(LATE_FIGURES))
+      .catch(() => undefined);
 
   const places: [View, string][] = [
     ["home", "Home"],
     ["transactions", "Transactions"],
-    ["network", "Network"],
+    ["mining", "Mining"],
     ["settings", "Settings"],
   ];
   // The node and the mining are the desktop app's; a browser has neither
-  const nav = places.filter(([id]) => !(__WEB__ && id === "network"));
-  const close = () => setAction(null);
+  const nav = places.filter(([id]) => !(__WEB__ && id === "mining"));
+  const close = () => {
+    setAction(null);
+    setDollar(false);
+  };
+  // A window is about dollars only once the wallet has said what it holds
+  const paying = dollars && dollars.settled ? dollars : null;
+  const coins = paying ? <CoinPick dollar={dollar} pick={setDollar} ticker={paying.token.ticker} /> : undefined;
 
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand">
+        {/* The mark and the name take the wallet home from any place */}
+        <button className="brand" aria-label="Home" onClick={() => setView("home")}>
           <img src={logo} alt="" />
-          <img className="wordmark" src={wordmark} alt="Dahba" />
-        </div>
+          <img className="wordmark" src={wordmark} alt="" />
+        </button>
         {extras.tools && <div className="tools">{extras.tools}</div>}
         {nav.map(([id, label]) => (
           <button key={id} className={`nav ${view === id ? "active" : ""}`} onClick={() => setView(id)}>
@@ -2228,12 +3911,17 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
         )}
         {data ? (
           <NetworkLine data={data}>
-            <span className={`dot ${syncing ? "busy" : ""}`} />
+            <span className={`dot ${syncing || checking !== null ? "busy" : ""}`} />
             {syncing ? (
               <span>
                 {data.test_network ? "Syncing testnet" : "Syncing"}
                 {part !== null && ` ${Math.floor(part * 100)}%`}
                 {left !== null && <span className="left">, {about(left)}</span>}
+              </span>
+            ) : checking !== null ? (
+              <span title="Counting your mined coins. The balance grows as they are found.">
+                Counting mined coins {Math.floor(checking * 100)}%
+                {checkingLeft !== null && <span className="left">, {about(checkingLeft)}</span>}
               </span>
             ) : (
               data.network
@@ -2248,13 +3936,14 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
             Lock
           </button>
         )}
+        <div className="version">Dahba {__APP_VERSION__}</div>
       </aside>
-      <main className="content">
+      <main className="content" ref={content}>
         {!data ? (
           // Before the wallet has answered, Home stands with bars where its figures will be
-          view === "home" && <Home data={NOTHING_YET} act={setAction} reading />
+          view === "home" && <Home data={NOTHING_YET} act={setAction} reading dollars={dollars} />
         ) : view === "home" ? (
-          <Home data={data} act={setAction} reading={reading} />
+          <Home data={data} act={setAction} reading={reading} dollars={dollars} />
         ) : view === "transactions" ? (
           <div className="page">
             <div className="title-row">
@@ -2265,20 +3954,63 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
               <TransactionList history={history} landed={data.activity} now={now} explore={onExplorer(data)} reading={reading} />
             </div>
           </div>
-        ) : view === "network" ? (
-          <Network data={data} mining={mining} mined={mined} syncing={syncing} error={miningError} miner={miner} stats={stats} rates={rates} mine={mine} stop={stopMining} />
+        ) : view === "mining" ? (
+          <Mining
+            data={data}
+            mining={mining}
+            mined={mined}
+            error={miningError}
+            miner={miner}
+            stats={stats}
+            rates={rates}
+            run={run}
+            reward={reward}
+            price={dollars?.price ?? null}
+            mineWith={mineWith}
+            mine={mine}
+            stop={stopMining}
+          />
         ) : (
-          <Settings data={data} hasPassword={hasPassword} extras={extras} update={update} />
+          <Settings data={data} hasPassword={hasPassword} extras={extras} update={update} syncing={syncing} />
         )}
       </main>
-      {data && action === "receive" && <Receive data={data} onClose={close} />}
-      {data && (action === "send" || action === "move") && <Pay key={action} data={data} own={action === "move"} onClose={close} />}
+      {data && action === "receive" && (paying && dollar ? <ReceiveDollars dollars={paying} coins={coins} onClose={close} /> : <Receive data={data} coins={coins} onClose={close} />)}
+      {data && action === "send" && paying && dollar && <PayDollars data={data} dollars={paying} coins={coins} onClose={close} />}
+      {data && (action === "move" || (action === "send" && !(paying && dollar))) && <Pay key={action} data={data} own={action === "move"} coins={action === "send" ? coins : undefined} onClose={close} />}
+      {data && paying && action === "swap" && <Swap data={data} dollars={paying} onSwapped={swapped} onClose={close} />}
+      {/* Pressed while the wallet still reads the chain: it says so, and nothing is traded on figures it does not have */}
+      {data && dollars && !paying && action === "swap" && (
+        <Dialog title="Swap" onClose={close}>
+          <div className="form">
+            <p className="note">Your wallet is still reading the chain. Swap opens when it is up to date.</p>
+            <Bar active />
+            <button className="btn primary wide big" onClick={close}>
+              Done
+            </button>
+          </div>
+        </Dialog>
+      )}
     </div>
   );
 }
 
+/**
+ * Whether a scrollbar takes room from what it scrolls, as on Windows. On a Mac and on a phone it
+ * lies over the page.
+ */
+function barsTakeRoom() {
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:absolute;top:-99px;width:50px;height:50px;overflow:scroll";
+  document.body.append(probe);
+  const takes = probe.offsetWidth > probe.clientWidth;
+  probe.remove();
+  return takes;
+}
+
 /** Which screen the wallet was on, for a shell that draws it while the wallet starts */
 const WAS = "dahba.was";
+/** The end of the address that opens a locked wallet at the steps under "Forgot password?" */
+const FORGOT = "#forgot";
 
 function was(): "locked" | "open" | null {
   try {
@@ -2291,6 +4023,7 @@ function was(): "locked" | "open" | null {
 
 export function App(extras: Extras) {
   const [state, setState] = useState<"loading" | "welcome" | "locked" | "open">("loading");
+  useTouches();
   // While the wallet starts, the screen it was last on stands already: its questions wait for the
   // wallet, and a wallet that turns out to be locked meanwhile shows the password box instead
   const [before] = useState(() => (extras.startsWhereItWas ? was() : null));
@@ -2305,12 +4038,36 @@ export function App(extras: Extras) {
     }
   }, [state]);
   const [hasPassword, setHasPassword] = useState(true);
+  // Whether a wallet can take the place of a locked one: a program before 0.2.25 cannot
+  const [replaces, setReplaces] = useState(false);
+  // The steps under "Forgot password?". The address says so too, for a screen that sends another there.
+  const [forgot, setForgot] = useState(() => location.hash === FORGOT);
+  useEffect(() => {
+    const heard = () => location.hash === FORGOT && setForgot(true);
+    addEventListener("hashchange", heard);
+    return () => removeEventListener("hashchange", heard);
+  }, []);
+  const remembered = useCallback(() => {
+    setForgot(false);
+    if (location.hash === FORGOT) history.replaceState(null, "", location.pathname + location.search);
+  }, []);
+  // A wallet that is open, or none at all, has no password to have forgotten
+  useEffect(() => {
+    if (state === "open" || state === "welcome") remembered();
+  }, [state, remembered]);
+  const forgetting = state === "locked" && forgot && replaces;
+
+  // Told to the style sheet, which then keeps the bar's room on every page (`html.bars`)
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle("bars", barsTakeRoom());
+  }, []);
 
   const check = useCallback(() => {
     api
       .status()
       .then((status) => {
         setHasPassword(status.has_password);
+        setReplaces(status.replaces === true);
         setState(status.unlocked ? "open" : status.has_wallet ? "locked" : "welcome");
       })
       .catch(() => setTimeout(check, 500));
@@ -2338,12 +4095,18 @@ export function App(extras: Extras) {
     <>
       <div className="titlebar" data-tauri-drag-region />
       {state === "welcome" && <Welcome onDone={check} />}
-      {shown === "locked" && <Unlock onDone={check} typeAtOnce={extras.typeAtOnce} />}
+      {shown === "locked" && !forgetting && (
+        <Unlock onDone={check} typeAtOnce={extras.typeAtOnce} onForgot={replaces && state === "locked" ? (extras.forgot ?? (() => setForgot(true))) : undefined} />
+      )}
+      {forgetting && <Welcome replacing onDone={check} onBack={remembered} />}
       {shown === "open" && <Wallet onLock={lock} hasPassword={hasPassword} extras={extras} />}
-      {/* Nothing known of this browser yet: the wallet's mark, never an empty page */}
-      {shown === null && extras.startsWhereItWas && (
+      {/* Nothing known of this wallet yet: its mark, and a bar once that lasts, never an empty page */}
+      {shown === null && (
         <div className="center">
-          <img className="starting" src={logo} alt="" />
+          <div className="starting">
+            <img src={logo} alt="" />
+            <Bar active />
+          </div>
         </div>
       )}
     </>

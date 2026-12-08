@@ -281,6 +281,9 @@ impl RpcApi for GrpcClient {
     route!(get_virtual_chain_from_block_v2_call, GetVirtualChainFromBlockV2);
     route!(get_seq_commit_lane_proof_call, GetSeqCommitLaneProof);
     route!(get_shielded_frontier_call, GetShieldedFrontier);
+    route!(get_wallet_chain_call, GetWalletChain);
+    route!(get_wallet_skip_call, GetWalletSkip);
+    route!(wallet_place_call, WalletPlace);
 
     // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     // Notification API

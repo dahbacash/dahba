@@ -115,7 +115,7 @@ try {
   execFileSync("pnpm", ["ext:build"], { cwd: app, stdio: "inherit", env: { ...process.env, ...NODES, DAHBA_EXT_OUT: extension } });
   const talksTo = /connect-src ([^;]*)/.exec(JSON.parse(readFileSync(path.join(extension, "manifest.json"), "utf8")).content_security_policy.extension_pages)?.[1];
   log("its pages may talk to:", talksTo);
-  if (talksTo !== `'self' ${NODES.VITE_DAHBA_NODE} ${NODES.VITE_DAHBA_TEST_NODE}`) throw new Error("the manifest does not name the two nodes and nothing else");
+  if (talksTo !== `'self' ${NODES.VITE_DAHBA_NODE} ${NODES.VITE_DAHBA_TEST_NODE} https://dex.dahba.cash`) throw new Error("the manifest does not name the two nodes and the desk, and nothing else");
 
   const out = openSync(path.join(dir, "node.log"), "a");
   node = spawn(

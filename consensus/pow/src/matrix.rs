@@ -63,6 +63,11 @@ impl Matrix {
         unsafe { std::mem::transmute(out) }
     }
 
+    /// The matrix as it is: what a graphics card is handed to do the same step with
+    pub fn rows(&self) -> &[[u16; 64]; 64] {
+        &self.0
+    }
+
     pub fn compute_rank(&self) -> usize {
         const EPS: f64 = 1e-9;
         let mut mat_float = self.convert_to_float();

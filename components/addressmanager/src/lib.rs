@@ -17,6 +17,7 @@ use kaspa_consensus_core::config::Config;
 use kaspa_core::{debug, info, task::tick::TickService, time::unix_now, warn};
 use kaspa_database::prelude::{CachePolicy, DB, StoreResultExt};
 use kaspa_utils::networking::IpAddress;
+use kaspa_utils::onion::{self, OnionKey};
 use local_ip_address::list_afinet_netifas;
 use parking_lot::Mutex;
 use stores::banned_address_store::{BannedAddressesStore, BannedAddressesStoreReader, ConnectionBanTimestamp, DbBannedAddressesStore};
@@ -25,6 +26,8 @@ use thiserror::Error;
 pub use stores::NetAddress;
 
 const MAX_ADDRESSES: usize = 4096;
+/// How many of them may be peers that are Tor onion services
+const MAX_ONION_ADDRESSES: usize = 1024;
 const MAX_CONNECTION_FAILED_COUNT: u64 = 3;
 
 const UPNP_DEADLINE_SEC: u64 = 2 * 60;
@@ -66,6 +69,7 @@ impl AddressManager {
             local_net_addresses: Vec::new(),
             config,
         };
+        instance.address_store.recall_onion_keys();
 
         let extender = instance.init_local_addresses(tick_service);
 
@@ -257,9 +261,40 @@ impl AddressManager {
         }
     }
 
+    /// A peer that is reached as a Tor onion service, by its key and the port it answers on. It
+    /// is kept like any address, under the address that stands in for it.
+    pub fn add_onion_address(&mut self, key: OnionKey, port: u16) {
+        // This node's own service is not a peer of it
+        if onion::own().is_some_and(|(own, _)| own == key) {
+            return;
+        }
+        let stand_in = key.stand_in();
+        let address = NetAddress::new(stand_in, port);
+        if self.address_store.has(address) {
+            return;
+        }
+        // Keys cost nothing to make up, so they get a part of the book and no more. When that is
+        // full, one this node never reached makes room: a node on the open internet reaches none,
+        // and its peers tell it theirs again each time they connect.
+        let onions: Vec<NetAddress> = self.address_store.iterate_addresses().filter(|kept| onion::is_stand_in(kept.ip.0)).collect();
+        if onions.len() >= MAX_ONION_ADDRESSES {
+            let unreached: Vec<NetAddress> =
+                onions.into_iter().filter(|kept| self.address_store.get(*kept).connection_failed_count > 0).collect();
+            use rand::seq::SliceRandom;
+            let Some(leaves) = unreached.choose(&mut rand::thread_rng()) else { return };
+            self.address_store.remove(*leaves);
+        }
+        self.address_store.set_onion(key, address);
+    }
+
     pub fn add_address(&mut self, address: NetAddress) {
         if address.ip.is_loopback() || address.ip.is_unspecified() {
             debug!("[Address manager] skipping local address {}", address.ip);
+            return;
+        }
+
+        // An address in the range onion peers stand in under is nobody's without the peer's key
+        if onion::is_stand_in(address.ip.0) && onion::key_of(address.ip.0).is_none() {
             return;
         }
 
@@ -349,6 +384,7 @@ mod address_store_with_cache {
     use itertools::Itertools;
     use kaspa_database::prelude::{CachePolicy, DB};
     use kaspa_utils::networking::PrefixBucket;
+    use kaspa_utils::onion::{self, OnionKey};
     use rand::{
         distributions::{WeightedError, WeightedIndex},
         prelude::Distribution,
@@ -359,24 +395,56 @@ mod address_store_with_cache {
         stores::{
             AddressKey,
             address_store::{AddressesStore, DbAddressesStore, Entry},
+            onion_key_store::DbOnionKeysStore,
         },
     };
 
     pub struct Store {
         db_store: DbAddressesStore,
         addresses: HashMap<AddressKey, Entry>,
+        /// The keys of the peers reached as Tor onion services, as kept on disk
+        /// (`kaspa_utils::onion` has them while the node runs)
+        onion_keys: DbOnionKeysStore,
     }
 
     impl Store {
         fn new(db: Arc<DB>) -> Self {
             // We manage the cache ourselves on this level, so we disable the inner builtin cache
-            let db_store = DbAddressesStore::new(db, CachePolicy::Empty);
+            let db_store = DbAddressesStore::new(db.clone(), CachePolicy::Empty);
             let mut addresses = HashMap::new();
             for (key, entry) in db_store.iterator().map(|res| res.unwrap()) {
                 addresses.insert(key, entry);
             }
 
-            Self { db_store, addresses }
+            Self { db_store, addresses, onion_keys: DbOnionKeysStore::new(db, CachePolicy::Count(MAX_ADDRESSES)) }
+        }
+
+        /// The keys kept on disk are taken up again, each for the address that stands in for its
+        /// peer. A key whose address is no longer kept is let go of.
+        pub fn recall_onion_keys(&mut self) {
+            let kept: HashSet<IpAddr> = self.addresses.values().map(|entry| entry.address.ip.0).collect();
+            for key in self.onion_keys.keys() {
+                let stand_in = key.stand_in().0;
+                if !kept.contains(&stand_in) || onion::remember(key).is_none() {
+                    self.let_go_of_key(stand_in);
+                }
+            }
+        }
+
+        /// Keeps a peer that is a Tor onion service: its key, and the address that stands in for it
+        pub fn set_onion(&mut self, key: OnionKey, address: NetAddress) {
+            if onion::remember(key).is_none() {
+                return;
+            }
+            let _ = self.onion_keys.set(key);
+            self.set(address, 1);
+        }
+
+        fn let_go_of_key(&mut self, stand_in: IpAddr) {
+            onion::forget(stand_in);
+            if let IpAddr::V6(stand_in) = stand_in {
+                let _ = self.onion_keys.remove(stand_in);
+            }
         }
 
         pub fn has(&mut self, address: NetAddress) -> bool {
@@ -410,8 +478,14 @@ mod address_store_with_cache {
         }
 
         fn remove_by_key(&mut self, key: AddressKey) {
-            self.addresses.remove(&key);
-            self.db_store.remove(key).unwrap()
+            let removed = self.addresses.remove(&key);
+            self.db_store.remove(key).unwrap();
+            // The key of an onion peer goes with the last address it is kept under
+            if let Some(ip) = removed.map(|entry| entry.address.ip.0).filter(|ip| onion::is_stand_in(*ip)) {
+                if !self.addresses.values().any(|entry| entry.address.ip.0 == ip) {
+                    self.let_go_of_key(ip);
+                }
+            }
         }
 
         pub fn iterate_addresses(&self) -> impl Iterator<Item = NetAddress> + '_ {
@@ -544,6 +618,65 @@ mod address_store_with_cache {
         use kaspa_utils::networking::IpAddress;
         use rv::{dist::Uniform, misc::ks_test as one_way_ks_test, traits::Cdf};
         use std::net::{IpAddr, Ipv6Addr};
+
+        /// A peer that is a Tor onion service is kept by its key: under the address that stands
+        /// in for it, over a restart, and until its address is let go of
+        #[test]
+        fn an_onion_peer_is_kept_by_its_key() {
+            use kaspa_utils::onion::{self, OnionKey};
+            // The database is let go of before the folder it is in
+            let (_folder, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+            let config = Arc::new(Config::new(SIMNET_PARAMS));
+            let key = OnionKey([0x61; 32]);
+            let address = NetAddress::new(key.stand_in(), 26111);
+            {
+                let (am, _) = AddressManager::new(config.clone(), db.clone(), Arc::new(TickService::default()));
+                let mut am = am.lock();
+                // Without its key the address is nobody's
+                am.add_address(address);
+                assert_eq!(am.iterate_addresses().count(), 0);
+                am.add_onion_address(key, 26111);
+                am.add_onion_address(key, 26111);
+                assert_eq!(am.iterate_addresses().collect_vec(), vec![address]);
+                assert_eq!(onion::key_of(address.ip.0), Some(key));
+            }
+            // A node that starts again has the key from its disk
+            onion::forget(address.ip.0);
+            assert_eq!(onion::key_of(address.ip.0), None);
+            let (am, _) = AddressManager::new(config, db, Arc::new(TickService::default()));
+            let mut am = am.lock();
+            assert_eq!(onion::key_of(address.ip.0), Some(key));
+            assert_eq!(am.iterate_addresses().collect_vec(), vec![address]);
+            // A peer that cannot be reached goes, and its key with it
+            for _ in 0..MAX_CONNECTION_FAILED_COUNT {
+                am.mark_connection_failure(address);
+            }
+            assert_eq!(am.iterate_addresses().count(), 0);
+            assert_eq!(onion::key_of(address.ip.0), None);
+        }
+
+        /// Made-up keys do not fill the book: onion peers get a part of it, and when that is full
+        /// one that was never reached makes room, while one that was reached stays
+        #[test]
+        fn onion_peers_get_a_part_of_the_book() {
+            use kaspa_utils::onion::OnionKey;
+            let db = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+            let (am, _) = AddressManager::new(Arc::new(Config::new(SIMNET_PARAMS)), db.1, Arc::new(TickService::default()));
+            let mut am = am.lock();
+            let key = |n: usize| {
+                let mut bytes = [0x62u8; 32];
+                bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                OnionKey(bytes)
+            };
+            am.add_onion_address(key(0), 26111);
+            let reached = NetAddress::new(key(0).stand_in(), 26111);
+            am.mark_connection_success(reached);
+            for n in 1..crate::MAX_ONION_ADDRESSES + 40 {
+                am.add_onion_address(key(n), 26111);
+            }
+            assert_eq!(am.iterate_addresses().count(), crate::MAX_ONION_ADDRESSES);
+            assert!(am.iterate_addresses().contains(&reached));
+        }
 
         #[test]
         fn test_weighted_iterator() {

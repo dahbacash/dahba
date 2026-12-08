@@ -180,6 +180,10 @@ pub fn spawn_internal_cpu_miner(
             if shutdown_flag_submit.load(Ordering::Acquire) {
                 break;
             }
+            // No more than twenty blocks a second from one bridge (block_pace.rs)
+            let Some(turn) = crate::block_pace::take() else {
+                continue;
+            };
             metrics_submit.blocks_submitted.fetch_add(1, Ordering::Relaxed);
 
             // Capture details for dashboard before moving the block into submit_block.
@@ -221,10 +225,12 @@ pub fn spawn_internal_cpu_miner(
                             );
                         });
                     } else {
+                        crate::block_pace::give_back(turn);
                         tracing::warn!("[InternalMiner] block rejected by node: {:?}", response.report);
                     }
                 }
                 Err(e) => {
+                    crate::block_pace::give_back(turn);
                     tracing::warn!("[InternalMiner] submit_block failed: {e}");
                 }
             }
