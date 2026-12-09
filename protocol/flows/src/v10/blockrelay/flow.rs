@@ -16,7 +16,44 @@ use kaspa_p2p_lib::{
     pb::{InvRelayBlockMessage, RequestBlockLocatorMessage, RequestRelayBlocksMessage, kaspad_message::Payload},
 };
 use kaspa_utils::channel::{JobSender, JobTrySendError as TrySendError};
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+};
+
+/// The most blocks one link fetches one at a time on the way down from a block whose parents are
+/// missing here, counting those fetched and those known to be still missing. A wider gap is
+/// fetched in bulk from the same peer (`fetches_the_gap_in_bulk`).
+///
+/// One at a time, a block costs one question and one answer, and the link looks at nothing else
+/// until the last missing parent is in: what it is told of new blocks meanwhile is dropped. That
+/// suits the block or two a node misses now and then. A node that was stopped for some seconds
+/// misses hundreds, and on a slow link they come slower than new ones are made: the gap never
+/// closes, the node hears of no new block and starts no fetching of the chain either
+const ONE_AT_A_TIME_AT_MOST: usize = 32;
+
+/// Whether a gap is fetched in bulk and no longer one block at a time: `fetched` blocks have come
+/// for it one at a time and `missing` more are known to be missing
+fn fetches_the_gap_in_bulk(fetched: usize, missing: usize) -> bool {
+    fetched.saturating_add(missing) > ONE_AT_A_TIME_AT_MOST
+}
+
+/// What one link is fetching one block at a time
+#[derive(Default)]
+struct Gap {
+    /// How many blocks have come for it
+    fetched: usize,
+    /// The block with the most work among those whose missing parents are being fetched
+    newest: Option<Block>,
+}
+
+impl Gap {
+    fn is_above(&mut self, block: Block) {
+        if self.newest.as_ref().is_none_or(|newest| block.header.blue_work > newest.header.blue_work) {
+            self.newest = Some(block);
+        }
+    }
+}
 
 /// Whether the chain under a relayed block is fetched from the peer that sent it, when the block
 /// cannot be joined to what this node has parent by parent: when the block stands for more work
@@ -53,20 +90,39 @@ pub struct RelayInvMessage {
 pub struct TwoWayIncomingRoute {
     incoming_route: SharedIncomingRoute,
     indirect_invs: VecDeque<RelayInvMessage>,
+    /// The hashes in `indirect_invs`. A missing block is named by each of its children, and again
+    /// each time one of those is told of: it waits here once
+    waiting: HashSet<Hash>,
 }
 
 impl TwoWayIncomingRoute {
     pub fn new(incoming_route: SharedIncomingRoute) -> Self {
-        Self { incoming_route, indirect_invs: VecDeque::new() }
+        Self { incoming_route, indirect_invs: VecDeque::new(), waiting: HashSet::new() }
     }
 
     pub fn enqueue_indirect_invs<I: IntoIterator<Item = Hash>>(&mut self, iter: I, known_within_range: bool) {
         // All indirect invs are orphan roots; not all are known to be within orphan resolution range
-        self.indirect_invs.extend(iter.into_iter().map(|h| RelayInvMessage { hash: h, is_orphan_root: true, known_within_range }))
+        for hash in iter {
+            if self.waiting.insert(hash) {
+                self.indirect_invs.push_back(RelayInvMessage { hash, is_orphan_root: true, known_within_range });
+            }
+        }
+    }
+
+    /// How many missing blocks wait to be asked for
+    pub fn missing(&self) -> usize {
+        self.indirect_invs.len()
+    }
+
+    /// Lets go of the missing blocks that wait to be asked for
+    pub fn forget_missing(&mut self) {
+        self.indirect_invs.clear();
+        self.waiting.clear();
     }
 
     pub async fn dequeue(&mut self) -> Result<RelayInvMessage, ProtocolError> {
         if let Some(inv) = self.indirect_invs.pop_front() {
+            self.waiting.remove(&inv.hash);
             Ok(inv)
         } else {
             let msg = dequeue!(self.incoming_route, Payload::InvRelayBlock)?;
@@ -85,6 +141,8 @@ pub struct HandleRelayInvsFlow {
     msg_route: IncomingRoute,
     /// A channel sender for sending blocks to be handled by the IBD flow (of this peer)
     ibd_sender: JobSender<Block>,
+    /// What this link is fetching one block at a time
+    gap: Gap,
 }
 
 #[async_trait::async_trait]
@@ -106,7 +164,7 @@ impl HandleRelayInvsFlow {
         msg_route: IncomingRoute,
         ibd_sender: JobSender<Block>,
     ) -> Self {
-        Self { ctx, router, invs_route: TwoWayIncomingRoute::new(invs_route), msg_route, ibd_sender }
+        Self { ctx, router, invs_route: TwoWayIncomingRoute::new(invs_route), msg_route, ibd_sender, gap: Gap::default() }
     }
 
     async fn start_impl(&mut self) -> Result<(), ProtocolError> {
@@ -114,6 +172,13 @@ impl HandleRelayInvsFlow {
             // Loop over incoming block inv messages
             let inv = self.invs_route.dequeue().await?;
             let session = self.ctx.consensus().unguarded_session();
+            if !inv.is_orphan_root {
+                // No missing block was waiting: whatever was fetched one at a time is in
+                self.gap = Gap::default();
+            } else if fetches_the_gap_in_bulk(self.gap.fetched, self.invs_route.missing().saturating_add(1)) {
+                self.fetch_the_gap_in_bulk(&session).await?;
+                continue;
+            }
             let is_ibd_in_transitional_state = session.async_is_consensus_in_transitional_ibd_state().await;
 
             match session.async_get_block_status(inv.hash).await {
@@ -134,6 +199,9 @@ impl HandleRelayInvsFlow {
                 OrphanOutput::NoRoots(_) => continue, // Existing orphan w/o missing roots
                 OrphanOutput::Roots(roots) => {
                     // Known orphan with roots to enqueue
+                    if let Some(orphan) = self.ctx.orphan(inv.hash).await {
+                        self.gap.is_above(orphan);
+                    }
                     self.enqueue_orphan_roots(inv.hash, roots, inv.known_within_range);
                     continue;
                 }
@@ -152,6 +220,9 @@ impl HandleRelayInvsFlow {
                 continue;
             };
             request_scope.report_obtained();
+            if inv.is_orphan_root {
+                self.gap.fetched = self.gap.fetched.saturating_add(1);
+            }
 
             if block.is_header_only() {
                 return Err(ProtocolError::OtherOwned(format!("sent header of {} where expected block with body", block.hash())));
@@ -305,6 +376,7 @@ impl HandleRelayInvsFlow {
 
         if should_orphan {
             let hash = block.hash();
+            let orphan = block.clone();
             match self.ctx.add_orphan(consensus, block).await {
                 // There is a sync gap between consensus and the orphan pool, meaning that consensus might have indicated
                 // that this block is orphan, but by the time it got to the orphan pool we discovered it no longer has missing roots.
@@ -317,32 +389,40 @@ impl HandleRelayInvsFlow {
                 }
                 Some(OrphanOutput::Roots(roots)) => {
                     self.ctx.log_block_event(BlockLogEvent::Orphaned(hash, roots.len()));
+                    self.gap.is_above(orphan);
                     self.enqueue_orphan_roots(hash, roots, known_within_range)
                 }
                 None | Some(OrphanOutput::Unknown) => {}
             }
         } else {
-            let sink = consensus.async_get_sink().await;
-            let own_newest = consensus.async_get_header(sink).await.map(|header| header.blue_work);
-            // A fixed point this node does not have, or has beside its chain, says that the node
-            // is not on the network's chain
-            let on_the_fixed_chain = match self.ctx.config.fixed_point.block() {
-                Some(fixed) => consensus.async_is_chain_ancestor_of(fixed, sink).await.unwrap_or(false),
-                None => true,
-            };
-            match own_newest {
-                Ok(own_newest) if !fetches_the_chain_under(block.header.blue_work, own_newest, on_the_fixed_chain) => {
-                    debug!(
-                        "Relay block {} is not joined to what is here and stands for no more work than this node's newest block ({} <= {}): left aside",
-                        block.hash(),
-                        block.header.blue_work,
-                        own_newest
-                    );
-                }
-                _ => self.try_trigger_ibd(block)?,
-            }
+            self.fetch_the_chain_under(consensus, block).await?;
         }
         Ok(None)
+    }
+
+    /// Has the chain under a block that cannot be joined to what is here fetched in bulk from
+    /// this peer, when it is one to fetch (`fetches_the_chain_under`)
+    async fn fetch_the_chain_under(&self, consensus: &ConsensusProxy, block: Block) -> Result<(), ProtocolError> {
+        let sink = consensus.async_get_sink().await;
+        let own_newest = consensus.async_get_header(sink).await.map(|header| header.blue_work);
+        // A fixed point this node does not have, or has beside its chain, says that the node
+        // is not on the network's chain
+        let on_the_fixed_chain = match self.ctx.config.fixed_point.block() {
+            Some(fixed) => consensus.async_is_chain_ancestor_of(fixed, sink).await.unwrap_or(false),
+            None => true,
+        };
+        match own_newest {
+            Ok(own_newest) if !fetches_the_chain_under(block.header.blue_work, own_newest, on_the_fixed_chain) => {
+                debug!(
+                    "Relay block {} is not joined to what is here and stands for no more work than this node's newest block ({} <= {}): left aside",
+                    block.hash(),
+                    block.header.blue_work,
+                    own_newest
+                );
+                Ok(())
+            }
+            _ => self.try_trigger_ibd(block),
+        }
     }
 
     /// Applies an heuristic to check whether we should store the orphan block in the orphan pool for IBD considerations.
@@ -403,6 +483,24 @@ impl HandleRelayInvsFlow {
         Ok(false)
     }
 
+    /// Stops fetching a gap one block at a time and has the chain under its newest block fetched in
+    /// bulk from this peer, as for a block that could not be joined at all. What came one at a
+    /// time waits in the orphan pool and is joined when the bulk is in
+    async fn fetch_the_gap_in_bulk(&mut self, consensus: &ConsensusProxy) -> Result<(), ProtocolError> {
+        let gap = std::mem::take(&mut self.gap);
+        let missing = self.invs_route.missing().saturating_add(1);
+        self.invs_route.forget_missing();
+        let Some(newest) = gap.newest else { return Ok(()) };
+        debug!(
+            "{} blocks came one at a time from {} and {} more are missing under block {}: no longer fetched one at a time",
+            gap.fetched,
+            self.router,
+            missing,
+            newest.hash()
+        );
+        self.fetch_the_chain_under(consensus, newest).await
+    }
+
     // Send the block to IBD flow via the dedicated job channel. If the channel has a pending job, we prefer
     // the block with higher blue work, since it is usually more recent
     fn try_trigger_ibd(&self, block: Block) -> Result<(), ProtocolError> {
@@ -430,5 +528,49 @@ mod tests {
         assert!(!fetches_the_chain_under(more, more, true));
         // A node that went on alone, with more work than the network's chain, comes over to it
         assert!(fetches_the_chain_under(less, more, false) && fetches_the_chain_under(more, more, false));
+    }
+
+    #[test]
+    fn a_wide_gap_is_fetched_in_bulk() {
+        // The block or two a node misses now and then come one at a time
+        assert!(!fetches_the_gap_in_bulk(0, 1) && !fetches_the_gap_in_bulk(3, 16));
+        assert!(!fetches_the_gap_in_bulk(ONE_AT_A_TIME_AT_MOST.saturating_sub(1), 1));
+        // A gap that is wide: many blocks known to be missing at once
+        assert!(fetches_the_gap_in_bulk(0, ONE_AT_A_TIME_AT_MOST.saturating_add(1)));
+        // A gap that is deep: never many missing at once, and no end to them
+        assert!(fetches_the_gap_in_bulk(ONE_AT_A_TIME_AT_MOST, 1));
+        assert!(fetches_the_gap_in_bulk(usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn a_missing_block_waits_once_and_the_newest_block_above_a_gap_is_kept() {
+        let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+        let mut route = TwoWayIncomingRoute::new(SharedIncomingRoute::new(IncomingRoute::new(receiver)));
+        let (a, b, c): (Hash, Hash, Hash) = (1.into(), 2.into(), 3.into());
+        route.enqueue_indirect_invs([a, b], true);
+        // Named again by another child, and by the same child told of again
+        route.enqueue_indirect_invs([b, c, a], true);
+        route.enqueue_indirect_invs([a, b, c], true);
+        assert_eq!(route.missing(), 3);
+        // Once asked for, a block may wait again: it is asked for again if it did not come
+        let first = futures::executor::block_on(route.dequeue()).unwrap();
+        assert!(first.hash == a && first.is_orphan_root);
+        route.enqueue_indirect_invs([a], true);
+        assert_eq!(route.missing(), 3);
+        route.forget_missing();
+        assert_eq!(route.missing(), 0);
+        route.enqueue_indirect_invs([a], true);
+        assert_eq!(route.missing(), 1);
+
+        let block = |work: u64| {
+            let mut header = kaspa_consensus_core::header::Header::from_precomputed_hash(work.into(), vec![]);
+            header.blue_work = BlueWorkType::from_u64(work);
+            Block::from_header(header)
+        };
+        let mut gap = Gap::default();
+        gap.is_above(block(5));
+        gap.is_above(block(9));
+        gap.is_above(block(7));
+        assert_eq!(gap.newest.unwrap().header.blue_work, BlueWorkType::from_u64(9));
     }
 }

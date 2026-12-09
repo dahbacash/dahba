@@ -1639,3 +1639,89 @@ async fn a_longer_chain_mined_in_private_is_not_followed() {
     other.shutdown();
     ender.shutdown();
 }
+
+/// A node that was away for some seconds of blocks fetches them in bulk when it is back, and not
+/// one block at a time (see `ONE_AT_A_TIME_AT_MOST` in the block relay): one at a time they come
+/// slower than new ones are made when the link is slow, and the node never gets back in step.
+///
+/// The gap here is one the relay takes for near, 200 blocks under a chain of 500: with no limit to
+/// it, every one of them would come by itself.
+///
+/// `cargo test --release --package kaspa-testing-integration --lib -- daemon_integration_tests::a_node_back_after_some_seconds_fetches_the_gap_in_bulk`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_back_after_some_seconds_fetches_the_gap_in_bulk() {
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("INFO");
+
+    let args = Args { simnet: true, unsafe_rpc: true, enable_unsynced_mining: true, disable_upnp: true, ..Default::default() };
+    let total_fd_limit = 10;
+    let address = Address::new(SIMNET_PARAMS.net.into(), kaspa_addresses::Version::PubKey, &[0; 32]);
+
+    async fn wait_until_sink(client: &GrpcClient, sink: Hash, otherwise: &'static str) {
+        let client = client.clone();
+        wait_for(100, 600, move || {
+            let client = client.clone();
+            Box::pin(async move { client.get_block_dag_info().await.unwrap().sink == sink })
+        }, otherwise)
+        .await;
+    }
+    async fn mine(client: &GrpcClient, address: &Address, blocks: usize) -> Hash {
+        let mut last = Hash::default();
+        for _ in 0..blocks {
+            let template = client.get_block_template(address.clone(), vec![]).await.unwrap();
+            last = Header::try_from(&template.block.header).unwrap().hash;
+            client.submit_block(template.block, false).await.unwrap();
+        }
+        wait_until_sink(client, last, "the miner's own node did not get to its last block").await;
+        last
+    }
+    let connect = |from: &GrpcClient, to: &Daemon| {
+        let (from, address) = (from.clone(), format!("127.0.0.1:{}", to.p2p_port));
+        async move { from.add_peer(address.as_str().try_into().unwrap(), false).await.unwrap() }
+    };
+
+    let mut miner = Daemon::new_random_with_args(args.clone(), total_fd_limit);
+    let miner_client = miner.start().await;
+    let node_dir = tempfile::tempdir().unwrap();
+    let mut node = Daemon::new_in_dir(args.clone(), node_dir.path(), total_fd_limit);
+    let node_client = node.start().await;
+    connect(&node_client, &miner).await;
+    let tip = mine(&miner_client, &address, 300).await;
+    wait_until_sink(&node_client, tip, "the node did not get the chain").await;
+
+    // The node is away, and the chain goes on
+    node_client.disconnect().await.unwrap();
+    node.shutdown();
+    let tip = mine(&miner_client, &address, 200).await;
+
+    // It is back. Somebody looks all the while whether it fetches in bulk from its peer
+    let mut node = Daemon::new_in_dir(args.clone(), node_dir.path(), total_fd_limit);
+    let node_client = node.start().await;
+    let in_bulk = {
+        let node_client = node_client.clone();
+        tokio::spawn(async move {
+            loop {
+                if node_client.get_connected_peer_info().await.is_ok_and(|told| told.peer_info.iter().any(|peer| peer.is_ibd_peer)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
+    connect(&node_client, &miner).await;
+    wait_until_sink(&node_client, tip, "the node did not get what it had missed").await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), in_bulk).await.is_ok(),
+        "the 200 blocks the node had missed came one at a time"
+    );
+
+    // And it is in step: the next block comes as it is made
+    let tip = mine(&miner_client, &address, 1).await;
+    wait_until_sink(&node_client, tip, "the node did not follow the next block").await;
+
+    for client in [node_client, miner_client] {
+        client.disconnect().await.unwrap();
+    }
+    node.shutdown();
+    miner.shutdown();
+}

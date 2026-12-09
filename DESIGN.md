@@ -942,6 +942,21 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   miner's own node fetches whatever it is sent: its branch may stand for more
   work than the network's chain, and it is not on the chain of the fixed
   point, which is how it is told apart.
+- **A gap of more than a few blocks is fetched in bulk.** A block whose
+  parents a node lacks, but which stands near what the node has, has its
+  missing parents fetched one at a time from the peer that sent it. Each costs
+  one question and one answer, and the link looks at nothing else until the
+  last one is in: what it is told of new blocks meanwhile is dropped. That
+  suits the block or two a node misses now and then. A node that was stopped
+  for some seconds misses hundreds, and on a slow link they come slower than
+  new ones are made, so the gap never closed, the node heard of no new block
+  and started no fetching of the chain either. So one link fetches at most
+  `ONE_AT_A_TIME_AT_MOST` blocks that way, counting those known to be still
+  missing, and then has the chain under the newest of the blocks fetched in
+  bulk, as for a block that could not be joined at all
+  (`fetch_the_gap_in_bulk` in the block relay). A missing block also waits
+  once in a link's queue however many blocks name it a parent. The test is
+  `a_node_back_after_some_seconds_fetches_the_gap_in_bulk`.
 - **No miner makes more than twenty blocks a second by itself** (`OWN_BLOCKS_APART`):
   the app waits out a twentieth of a second between two blocks of its own. The
   difficulty follows the miners over most of an hour, so a miner far faster

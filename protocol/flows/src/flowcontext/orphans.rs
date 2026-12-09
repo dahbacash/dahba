@@ -134,6 +134,11 @@ impl OrphanBlocksPool {
         self.orphans.contains_key(&hash)
     }
 
+    /// The block of this hash, when it is in the orphan pool
+    pub fn orphan(&self, hash: Hash) -> Option<Block> {
+        self.orphans.get(&hash).map(|orphan| orphan.block.clone())
+    }
+
     /// Returns the orphan roots of the provided orphan. Orphan roots are ancestors of this orphan which are
     /// not in the orphan pool AND do not exist consensus-wise or are header-only. Given an orphan relayed by
     /// a peer, these blocks should be the next-in-line to be requested from that peer.
