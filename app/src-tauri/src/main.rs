@@ -1937,7 +1937,7 @@ impl App {
             let address = self.server_address.as_ref()?;
             let server = {
                 let mut held = self.server.lock().await;
-                if held.is_none() {
+                if server::Server::standing(&mut held).is_none() {
                     *held = server::Server::connect(address, self.network).await.ok().map(Arc::new);
                 }
                 held.clone()?
@@ -3418,7 +3418,7 @@ impl App {
     async fn mining_server(&self) -> Option<Arc<server::Server>> {
         let address = self.server_address.as_ref()?;
         let mut held = self.server.lock().await;
-        if held.is_none() {
+        if server::Server::standing(&mut held).is_none() {
             match server::Server::connect(address, self.network).await {
                 Ok(server) => {
                     info!("Mining through the network's node while this one fetches the chain");
@@ -3447,7 +3447,7 @@ impl App {
         tokio::spawn(async move {
             let server = {
                 let mut held = held.lock().await;
-                if held.is_none() {
+                if server::Server::standing(&mut held).is_none() {
                     *held = server::Server::connect(&address, network).await.ok().map(Arc::new);
                 }
                 held.clone()
@@ -3688,7 +3688,7 @@ impl App {
     async fn wallet_server(&self) -> Option<Arc<server::Server>> {
         let address = self.server_address.as_ref()?;
         let mut held = self.server.lock().await;
-        if held.is_none() {
+        if server::Server::standing(&mut held).is_none() {
             if self.server_failed.lock().unwrap().is_some_and(|at| at.elapsed() < SERVER_ASKED_AGAIN_AFTER) {
                 return None;
             }
@@ -7493,6 +7493,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A connection to the network's node that went down is let go of and made anew. The client
+    /// tries once by itself when a connection drops; a node that is starting again refuses that
+    /// try, and the client then never connects again. An app that went on holding such a
+    /// connection could neither ask that node whether its blocks are in the chain nor mine or read
+    /// through it, until the app itself was started again. Needs `dahbad` built, and is run by itself:
+    /// `cargo test --release -p dahba-app -- a_connection_to_the_networks_node_is_made_anew --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a second node in one test process"]
+    async fn a_connection_to_the_networks_node_is_made_anew_after_that_node_started_again() {
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (peer_port, rpc_port, wallet_port) = (free_port(), free_port(), free_port());
+        let dir = std::env::temp_dir().join(format!("dahba-connects-anew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = std::env::var_os("DAHBA_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release"))
+            .join("dahbad");
+        let start_node = || {
+            std::process::Command::new(&bin)
+                .args(["--devnet", "--nodnsseed", "--disable-upnp", "--nologfiles", "--enable-unsynced-mining", "--utxoindex"])
+                .arg(format!("--appdir={}", dir.display()))
+                .arg(format!("--listen=127.0.0.1:{peer_port}"))
+                .arg(format!("--rpclisten=127.0.0.1:{rpc_port}"))
+                .arg(format!("--rpclisten-borsh=127.0.0.1:{wallet_port}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap_or_else(|error| panic!("{} did not start: {error}", bin.display()))
+        };
+        let address = server::Address::Plain(format!("ws://127.0.0.1:{wallet_port}"));
+        let connect = || async {
+            let start = Instant::now();
+            loop {
+                match server::Server::connect(&address, NetworkType::Devnet).await {
+                    Ok(server) => break Arc::new(server),
+                    Err(error) => assert!(start.elapsed() < Duration::from_secs(60), "the node does not answer: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+
+        let mut node = start_node();
+        let mut held = Some(connect().await);
+        assert!(server::Server::standing(&mut held).is_some());
+        held.as_ref().unwrap().rpc().get_block_dag_info().await.expect("the node answers");
+
+        // The node starts again: away for longer than the client's own one try at connecting
+        assert!(std::process::Command::new("kill").args(["-INT", &node.id().to_string()]).status().unwrap().success());
+        node.wait().unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut node = start_node();
+        // It answers again, to somebody who connects
+        connect().await.rpc().get_block_dag_info().await.expect("the node answers again");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        println!("the old connection stands again by itself: {}", held.as_ref().unwrap().is_up());
+
+        // The connection held is down for good, so it is let go of, and the next one made answers
+        if server::Server::standing(&mut held).is_none() {
+            held = Some(connect().await);
+        }
+        assert!(held.as_ref().unwrap().is_up());
+        held.as_ref().unwrap().rpc().get_block_dag_info().await.expect("the connection that is held answers");
+
+        drop(held);
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A newcomer does not wait for the chain to mine. Until its own node has the chain it gets the
     /// block to work on from a node that has it, over that node's wallet port, and hands the
     /// finished block back; the rewards are its wallet's all the same. Once its own node has the
@@ -7670,10 +7740,27 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let overview = caught_up(&app).await;
-        let paid = parse_amount(&overview.private).unwrap() / REWARD;
-        println!("{found} blocks found, {through_them} of them through the other node; {paid} rewards counted so far");
-        assert!(paid + 5 >= u64::from(found) && paid >= u64::from(through_them), "{paid} rewards for {found} blocks");
+        // A chain's first 600 blocks pay the launch reward and the ones after it 5.38803331 coins
+        // (the node's own tests go by the same figures). The newcomer's blocks stand on THEIRS of
+        // the others', and it may have found many while its node was still looking for them.
+        const LAUNCH_BLOCKS: u64 = 600;
+        const LATER_REWARD: u64 = 538_803_331;
+        let pays = |blocks: u64| {
+            let at_launch = blocks.min(LAUNCH_BLOCKS - THEIRS);
+            at_launch * REWARD + (blocks - at_launch) * LATER_REWARD
+        };
+        let start = Instant::now();
+        let held = loop {
+            let held = parse_amount(&caught_up(&app).await.private).unwrap();
+            // The newest few may still be on their way into the wallet
+            if held + 5 * REWARD >= pays(u64::from(found)) && held >= pays(u64::from(through_them).saturating_sub(5)) {
+                break held;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{held} held for {found} blocks, which pay {}", pays(u64::from(found)));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert!(held <= pays(u64::from(found)), "{held} held for {found} blocks, which pay {}", pays(u64::from(found)));
+        println!("{found} blocks found, {through_them} of them through the other node; the wallet holds {held} of the {} they pay", pays(u64::from(found)));
 
         client.disconnect().await.unwrap();
         follower.abort();

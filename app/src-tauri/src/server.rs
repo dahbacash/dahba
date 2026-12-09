@@ -78,9 +78,25 @@ impl Server {
         Ok(server)
     }
 
-    /// The node's answers. A call fails while the connection is down; the client connects again by itself.
+    /// The node's answers. A call fails while the connection is down.
     pub fn rpc(&self) -> &KaspaRpcClient {
         &self.client
+    }
+
+    /// Whether the connection stands. One that went down is not made again by the client once
+    /// its first try at that fails, which is what a server that is starting again does to it:
+    /// whoever holds a connection that is down lets go of it and makes a new one (`standing`).
+    pub fn is_up(&self) -> bool {
+        self.client.is_connected()
+    }
+
+    /// The connection in `held` if it stands. One that is down is let go of, so that whoever
+    /// asked makes a new one.
+    pub fn standing(held: &mut Option<std::sync::Arc<Self>>) -> Option<std::sync::Arc<Self>> {
+        if held.as_ref().is_some_and(|server| !server.is_up()) {
+            *held = None;
+        }
+        held.clone()
     }
 }
 

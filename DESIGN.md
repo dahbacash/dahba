@@ -942,6 +942,15 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   miner's own node fetches whatever it is sent: its branch may stand for more
   work than the network's chain, and it is not on the chain of the fixed
   point, which is how it is told apart.
+- **A connection to the network's node that is down is let go of and made
+  anew** (`Server::standing` in the app). The client tries once by itself when
+  a connection drops. A node that is starting again refuses that try, and the
+  client then never connects again, while the app went on holding the
+  connection: from then on it could neither ask that node whether its own
+  blocks are in the chain (`apart_by`) nor mine or read through it, until the
+  app itself was started again. That is the moment both are needed, since a
+  node starting again is also what cuts an app's node off for a while. The
+  test is `a_connection_to_the_networks_node_is_made_anew_after_that_node_started_again`.
 - **A gap of more than a few blocks is fetched in bulk.** A block whose
   parents a node lacks, but which stands near what the node has, has its
   missing parents fetched one at a time from the peer that sent it. Each costs
