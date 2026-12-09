@@ -100,7 +100,14 @@ virtual state.
    100 of blue score (ten seconds of blocks, `REWARD_ANCHOR_INTERVAL`). Block
    rewards move the pool with every chain block, and an anchor record for each
    would add up to 315 million records a year to the UTXO set for nothing. A spend
-   can use any anchor; wallets should pick one a few seconds deep.
+   can use any anchor; wallets should pick one a few seconds deep. Where
+   rewards are added up (see "Rewards are added up") they enter the pool at the
+   block after a payout and at no other, which is seldom the block that reaches
+   the interval. So there the block that reaches it makes the root an anchor
+   whether or not its own mergeset moved the pool, if the root is not one yet
+   (`seal_shielded`), and the wallet's own count of anchors says the same
+   (`State::apply_block`). Without that a payout could not be spent before
+   somebody's shielded transaction came by.
 6. **Mempool**: a nullifier is tracked like a spent outpoint, so re-spending a
    note is an ordinary double spend, replace-by-fee included.
 
@@ -122,7 +129,9 @@ How it works:
 2. **Rewards are paid as Kaspa pays them.** The coinbase transaction of a chain
    block has one output per blue block it merged, carrying that block's script
    and its subsidy plus fees. Nothing about amounts or the coinbase transaction
-   changed.
+   changed. (From DAA score 5,500,000 the rewards are added up first and paid
+   at set blocks: "Rewards are added up" below. What a coinbase output becomes
+   is the same.)
 3. **The output becomes a note, not a UTXO.** When the next chain block accepts
    that coinbase transaction, each output with the reward version is turned
    into an Orchard note: the receiver is the address in the script, the value
@@ -136,9 +145,9 @@ How it works:
 
 What the chain shows of a reward: that a block was found and when, the amount
 (set by the reward schedule and the fees), and an address. What it does not
-show: who owns the address, whether two blocks were found by the same miner
-(a miner names a new address in every block, any of the 2^88 its wallet has),
-and where the coins go afterwards. The supply stays checkable: amounts are
+show: who owns the address, whether the blocks of one hour and those of the
+next were found by the same miner (a miner moves on to a new address every
+hour, any of the 2^88 its wallet has), and where the coins go afterwards. The supply stays checkable: amounts are
 public and the pool balance is a UTXO entry.
 
 Nothing else in a block points to its miner either:
@@ -190,8 +199,10 @@ own construction, and like the rest of the join it has had no outside review.
 
 What it costs:
 
-- **Every mined block is its own piece.** Unlinkable blocks mean separate
-  notes, and a transaction can spend eleven notes (what fits in a block). A
+- **Every mined block was its own piece** before rewards were added up, and
+  still is for a miner that names a new address in every block. Unlinkable
+  blocks mean separate notes, and a transaction can spend eleven notes (what
+  fits in a block). A
   wallet that mines has to combine pieces to send more at once. Proving costs
   0.34 seconds per reward on an Apple M2 Max (`reward_spend_cost` in
   `dahba-shielded` prints it): a miner with 1% of the network needs about 50
@@ -206,8 +217,8 @@ What it costs:
 For miners:
 
 - A wallet gives out a **mining key** (`dahbamine1...`, in the app under
-  Settings). A miner holding it names a new address of the wallet in every
-  block. The key can see what the wallet receives and cannot spend. The pool
+  Settings). A miner holding it names an address of the wallet in its blocks
+  and moves on to a new one every hour (`REWARD_ADDRESS_KEPT`). The key can see what the wallet receives and cannot spend. The pool
   bridge takes it wherever it takes an address, keeps it in memory only, and
   shows the wallet's first address in its logs and statistics instead.
 - On the main network the bridge takes nothing else: a miner that signs in
@@ -222,6 +233,70 @@ For miners:
 paid a UTXO). It is off on the main, test and development networks. It is on
 for the simulation network and inside the consensus test harness, because the
 tests inherited from Kaspa mine to public scripts.
+
+### Rewards are added up
+
+Paid block by block, a miner with a large part of the blocks holds a quarter of
+a million coins after a day. Each is a note with a path of its own in the
+wallet, a transaction spends eleven, and a wallet that mines for weeks grows
+past what a computer holds in memory. So from DAA score 5,500,000
+(`Params::pooled_rewards_activation`) a block's reward is not paid by the block
+that merges it:
+
+1. **A list in the UTXO set.** A chain block works out what each block it
+   merges is owed exactly as before (subsidy and fees to the script the block
+   named, a block outside the DAA window its fees alone, red blocks to the
+   merging miner). It adds the amounts to a list, by script, in the order the
+   scripts first came (`OwedRewards`, `seal_owed_rewards`). The list is one
+   record of the UTXO set, so the UTXO commitment, a reorg, pruning and a node
+   that joins through the proof all carry it with what was there. Like the tip
+   of a token's pool it is keyed by its own contents and found through four
+   pointer records: two entries at one outpoint are told apart by their DAA
+   score alone, which two chains can share.
+2. **Paid at set blocks.** The chain block that reaches a multiple of 6,000 in
+   blue score (`Params::reward_payout_interval`, ten minutes of blocks) pays
+   the list as its selected parent left it: one coinbase output a script, in
+   the order of the list. Every other block's coinbase transaction has no
+   outputs. An output becomes a note when the next chain block accepts it, as
+   before, so wallets, the explorer and what a node tells a wallet are as they
+   were.
+3. **Nothing depends on who mines the block.** A block template is handed to
+   any miner, so the state a block leaves cannot name its own miner. The
+   reward of the red blocks a block merges is therefore kept on the list under
+   no script, and the next chain block, which has its selected parent's
+   coinbase payload, puts it under that miner's.
+4. **The list holds 32 scripts** (`REWARD_SCRIPTS_AT_MOST`). A full one pays
+   the scripts owed the least at once and keeps the 16 owed the most
+   (`OwedRewards::take_payout`). A miner that names a new address in every
+   block is thus paid block by block, as every miner was, and does not bring
+   the payout of the others forward. The bound is for storage: every chain
+   block that adds to the list writes its record anew, and a node keeps what
+   every block wrote for as long as it keeps blocks. At 32 scripts the record
+   is under two thousand bytes, about what the pool's tip record took in
+   every block when every block paid into the pool.
+5. **The supply is exact.** Nothing is drawn by lot and nothing is lost: at
+   any block the coins paid, the list and what the next block must pay add up
+   to what the blocks earned. A reward reaches its miner ten minutes later at
+   most.
+
+What a miner gives up: one address named for an hour says that the blocks of
+that hour are one miner's, and the payout shows what they earned together. An
+address is named once and for nothing else, so nothing ties the hours to one
+another or to a wallet. A new address in every block still works and is still
+one coin a block.
+
+A node of the rules before does not follow the first block that pays nothing.
+Its chain stops under the switch or goes on with blocks that pay one by one,
+and it is told from a chain of the present rules by its UTXO set holding no
+list (`left_behind` in `other_rules.rs`): the node deletes it at its next start
+and fetches the network's.
+
+Rejected: a lottery (one block in so many paid so many times over), because a
+miner that publishes only its winning blocks inflates the supply if the draw
+is the block's own hash, a draw by a later block gives a miner with most of
+the blocks an edge, and pay by lot is hard on a small miner. A balance kept
+for every address for ever, because the state has no bound. Paying rewards to
+public scripts, because it gives up private mining.
 
 ## Hiding the network address
 
@@ -824,15 +899,46 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   blocks on fast enough (December 5, 2026: a miner six times as fast as the
   first joined, blocks came at 70 a second, the node was held back by its
   hosting plan), two miners went on for an hour each on a chain of its own,
-  and a chain is not left for one with less work in it. So while it mines on
-  its own node the app asks the network's node every five seconds whether it
-  knows the block that was the app's newest five seconds before
-  (`App::ask_server_of_our_block`). If that node is with the network and has
-  never seen the block, the app mines through it, as it does while it fetches
-  the chain, until its blocks are known there again. If the node cannot be
-  reached or is behind itself, there is nothing to go by and the app's own
-  node is trusted, so a network without that node still mines.
+  and a chain is not left for one with less work in it. So while it mines the
+  app asks the network's node every five seconds how far the chain goes, and
+  whether the block that was the app's newest five seconds before is in its
+  chain (`App::ask_server_of_our_block`, `apart_by`). That the node has seen
+  the block is not enough: nodes keep the blocks of a miner that went on
+  alone, beside their chain, and pass them on, so such a miner would be told
+  that all is well while every block it makes is lost. If that node is with
+  the network and its chain does not hold the block, or holds it as one that
+  stood too far aside to count, the app mines through it, as it does while it
+  fetches the chain, until its blocks are in the chain again. An app that has
+  just started does not build on its own node before the network's node has
+  said how far the chain goes: a node that missed blocks while the app was
+  closed takes what it holds for recent. And a node that is more than a
+  hundred blocks behind what the network's node last said is not built on
+  (`OWN_NODE_MAY_BE_BEHIND`), which catches within seconds a node that has
+  stopped taking in the others' blocks. If the node cannot be reached or is
+  behind itself, there is nothing to go by and the app's own node is trusted,
+  so a network without that node still mines.
   A copy that is given one node to stay with (`peer.txt`) asks nobody.
+- **An app whose node stays out of step starts again by itself.** While the
+  network's node serves the mining and the app's own node has neither had the
+  chain nor fetched it for three minutes (`OUT_OF_STEP_AT_MOST`), the app
+  starts again the way it does after an update, and the mining goes on in the
+  app that opens next (`rejoins_by_itself`). A node that starts anew finds the
+  others and fetches what it lacks; one that has lost them does not always
+  find back. Not while somebody is at the window or a payment is on its way
+  out, and not in an app's first ten minutes, so it does not happen in a row.
+- **A side branch with less work is left aside.** A relayed block that cannot
+  be joined to what a node has, parent by parent, makes the node fetch the
+  chain under it from that peer only if the block stands for more work than
+  the node's own newest block (`fetches_the_chain_under` in the block relay).
+  The end of a lone miner's branch stands for less. Fetching it gains nothing,
+  and a peer does not hand a long branch over in the one answer the node
+  would ask for: it refuses and closes the connection, so a node that was not
+  there when the branch began was cut off from its peers each time the lone
+  miner found a block. A node that is itself behind, or on the lesser branch,
+  is soon sent a block of the greater chain and fetches that. The lone
+  miner's own node fetches whatever it is sent: its branch may stand for more
+  work than the network's chain, and it is not on the chain of the fixed
+  point, which is how it is told apart.
 - **No miner makes more than twenty blocks a second by itself** (`OWN_BLOCKS_APART`):
   the app waits out a twentieth of a second between two blocks of its own. The
   difficulty follows the miners over most of an hour, so a miner far faster
@@ -1728,10 +1834,12 @@ second).
 
 A second public chain, for trying things out: the main network's code and
 rules, coins that are worth nothing. Its parameters are `TESTNET_PARAMS`
-(network `testnet-10`); addresses begin with `dahbatest`. Two things differ
+(network `testnet-10`); addresses begin with `dahbatest`. Three things differ
 from the main network: tokens with a private side are on from its first block
-(`token_pools_activation`), and it has its own first block and ports (peers
-26211, wRPC 27210).
+(`token_pools_activation`), it has its own first block and ports (peers
+26211, wRPC 27210), and every block still pays its rewards by itself (a quiet
+test chain finds a block a minute, and a payout every 6,000 blocks would be
+days away).
 
 ### Its server
 
@@ -1841,10 +1949,16 @@ seconds.
   only counts (see "A wallet that mined a great deal keeps so many notes") has
   to become a note again first, which takes its path: today that means reading
   the chain again in a wallet that keeps every note (`Wallet::count_past` with
-  `None`, then `Wallet::read_again`), and no screen offers it. A counted coin
-  still costs 48 bytes for good, so a wallet that mines a large share of the
-  blocks for months still grows, slowly. The cure for both is in the rules:
-  fewer and larger reward coins. Not built.
+  `None`, then `Wallet::read_again`), and no screen offers it. Rewards that
+  are added up end the flood of new ones (a hundred and some coins a day for a
+  miner, not hundreds of thousands), but the coins a wallet counted before
+  that stay counted.
+- **More than 32 addresses between two payouts.** The list of rewards owed is
+  one record, written anew by every block that adds to it, which is why it
+  holds 32 scripts. With more miners than that at once the smaller ones are
+  paid more often than once an interval. A record for each script, changed
+  only by the blocks that pay into it, would lift the bound; it is a change
+  of the rules.
 - **A wallet that starts on a node without the first blocks.** A node that
   joined through a named block ("Joining after the first blocks are gone") has
   nothing of before it, and the app's wallet then reads through the network's

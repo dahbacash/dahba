@@ -16,6 +16,7 @@ const live = new Live(w.settings.requestDepth);
 const desk: Desk = {
   world: w,
   status: () => ({ network: "testnet", read: true, daa_score: 1, address: "dahba:keeper", token: "token-id", terms: keeper.terms, coins: "0", held: "0", out: "0", market: { coins: "5", tokens: "7", fees_owed: "0", price: 0.000125 }, on_its_way: null, handed_out: 0, requests: 0 }),
+  heard: () => true,
   waiting: () => waiting,
   cover: () => ({ held: 9n * USD, out: 8n * USD }),
   addressesOf: (slot) => ({ solana_owner: `So${slot}`, solana_account: `SoAta${slot}`, evm_address: `0x${slot}` }),

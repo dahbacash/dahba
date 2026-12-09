@@ -122,7 +122,23 @@ impl CoinbaseManager {
         ghostdag_data: &GhostdagData,
         mergeset_rewards: &BlockHashMap<BlockRewardData>,
         mergeset_non_daa: &BlockHashSet,
+        reward_payout: Option<&[(ScriptPublicKey, u64)]>,
     ) -> CoinbaseResult<CoinbaseTransactionTemplate> {
+        // On a chain that adds its rewards up, the coinbase transaction pays the list of rewards
+        // owed where its block is one that pays it out, and nothing where it is not. What the
+        // block's own mergeset is owed goes on the list (`seal_owed_rewards`). Nothing of it
+        // depends on who mines the block.
+        if let Some(payout) = reward_payout {
+            let outputs = payout.iter().map(|(script, amount)| TransactionOutput::new(*amount, script.clone())).collect();
+            let subsidy = self.calc_block_subsidy(daa_score);
+            let payload =
+                self.serialize_coinbase_payload(&CoinbaseData { blue_score: ghostdag_data.blue_score, subsidy, miner_data })?;
+            return Ok(CoinbaseTransactionTemplate {
+                tx: Transaction::new(constants::TX_VERSION_TOCCATA, vec![], outputs, 0, subnets::SUBNETWORK_ID_COINBASE, 0, payload),
+                has_red_reward: false,
+            });
+        }
+
         let mut outputs = Vec::with_capacity(ghostdag_data.mergeset_blues.len() + 1); // + 1 for possible red reward
 
         // Add an output for each mergeset blue block (∩ DAA window), paying to the script reported by the block.
@@ -876,7 +892,14 @@ mod tests {
         let mut mergeset_rewards = BlockHashMap::default();
         mergeset_rewards.insert(merged, BlockRewardData::new(700, 5, private.clone()));
         let template = cbm
-            .expected_coinbase_transaction(100, data(&private).miner_data, &ghostdag_data, &mergeset_rewards, &Default::default())
+            .expected_coinbase_transaction(
+                100,
+                data(&private).miner_data,
+                &ghostdag_data,
+                &mergeset_rewards,
+                &Default::default(),
+                None,
+            )
             .unwrap();
         assert_eq!(template.tx.outputs.len(), 1);
         assert_eq!((template.tx.outputs[0].value, &template.tx.outputs[0].script_public_key), (705, &private));
@@ -931,7 +954,8 @@ mod tests {
         let mergeset_rewards = Default::default();
         let mergeset_non_daa = Default::default();
 
-        let tx = cbm.expected_coinbase_transaction(100, miner_data, &ghostdag_data, &mergeset_rewards, &mergeset_non_daa).unwrap();
+        let tx =
+            cbm.expected_coinbase_transaction(100, miner_data, &ghostdag_data, &mergeset_rewards, &mergeset_non_daa, None).unwrap();
 
         assert_eq!(tx.tx.version, constants::TX_VERSION_TOCCATA);
     }

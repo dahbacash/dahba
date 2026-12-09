@@ -736,12 +736,15 @@ impl State {
         // The pool of a token gets an anchor from every chain block in which it took a bundle
         // (`seal_token_pool` in the node)
         self.tokens.set_anchors(&token_pools);
-        // The rule by which consensus makes the new tree root an anchor (`seal_shielded` in the node).
+        // The rule by which consensus makes the tree root an anchor (`seal_shielded` in the node): at
+        // a block that took a private transaction, and at the block that reaches the interval,
+        // whether or not that one moved the tree itself (rewards that are added up enter the tree at
+        // the block after a payout, and are anchored by the next block that reaches the interval).
         // The block before this one in the chain is its selected parent, so the difference of their
         // blue scores is the number of blue blocks it merged.
         let moved = self.tree.size() > leaves_before;
         let merged = blue_score.saturating_sub(self.blue_score);
-        if moved && (took_private_transaction || crosses_reward_anchor_interval(blue_score, merged)) {
+        if (moved && took_private_transaction) || crosses_reward_anchor_interval(blue_score, merged) {
             self.tree.set_anchor();
         }
         self.trim_history(self.payments.len() > payments_before);

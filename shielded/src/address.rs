@@ -9,6 +9,10 @@ use orchard::{
     keys::{DiversifierIndex, IncomingViewingKey},
 };
 use rand::Rng;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -58,14 +62,56 @@ pub fn decode_address(network: NetworkType, text: &str) -> Result<Address, Addre
 }
 
 /// What a miner is given instead of an address: the key from which a wallet's private addresses are
-/// made. With it the miner names a new address in every block, so that no two of its blocks can be
-/// told to be by the same miner, and the wallet finds every reward.
+/// made. With it the miner moves on to a new address every so often ([`KeptAddress`]), so that its
+/// blocks of one day cannot be told to be by the miner of another, and the wallet finds every reward.
 ///
 /// Whoever holds it can see what the wallet receives (not what it spends or sends), and cannot spend
 /// anything. As text it is `dahbamine1` followed by its 64 bytes, in the alphabet and with the
 /// checksum of addresses. Its own word keeps it from being taken for an address.
 #[derive(Clone, Debug)]
 pub struct MiningKey(IncomingViewingKey);
+
+/// How long a miner names one address in its blocks before it moves on to a new one.
+///
+/// Block rewards are added up by the address a block names and paid out at set blocks, one coin
+/// for all the blocks that named the address since the last of them (`Params::reward_payout_interval`,
+/// ten minutes). A new address in every block is a coin for every block, as it was before rewards
+/// were added up. An address kept for good tells all of a miner's blocks to be one miner's. Kept
+/// for an hour, the blocks of that hour can be told to be one miner's and no others, and the change
+/// of address costs one coin more in the payout it falls in.
+pub const REWARD_ADDRESS_KEPT: Duration = Duration::from_secs(60 * 60);
+
+/// The address a miner names in its blocks for the time being: the same one for
+/// [`REWARD_ADDRESS_KEPT`], then a new one
+#[derive(Debug)]
+pub struct KeptAddress<A>(Mutex<Option<(A, Instant)>>);
+
+impl<A> Default for KeptAddress<A> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<A: Clone> KeptAddress<A> {
+    /// The address for a block made now: the one kept, or what `fresh` gives if none is kept yet
+    /// or the one kept has been named for long enough
+    pub fn get(&self, fresh: impl FnOnce() -> A) -> A {
+        self.get_at(Instant::now(), fresh)
+    }
+
+    /// The same for a block made at `now`
+    pub fn get_at(&self, now: Instant, fresh: impl FnOnce() -> A) -> A {
+        let mut kept = self.0.lock().unwrap();
+        match &*kept {
+            Some((address, since)) if now.saturating_duration_since(*since) < REWARD_ADDRESS_KEPT => address.clone(),
+            _ => {
+                let address = fresh();
+                *kept = Some((address.clone(), now));
+                address
+            }
+        }
+    }
+}
 
 /// The prefix of mining keys on a network
 pub fn mining_key_prefix(network: NetworkType) -> &'static str {

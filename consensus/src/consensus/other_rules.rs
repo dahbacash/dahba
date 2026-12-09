@@ -16,12 +16,18 @@
 //! before it takes the first blocks from the switch on: those whose parents are all under it. It
 //! turns down every block built on one of them, which names that parent at the higher levels too.
 //! Its tip is then either one of those first blocks, or a block of the old count built on them.
+//!
+//! The rewards added up (`Params::pooled_rewards_activation`) are told by the list itself. A node of
+//! before does not follow the first block from the switch on, whose coinbase transaction pays
+//! nothing, and its chain either stops under the switch or goes on with blocks that pay their
+//! miners one by one: a chain past the switch whose UTXO set holds no list of rewards owed.
 
 use crate::{
     model::stores::{
         block_transactions::{BlockTransactionsStoreReader, DbBlockTransactionsStore},
         ghostdag::{DbGhostdagStore, GhostdagStoreReader},
         headers::{DbHeadersStore, HeaderStoreReader},
+        utxo_set::DbUtxoSetStore,
         virtual_state::{DbVirtualStateStore, LkgVirtualState, VirtualStateStoreReader},
     },
     processes::coinbase::CoinbaseManager,
@@ -29,8 +35,13 @@ use crate::{
 use kaspa_consensus_core::{
     config::params::{ForkActivation, Params},
     header::Header,
+    shielded::owed_pointer_outpoint,
+    utxo::utxo_view::UtxoView,
 };
-use kaspa_database::prelude::{CachePolicy, DB};
+use kaspa_database::{
+    prelude::{CachePolicy, DB},
+    registry::DatabaseStorePrefixes,
+};
 use std::sync::Arc;
 
 /// How far under the switch a chain's tip is taken to have stopped at it. The tip of a node that
@@ -42,11 +53,15 @@ const STOPPED_WITHIN: u64 = 600;
 /// lower reward's switch. `None` on a network that never switches, where there is nothing to be
 /// left behind by.
 pub fn rules_of(params: &Params) -> Option<String> {
-    let rules = [("lower-reward", params.lower_reward_activation), ("more-levels", params.more_levels_activation)]
-        .into_iter()
-        .filter(|(_, switch)| switches(*switch))
-        .map(|(name, switch)| format!("{name}@{}", switch.daa_score()))
-        .collect::<Vec<_>>();
+    let rules = [
+        ("lower-reward", params.lower_reward_activation),
+        ("more-levels", params.more_levels_activation),
+        ("pooled-rewards", params.pooled_rewards_activation),
+    ]
+    .into_iter()
+    .filter(|(_, switch)| switches(*switch))
+    .map(|(name, switch)| format!("{name}@{}", switch.daa_score()))
+    .collect::<Vec<_>>();
     (!rules.is_empty()).then(|| rules.join(" "))
 }
 
@@ -109,7 +124,8 @@ fn left_behind_by_levels(db: Arc<DB>, params: &Params) -> Option<String> {
     let headers = DbHeadersStore::new(db.clone(), CachePolicy::Empty, CachePolicy::Empty);
     let ghostdag = DbGhostdagStore::new(db.clone(), 0, CachePolicy::Empty, CachePolicy::Empty);
     let levels = params.block_levels();
-    let mut next = DbVirtualStateStore::new(db, LkgVirtualState::default()).get().ok().map(|state| state.ghostdag_data.selected_parent);
+    let mut next =
+        DbVirtualStateStore::new(db, LkgVirtualState::default()).get().ok().map(|state| state.ghostdag_data.selected_parent);
     let chain = std::iter::from_fn(|| {
         let block = headers.get_header(next?).ok()?;
         next = ghostdag.get_selected_parent(block.hash).ok();
@@ -131,7 +147,40 @@ fn left_behind_by_levels(db: Arc<DB>, params: &Params) -> Option<String> {
 /// is a chain of the rules before a switch, if it is. `None` for a chain that is fine under the
 /// present rules, and for data that holds no chain yet.
 pub fn left_behind(db: Arc<DB>, params: &Params) -> Option<String> {
-    left_behind_by_reward(db.clone(), params).or_else(|| left_behind_by_levels(db, params))
+    left_behind_by_reward(db.clone(), params)
+        .or_else(|| left_behind_by_levels(db.clone(), params))
+        .or_else(|| left_behind_by_pooled_rewards(db, params))
+}
+
+/// Why a chain with this tip is one that pays every block's reward by itself, if it is. `listed`
+/// says whether the UTXO set of a tip from the switch on holds the list of rewards owed, which the
+/// first block under the rule starts and no block after it takes away.
+fn why_left_behind_by_pooled_rewards(switch: u64, tip_daa_score: u64, listed: Option<bool>) -> Option<String> {
+    if tip_daa_score < switch {
+        return (tip_daa_score + STOPPED_WITHIN >= switch)
+            .then(|| format!("its chain stopped at block {tip_daa_score}, right under the change of rules at block {switch}"));
+    }
+    (listed == Some(false)).then(|| {
+        format!(
+            "its chain went on past the change of rules at block {switch} with blocks of the rules before (no list of rewards owed at block {tip_daa_score})"
+        )
+    })
+}
+
+/// The same for the chain stored in `db`
+fn left_behind_by_pooled_rewards(db: Arc<DB>, params: &Params) -> Option<String> {
+    let switch = params.pooled_rewards_activation;
+    if !switches(switch) {
+        return None;
+    }
+    let switch = switch.daa_score();
+    let tip = DbVirtualStateStore::new(db.clone(), LkgVirtualState::default()).get().ok()?.ghostdag_data.selected_parent;
+    let tip_daa_score = DbHeadersStore::new(db.clone(), CachePolicy::Empty, CachePolicy::Empty).get_daa_score(tip).ok()?;
+    let listed = (tip_daa_score >= switch).then(|| {
+        let utxo_set = DbUtxoSetStore::new(db, CachePolicy::Empty, DatabaseStorePrefixes::VirtualUtxoset.into());
+        utxo_set.get(&owed_pointer_outpoint(0)).is_some()
+    });
+    why_left_behind_by_pooled_rewards(switch, tip_daa_score, listed)
 }
 
 /// The same for the lower reward alone
@@ -166,7 +215,7 @@ fn left_behind_by_reward(db: Arc<DB>, params: &Params) -> Option<String> {
 mod tests {
     use super::*;
     use kaspa_consensus_core::config::params::{
-        DEVNET_PARAMS, LOWER_REWARD_FROM, MAINNET_PARAMS, MORE_LEVELS_FROM, SIMNET_PARAMS, TESTNET_PARAMS,
+        DEVNET_PARAMS, LOWER_REWARD_FROM, MAINNET_PARAMS, MORE_LEVELS_FROM, POOLED_REWARDS_FROM, SIMNET_PARAMS, TESTNET_PARAMS,
     };
     use kaspa_hashes::Hash;
 
@@ -206,7 +255,8 @@ mod tests {
         let old: Hash = 1.into();
         let under = header(10, SWITCH - 1, vec![vec![old], vec![old]]);
         let first = header(11, SWITCH, vec![vec![under.hash], vec![old]]);
-        let why = |tip: &Arc<Header>, parents: &[(Arc<Header>, u8)]| why_left_behind_by_levels(SWITCH, [(tip.clone(), parents.to_vec())]);
+        let why =
+            |tip: &Arc<Header>, parents: &[(Arc<Header>, u8)]| why_left_behind_by_levels(SWITCH, [(tip.clone(), parents.to_vec())]);
 
         // Under the switch: nothing to tell yet
         assert_eq!(why(&under, &[(header(9, SWITCH - 2, vec![vec![old]]), 0)]), None);
@@ -234,7 +284,11 @@ mod tests {
         let low = header(18, SWITCH + 2, vec![vec![before.hash], vec![old]]);
         let tip = header(19, SWITCH + 3, vec![vec![low.hash], vec![old]]);
         let down = |second: &Arc<Header>| {
-            [(tip.clone(), vec![(low.clone(), 0)]), (low.clone(), vec![(second.clone(), 0)]), (second.clone(), vec![(first.clone(), 10)])]
+            [
+                (tip.clone(), vec![(low.clone(), 0)]),
+                (low.clone(), vec![(second.clone(), 0)]),
+                (second.clone(), vec![(first.clone(), 10)]),
+            ]
         };
         assert!(why_left_behind_by_levels(SWITCH, down(&before)).unwrap().contains("block 1001 does not name"));
         let present = header(20, SWITCH + 1, vec![vec![first.hash], vec![first.hash]]);
@@ -244,8 +298,28 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_that_pays_block_by_block_is_told_from_one_that_adds_rewards_up() {
+        const SWITCH: u64 = 4_000_000;
+        let why = why_left_behind_by_pooled_rewards;
+        // Well under the switch: the node gets there under the present rules
+        assert_eq!(why(SWITCH, SWITCH - STOPPED_WITHIN - 1, None), None);
+        // Stopped at the switch: the first block that pays nothing was not followed
+        assert!(why(SWITCH, SWITCH - 1, None).unwrap().contains("stopped at block 3999999"));
+        assert!(why(SWITCH, SWITCH - STOPPED_WITHIN, None).is_some());
+        // Past the switch with the list in the UTXO set
+        assert_eq!(why(SWITCH, SWITCH, Some(true)), None);
+        assert_eq!(why(SWITCH, SWITCH + 90_000, Some(true)), None);
+        // Past the switch without it: blocks of the rules before
+        assert!(why(SWITCH, SWITCH, Some(false)).unwrap().contains("no list of rewards owed at block 4000000"));
+        assert!(why(SWITCH, SWITCH + 90_000, Some(false)).is_some());
+    }
+
+    #[test]
     fn each_network_that_switches_names_its_rules() {
-        assert_eq!(rules_of(&MAINNET_PARAMS), Some(format!("lower-reward@{LOWER_REWARD_FROM} more-levels@{MORE_LEVELS_FROM}")));
+        assert_eq!(
+            rules_of(&MAINNET_PARAMS),
+            Some(format!("lower-reward@{LOWER_REWARD_FROM} more-levels@{MORE_LEVELS_FROM} pooled-rewards@{POOLED_REWARDS_FROM}"))
+        );
         assert_eq!(rules_of(&TESTNET_PARAMS), Some("lower-reward@7900".to_owned()));
         assert_eq!(rules_of(&SIMNET_PARAMS), None);
         assert_eq!(rules_of(&DEVNET_PARAMS), None);

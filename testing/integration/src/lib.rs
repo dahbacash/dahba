@@ -54,6 +54,9 @@ pub mod checkpoint_tests;
 pub mod levels_tests;
 
 #[cfg(test)]
+pub mod pooled_rewards_tests;
+
+#[cfg(test)]
 pub mod daemon_integration_tests;
 
 #[cfg(test)]

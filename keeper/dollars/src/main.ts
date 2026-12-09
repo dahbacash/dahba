@@ -185,6 +185,7 @@ const names: Record<Chain, string> = { solana: "Solana", base: "Base" };
 const desk: Desk = {
   world,
   status: () => runner.status,
+  heard: () => runner.heard(),
   waiting: () => runner.waiting,
   cover: () => runner.cover,
   addressesOf,

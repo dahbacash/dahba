@@ -202,7 +202,7 @@ pub struct Cli {
     pub internal_cpu_miner: bool,
 
     /// Where the internal CPU miner's rewards go: the wallet's mining key (`dahbamine1...`), with
-    /// which every block names a new address. A test network also takes a private address.
+    /// which the blocks name a new address every hour. A test network also takes a private address.
     #[cfg(feature = "rkstratum_cpu_miner")]
     #[arg(long)]
     pub internal_cpu_miner_address: Option<String>,

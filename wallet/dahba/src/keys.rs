@@ -288,7 +288,7 @@ impl Keys {
         self.receiving_key.diversifier_index(address).is_some()
     }
 
-    /// What a miner needs to pay this wallet at a new address with every block (see [`MiningKey`])
+    /// What a miner needs to pay this wallet at addresses of its own, a new one every hour (see [`MiningKey`])
     pub fn mining_key(&self) -> MiningKey {
         MiningKey::new(self.receiving_key.clone())
     }

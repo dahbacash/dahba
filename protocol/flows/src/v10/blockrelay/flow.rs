@@ -3,7 +3,9 @@ use crate::{
     flow_trait::Flow,
     flowcontext::orphans::OrphanOutput,
 };
-use kaspa_consensus_core::{api::BlockValidationFutures, block::Block, blockstatus::BlockStatus, errors::block::RuleError};
+use kaspa_consensus_core::{
+    BlueWorkType, api::BlockValidationFutures, block::Block, blockstatus::BlockStatus, errors::block::RuleError,
+};
 use kaspa_consensusmanager::{BlockProcessingBatch, ConsensusProxy};
 use kaspa_core::debug;
 use kaspa_hashes::Hash;
@@ -15,6 +17,26 @@ use kaspa_p2p_lib::{
 };
 use kaspa_utils::channel::{JobSender, JobTrySendError as TrySendError};
 use std::{collections::VecDeque, sync::Arc};
+
+/// Whether the chain under a relayed block is fetched from the peer that sent it, when the block
+/// cannot be joined to what this node has parent by parent: when the block stands for more work
+/// than this node's own newest block does, or when this node is not on the chain of the fixed
+/// point it was told (`on_the_fixed_chain`, see `kaspa_consensus_core::fixed_point`).
+///
+/// A block with less work, come to a node that is on the network's chain, is the end of a side
+/// branch: the blocks of a miner that went on alone, which the nodes that were there keep beside
+/// their chain and pass on. Nothing is gained by fetching it. And the peer cannot hand over a long
+/// one in the one answer this node would ask for: it refuses and closes the connection, so a node
+/// that was not there when the branch began would be cut off from its peers each time the lone
+/// miner found a block. A node that is itself behind, or on the lesser branch, is soon sent a
+/// block of the greater chain, and fetches that.
+///
+/// The lone miner's own node is the other way round. Its branch may stand for more work than the
+/// network's chain, and it is the network's chain it has to come over to: it is not on the chain
+/// of the fixed point, so it fetches whatever it is sent.
+fn fetches_the_chain_under(block: BlueWorkType, own_newest: BlueWorkType, on_the_fixed_chain: bool) -> bool {
+    block > own_newest || !on_the_fixed_chain
+}
 
 pub struct RelayInvMessage {
     hash: Hash,
@@ -300,7 +322,25 @@ impl HandleRelayInvsFlow {
                 None | Some(OrphanOutput::Unknown) => {}
             }
         } else {
-            self.try_trigger_ibd(block)?;
+            let sink = consensus.async_get_sink().await;
+            let own_newest = consensus.async_get_header(sink).await.map(|header| header.blue_work);
+            // A fixed point this node does not have, or has beside its chain, says that the node
+            // is not on the network's chain
+            let on_the_fixed_chain = match self.ctx.config.fixed_point.block() {
+                Some(fixed) => consensus.async_is_chain_ancestor_of(fixed, sink).await.unwrap_or(false),
+                None => true,
+            };
+            match own_newest {
+                Ok(own_newest) if !fetches_the_chain_under(block.header.blue_work, own_newest, on_the_fixed_chain) => {
+                    debug!(
+                        "Relay block {} is not joined to what is here and stands for no more work than this node's newest block ({} <= {}): left aside",
+                        block.hash(),
+                        block.header.blue_work,
+                        own_newest
+                    );
+                }
+                _ => self.try_trigger_ibd(block)?,
+            }
         }
         Ok(None)
     }
@@ -373,5 +413,22 @@ impl HandleRelayInvsFlow {
             Ok(_) | Err(TrySendError::Full(_)) => Ok(()),
             Err(TrySendError::Closed(_)) => Err(ProtocolError::ConnectionClosed), // This indicates that IBD flow has exited
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chain_is_fetched_for_more_work_or_by_a_node_off_the_fixed_chain() {
+        let (less, more) = (BlueWorkType::from_u64(1_000), BlueWorkType::from_u64(1_001));
+        // A node that is behind, or on the lesser of two branches, is sent a block of more work
+        assert!(fetches_the_chain_under(more, less, true));
+        // The end of a side branch: less work than this node's chain, or the same
+        assert!(!fetches_the_chain_under(less, more, true));
+        assert!(!fetches_the_chain_under(more, more, true));
+        // A node that went on alone, with more work than the network's chain, comes over to it
+        assert!(fetches_the_chain_under(less, more, false) && fetches_the_chain_under(more, more, false));
     }
 }

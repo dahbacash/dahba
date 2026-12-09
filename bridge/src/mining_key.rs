@@ -2,8 +2,9 @@
 //!
 //! Every block reward is paid to a private address. A miner that names the same address in all its
 //! blocks is paid privately all the same, but its blocks can be told to be by one miner. A mining
-//! key (`dahbamine1...`, shown by the wallet) lets the bridge name a new address of the miner's
-//! wallet in every block template instead.
+//! key (`dahbamine1...`, shown by the wallet) lets the bridge move on to a new address of the
+//! miner's wallet every hour instead (`REWARD_ADDRESS_KEPT`: rewards are added up by address and
+//! paid out every ten minutes, so an address kept that long is one coin a payout and not one a block).
 //!
 //! The key can see what the wallet receives, so it is kept in memory and nowhere else. From here
 //! on the bridge knows such a miner by its wallet's first private address, which is what logs and
@@ -12,18 +13,25 @@
 //! On the main network a miner has to give a mining key. The test networks take a plain address
 //! too.
 
-use dahba_shielded::address::{MiningKey, encode_address};
+use dahba_shielded::address::{KeptAddress, MiningKey, encode_address};
 use kaspa_addresses::{Address, Prefix, Version};
 use parking_lot::Mutex;
 use std::{collections::HashMap, sync::LazyLock};
 
-static KEYS: LazyLock<Mutex<HashMap<String, MiningKey>>> = LazyLock::new(Default::default);
+/// A miner that gave a mining key: the key, and the address its blocks name for the time being
+struct Miner {
+    key: MiningKey,
+    kept: KeptAddress<dahba_shielded::orchard::Address>,
+}
+
+static KEYS: LazyLock<Mutex<HashMap<String, Miner>>> = LazyLock::new(Default::default);
 
 /// If `text` is a mining key, remembers it and returns the address the bridge knows its miner by
 pub fn register(text: &str) -> Option<String> {
     let (network, key) = MiningKey::decode(text)?;
     let name = encode_address(network, &key.default_address());
-    KEYS.lock().insert(name.clone(), key);
+    // A miner that signs in again goes on with the address its blocks name
+    KEYS.lock().entry(name.clone()).or_insert_with(|| Miner { key, kept: Default::default() });
     Some(name)
 }
 
@@ -55,13 +63,21 @@ pub fn check_miner(miner: &str) -> Result<(), String> {
     }
 }
 
-/// The address the next block of `miner` names for its reward: a new one of its wallet's if the
-/// miner gave a mining key, and otherwise, on a test network, the address it gave
+/// The address the next block of `miner` names for its reward: one of its wallet's if the miner
+/// gave a mining key, a new one every hour, and otherwise, on a test network, the address it gave
 pub fn reward_address(miner: &str) -> Result<Address, String> {
+    reward_address_at(miner, std::time::Instant::now())
+}
+
+/// The same for a block made at `now`
+fn reward_address_at(miner: &str, now: std::time::Instant) -> Result<Address, String> {
     check_miner(miner)?;
     let address = Address::try_from(miner).map_err(|e| format!("Could not decode address {miner}: {e}"))?;
     Ok(match KEYS.lock().get(miner) {
-        Some(key) => Address::new(address.prefix, Version::Shielded, &key.fresh_address().to_raw_address_bytes()),
+        Some(miner) => {
+            let named = miner.kept.get_at(now, || miner.key.fresh_address());
+            Address::new(address.prefix, Version::Shielded, &named.to_raw_address_bytes())
+        }
         None => address,
     })
 }
@@ -73,7 +89,7 @@ mod tests {
     use kaspa_consensus_core::network::NetworkType;
 
     #[test]
-    fn a_mining_key_gives_a_new_address_every_time_and_an_address_gives_itself() {
+    fn a_mining_key_gives_a_new_address_every_hour_and_an_address_gives_itself() {
         let spending_key: SpendingKey = Option::from(SpendingKey::from_bytes([9; 32])).unwrap();
         let viewing_key = FullViewingKey::from(&spending_key).to_ivk(Scope::External);
         let key = MiningKey::new(viewing_key.clone()).encode(NetworkType::Devnet);
@@ -85,8 +101,18 @@ mod tests {
         assert_eq!(register_login(&key), name);
         assert_eq!(register_login("someone.rig1"), "someone.rig1");
 
-        let (first, second) = (reward_address(&name).unwrap(), reward_address(&name).unwrap());
+        // Block after block the same address, so that a payout is one coin: until the hour is over
+        use dahba_shielded::address::REWARD_ADDRESS_KEPT;
+        let start = std::time::Instant::now();
+        let first = reward_address_at(&name, start).unwrap();
+        assert_eq!(reward_address_at(&name, start + REWARD_ADDRESS_KEPT / 2).unwrap(), first);
+        assert_eq!(reward_address_at(&name, start + REWARD_ADDRESS_KEPT - std::time::Duration::from_secs(1)).unwrap(), first);
+        let second = reward_address_at(&name, start + REWARD_ADDRESS_KEPT).unwrap();
         assert_ne!(first, second);
+        assert_eq!(reward_address_at(&name, start + REWARD_ADDRESS_KEPT + REWARD_ADDRESS_KEPT / 2).unwrap(), second);
+        // A miner that signs in again, or with another machine, goes on with the same one
+        assert_eq!(register_login(&format!("{key}.rig2")), format!("{name}.rig2"));
+        assert_eq!(reward_address_at(&name, start + REWARD_ADDRESS_KEPT + REWARD_ADDRESS_KEPT / 2).unwrap(), second);
         for address in [&first, &second] {
             assert_eq!(address.version, Version::Shielded);
             assert!(address.to_string().starts_with("dahbadev1z"));
@@ -110,11 +136,11 @@ mod tests {
         let viewing_key = FullViewingKey::from(&spending_key);
         let key = MiningKey::new(viewing_key.to_ivk(Scope::External)).encode(NetworkType::Mainnet);
 
-        // A mining key: every block a new address of the wallet's
+        // A mining key: an address of the wallet's that is not the one the wallet shows
         let name = register(&key).unwrap();
         assert!(name.starts_with("dahba1z"));
         assert_eq!(check_miner(&name), Ok(()));
-        assert_ne!(reward_address(&name).unwrap(), reward_address(&name).unwrap());
+        assert_ne!(reward_address(&name).unwrap().to_string(), name);
 
         // A plain address, private or public, is turned away with a reason
         let plain = encode_address(NetworkType::Mainnet, &FullViewingKey::from(&spending_key).address_at(5u32, Scope::External));

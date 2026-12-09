@@ -14,12 +14,14 @@ use super::{VirtualStateProcessor, utxo_validation::UtxoProcessingContext};
 use crate::model::stores::shielded_tips::ShieldedTipsStoreReader;
 use dahba_shielded::{PoolError, PoolHead, reward::reward_commitment};
 use kaspa_consensus_core::{
+    BlockHashSet,
     errors::tx::TxResult,
     muhash::MuHashExtensions,
     shielded::{
-        COIN_POOL, ShieldedTip, TOKEN_POINTER_PARTS, anchor_outpoint, crosses_reward_anchor_interval, is_shielded_reward,
-        marker_entry, nullifier_outpoint, pool_anchor_outpoint, pool_bundles, tip_outpoint, token_pointer_entry,
-        token_pointer_outpoint, token_tip_outpoint,
+        COIN_POOL, OwedRewards, ShieldedTip, TOKEN_POINTER_PARTS, anchor_outpoint, crosses_reward_anchor_interval,
+        crosses_reward_payout_interval, is_shielded_reward, marker_entry, nullifier_outpoint, owed_pointer_outpoint,
+        owed_rewards_outpoint, pool_anchor_outpoint, pool_bundles, tip_outpoint, token_pointer_entry, token_pointer_outpoint,
+        token_tip_outpoint,
     },
     tx::{Transaction, TransactionOutpoint, TransactionOutput, UtxoEntry},
     utxo::{utxo_diff::UtxoDiff, utxo_view::UtxoView},
@@ -219,14 +221,36 @@ impl UtxoProcessingContext<'_> {
     /// score: rewards alone move the pool with every chain block, and an anchor record for each would
     /// only grow the UTXO set. A token's pool moves by bundles alone, so its new root always becomes an
     /// anchor. A mergeset which left a pool as it was leaves its records alone.
-    pub(super) fn seal_shielded(&mut self, selected_parent_utxo_view: &impl UtxoView, pov_daa_score: u64) {
-        let Some(pools) = self.shielded.pools.take() else { return };
-        if pools.coin_moved {
-            self.seal_coin_pool(&pools.coin, pools.coin_took_bundle, selected_parent_utxo_view, pov_daa_score);
+    ///
+    /// `anchors_when_due`: the chain block that reaches the interval makes the root of the coin's
+    /// pool an anchor whether or not its own mergeset moved the pool, if the root is not one yet.
+    /// Where rewards are added up they enter the pool at the block after a payout and at no other,
+    /// which is seldom one that reaches the interval: without this they could not be spent before
+    /// somebody's shielded transaction came by. Where every chain block pays rewards into the pool
+    /// the two rules say the same.
+    pub(super) fn seal_shielded(&mut self, selected_parent_utxo_view: &impl UtxoView, pov_daa_score: u64, anchors_when_due: bool) {
+        let pools = self.shielded.pools.take();
+        let coin_moved = pools.as_ref().is_some_and(|pools| pools.coin_moved);
+        if let Some(pools) = pools {
+            if pools.coin_moved {
+                self.seal_coin_pool(&pools.coin, pools.coin_took_bundle, selected_parent_utxo_view, pov_daa_score);
+            }
+            for (pool, token) in pools.tokens {
+                if token.moved {
+                    self.seal_token_pool(pool, token, pov_daa_score);
+                }
+            }
         }
-        for (pool, token) in pools.tokens {
-            if token.moved {
-                self.seal_token_pool(pool, token, pov_daa_score);
+
+        let (blue_score, mergeset_blues) = (self.ghostdag_data.blue_score, self.ghostdag_data.mergeset_blues.len() as u64);
+        if anchors_when_due
+            && !coin_moved
+            && !self.shielded.tip.is_empty()
+            && crosses_reward_anchor_interval(blue_score, mergeset_blues)
+        {
+            let outpoint = anchor_outpoint(&decode_tip(&self.shielded.tip).root());
+            if selected_parent_utxo_view.get(&outpoint).is_none() {
+                self.add_record(outpoint, marker_entry(pov_daa_score));
             }
         }
     }
@@ -278,6 +302,84 @@ impl UtxoProcessingContext<'_> {
     }
 }
 
+impl UtxoProcessingContext<'_> {
+    /// Closes the mergeset's rewards on a chain that adds them up (see [`OwedRewards`]): says what
+    /// the block's coinbase transaction has to pay (`reward_payout`), and writes the list of
+    /// rewards owed as the block leaves it.
+    ///
+    /// In this order: what the selected parent was owed for the red blocks it merged goes on the
+    /// list under the script its miner named, which only a block on top of it can know. If the
+    /// block is one that pays out, its coinbase pays the list as it then stands and the list
+    /// starts empty; else its coinbase pays nothing, or from a full list the scripts owed the
+    /// least (`OwedRewards::take_payout`). Then every blue block of the mergeset goes
+    /// on the list with its subsidy and its fees, and what the red ones bring is left under no
+    /// script for the next chain block. A block outside the DAA window brings its fees and no
+    /// subsidy, as it did when coinbase transactions paid the mergeset.
+    ///
+    /// Nothing here reads who mined the block itself, so the state a template is built on is the
+    /// state of the block whoever mines it.
+    pub(super) fn seal_owed_rewards(
+        &mut self,
+        selected_parent_utxo_view: &impl UtxoView,
+        pov_daa_score: u64,
+        mergeset_non_daa: &BlockHashSet,
+        scripts_at_most: usize,
+        payout_interval: u64,
+    ) {
+        const FITS: &str = "all the coins there will ever be fit in one amount";
+        let record = owed_rewards_outpoint(selected_parent_utxo_view).map(|outpoint| {
+            let entry =
+                selected_parent_utxo_view.get(&outpoint).expect("the pointer of the rewards owed names a record of the same UTXO set");
+            (outpoint, entry)
+        });
+        let mut owed = match &record {
+            Some((outpoint, entry)) => {
+                OwedRewards::from_utxo(outpoint, entry).expect("the entry the pointer names is the list of rewards owed")
+            }
+            None => OwedRewards::default(),
+        };
+
+        let unassigned = std::mem::take(&mut owed.unassigned);
+        owed.add(&self.mergeset_rewards[&self.ghostdag_data.selected_parent].script_public_key, unassigned).expect(FITS);
+
+        let (blue_score, mergeset_blues) = (self.ghostdag_data.blue_score, self.ghostdag_data.mergeset_blues.len() as u64);
+        let whole = crosses_reward_payout_interval(blue_score, mergeset_blues, payout_interval);
+        self.reward_payout = Some(owed.take_payout(whole, scripts_at_most));
+
+        for blue in self.ghostdag_data.mergeset_blues.iter().filter(|blue| !mergeset_non_daa.contains(blue)) {
+            let reward = &self.mergeset_rewards[blue];
+            owed.add(&reward.script_public_key, reward.subsidy + reward.total_fees).expect(FITS);
+        }
+        for red in self.ghostdag_data.mergeset_reds.iter() {
+            let reward = &self.mergeset_rewards[red];
+            let brings = if mergeset_non_daa.contains(red) { reward.total_fees } else { reward.subsidy + reward.total_fees };
+            owed.unassigned = owed.unassigned.checked_add(brings).expect(FITS);
+        }
+
+        // A list that stays as it is stays as one and the same record
+        let new_outpoint = owed.outpoint();
+        if record.as_ref().is_some_and(|(outpoint, _)| *outpoint == new_outpoint) {
+            return;
+        }
+        if let Some((outpoint, entry)) = &record {
+            self.remove_record(outpoint, entry);
+        }
+        self.add_record(new_outpoint, owed.entry(pov_daa_score));
+        // The pointer follows the record. A part that stays as it is stays as one and the same entry.
+        let old_parts = record.map(|(outpoint, _)| outpoint.transaction_id.to_le_u64());
+        let new_parts: [u64; TOKEN_POINTER_PARTS] = new_outpoint.transaction_id.to_le_u64();
+        for (index, part) in new_parts.into_iter().enumerate() {
+            let outpoint = owed_pointer_outpoint(index);
+            match old_parts.map(|old| old[index]) {
+                Some(old) if old == part => continue,
+                Some(old) => self.remove_record(&outpoint, &token_pointer_entry(old)),
+                None => {}
+            }
+            self.add_record(outpoint, token_pointer_entry(part));
+        }
+    }
+}
+
 impl VirtualStateProcessor {
     /// Reads the shielded tip of a UTXO-valid `block` out of the view of its UTXO set
     pub(super) fn shielded_tip_of(&self, block: Hash, utxo_view: &impl UtxoView) -> ShieldedTip {
@@ -295,7 +397,9 @@ impl VirtualStateProcessor {
 mod tests {
     use super::*;
     use crate::model::stores::ghostdag::GhostdagData;
-    use kaspa_consensus_core::{shielded::payload_size, subnets::SUBNETWORK_ID_SHIELDED, utxo::utxo_collection::UtxoCollection};
+    use kaspa_consensus_core::{
+        shielded::payload_size, subnets::SUBNETWORK_ID_SHIELDED, tx::ScriptPublicKey, utxo::utxo_collection::UtxoCollection,
+    };
 
     /// A shielded transaction as the pool sees it: only the action count, the value balance and the
     /// commitments matter there, since proofs are checked earlier
@@ -348,7 +452,7 @@ mod tests {
         let ghostdag_data = chain_block(5);
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), ShieldedTip::default());
         ctx.shielded.accept_rewards(&first);
-        ctx.seal_shielded(&utxo_set, 10);
+        ctx.seal_shielded(&utxo_set, 10, false);
         let tip = ctx.shielded.tip.clone();
         assert_eq!(tip.pool_balance, 1000);
         assert_eq!(ctx.mergeset_diff.add.len(), 1, "the tip record alone");
@@ -366,7 +470,7 @@ mod tests {
         let ghostdag_data = chain_block(REWARD_ANCHOR_INTERVAL);
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), tip.clone());
         ctx.shielded.accept_rewards(&coinbase(2));
-        ctx.seal_shielded(&utxo_set, 20);
+        ctx.seal_shielded(&utxo_set, 20, false);
         let anchored = ctx.shielded.tip.clone();
         assert_eq!(anchored.pool_balance, 2000);
         assert!(ctx.mergeset_diff.remove.contains_key(&tip.outpoint()), "the old tip record goes");
@@ -378,7 +482,7 @@ mod tests {
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), tip.clone());
         ctx.shielded.accept_rewards(&coinbase(3));
         assert!(ctx.shielded.accept(&shielded_tx(-7), &utxo_set));
-        ctx.seal_shielded(&utxo_set, 30);
+        ctx.seal_shielded(&utxo_set, 30, false);
         assert_eq!(ctx.shielded.tip.pool_balance, 2007);
         assert!(ctx.mergeset_diff.add.contains_key(&anchor_outpoint(&decode_tip(&ctx.shielded.tip).root())));
 
@@ -388,15 +492,51 @@ mod tests {
         ctx.shielded.accept_rewards(&Transaction::new(
             0,
             vec![],
-            vec![TransactionOutput::new(5, public)],
+            vec![TransactionOutput::new(5, public.clone())],
             0,
             SUBNETWORK_ID_COINBASE,
             0,
             vec![],
         ));
-        ctx.seal_shielded(&utxo_set, 40);
+        ctx.seal_shielded(&utxo_set, 40, false);
         assert!(ctx.mergeset_diff.add.is_empty() && ctx.mergeset_diff.remove.is_empty());
         assert_eq!(ctx.shielded.tip, tip);
+
+        // Where chain blocks go without paying into the pool (rewards that are added up enter it at
+        // the block after a payout and at no other), the block that reaches the mark anchors the
+        // root as it stands, which no block has anchored: what the pool holds can be spent
+        let root = anchor_outpoint(&decode_tip(&tip).root());
+        assert!(!utxo_set.contains_key(&root));
+        let ghostdag_data = chain_block(2 * REWARD_ANCHOR_INTERVAL);
+        let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), tip.clone());
+        ctx.seal_shielded(&utxo_set, 40, true);
+        assert!(ctx.mergeset_diff.remove.is_empty() && ctx.mergeset_diff.add.len() == 1 && ctx.mergeset_diff.add.contains_key(&root));
+        assert_eq!(ctx.shielded.tip, tip, "the pool itself is as it was");
+        let mut by_hand = MuHash::new();
+        by_hand.add_utxo(&root, &marker_entry(40));
+        assert_eq!(ctx.multiset_hash.finalize(), by_hand.finalize(), "the anchor is in the commitment");
+        // A block that does not reach a mark leaves it to the one that does
+        let ghostdag_data = chain_block(2 * REWARD_ANCHOR_INTERVAL - 1);
+        let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), tip.clone());
+        ctx.seal_shielded(&utxo_set, 39, true);
+        assert!(ctx.mergeset_diff.add.is_empty() && ctx.mergeset_diff.remove.is_empty());
+        // A root that is an anchor already is not made one again at the next mark
+        utxo_set.insert(root, marker_entry(40));
+        let ghostdag_data = chain_block(3 * REWARD_ANCHOR_INTERVAL);
+        let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), tip.clone());
+        ctx.seal_shielded(&utxo_set, 50, true);
+        assert!(ctx.mergeset_diff.add.is_empty() && ctx.mergeset_diff.remove.is_empty());
+        // And a pool nothing has entered yet has no root to anchor
+        let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), ShieldedTip::default());
+        ctx.seal_shielded(&UtxoCollection::new(), 50, true);
+        assert!(ctx.mergeset_diff.add.is_empty() && ctx.mergeset_diff.remove.is_empty());
+        // A block that reaches the mark and pays into the pool anchors the new root, as it did
+        let ghostdag_data = chain_block(3 * REWARD_ANCHOR_INTERVAL);
+        let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), tip.clone());
+        ctx.shielded.accept_rewards(&coinbase(4));
+        ctx.seal_shielded(&utxo_set, 50, true);
+        assert_eq!(ctx.mergeset_diff.add.len(), 2, "a new tip record and its anchor, and no other");
+        assert!(ctx.mergeset_diff.add.contains_key(&anchor_outpoint(&decode_tip(&ctx.shielded.tip).root())));
     }
 
     /// A transaction that carries a list of bundles, as the pools see it: for each, the pool, the
@@ -447,7 +587,7 @@ mod tests {
         // The coin's pool is not touched, and the UTXO set gains no coins.
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), ShieldedTip::default());
         assert!(ctx.shielded.accept(&pools_tx(&[(token, -7, 1)]), &utxo_set));
-        ctx.seal_shielded(&utxo_set, 10);
+        ctx.seal_shielded(&utxo_set, 10, false);
         assert!(ctx.shielded.tip.is_empty(), "the coin's pool stays as it was");
         assert_eq!((ctx.mergeset_diff.add.len(), ctx.mergeset_diff.remove.len()), (1 + TOKEN_POINTER_PARTS + 1, 0));
         assert!(ctx.mergeset_diff.add.values().all(|entry| entry.amount == 0));
@@ -464,7 +604,7 @@ mod tests {
         // anchor stays (a note may still be spent from it) and the new root is one too
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), ctx.multiset_hash.clone(), ShieldedTip::default());
         assert!(ctx.shielded.accept(&pools_tx(&[(token, 3, 3)]), &utxo_set));
-        ctx.seal_shielded(&utxo_set, 20);
+        ctx.seal_shielded(&utxo_set, 20, false);
         assert_eq!(ctx.mergeset_diff.remove.len(), 1 + TOKEN_POINTER_PARTS, "the old tip record and the old pointer");
         assert_eq!(ctx.mergeset_diff.add.len(), 1 + TOKEN_POINTER_PARTS + 1);
         apply(&mut utxo_set, &ctx.mergeset_diff);
@@ -482,7 +622,7 @@ mod tests {
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), ctx.multiset_hash.clone(), ShieldedTip::default());
         assert!(!ctx.shielded.accept(&pools_tx(&[(token, 5, 5)]), &utxo_set));
         assert!(!ctx.shielded.accept(&pools_tx(&[(other, 1, 5)]), &utxo_set), "a pool nothing was paid into holds nothing");
-        ctx.seal_shielded(&utxo_set, 30);
+        ctx.seal_shielded(&utxo_set, 30, false);
         assert!(ctx.mergeset_diff.add.is_empty() && ctx.mergeset_diff.remove.is_empty());
         assert_eq!(ctx.multiset_hash.finalize(), sealed);
 
@@ -492,7 +632,7 @@ mod tests {
         assert!(!ctx.shielded.accept(&pools_tx(&[(token, 1, 7)]), &utxo_set), "it is empty now");
         assert!(ctx.shielded.accept(&pools_tx(&[(token, -2, 9)]), &utxo_set));
         assert!(ctx.shielded.accept(&pools_tx(&[(token, 1, 11)]), &utxo_set), "and holds two again");
-        ctx.seal_shielded(&utxo_set, 40);
+        ctx.seal_shielded(&utxo_set, 40, false);
         apply(&mut utxo_set, &ctx.mergeset_diff);
         assert_eq!(token_state(token, &utxo_set).unwrap().0, 1);
         assert_eq!(utxo_set.len(), 1 + TOKEN_POINTER_PARTS + 3, "one more anchor: the root the mergeset ends on");
@@ -510,7 +650,7 @@ mod tests {
         assert!(!ctx.shielded.accept(&pools_tx(&[(token, 0, 1)]), &utxo_set), "nothing was paid into it");
         assert!(!ctx.shielded.accept(&pools_tx(&[(token, 1, 1)]), &utxo_set));
         assert!(!ctx.shielded.accept(&pools_tx(&[(COIN_POOL, -5, 1), (token, 0, 3)]), &utxo_set), "paying coins does not open it");
-        ctx.seal_shielded(&utxo_set, 10);
+        ctx.seal_shielded(&utxo_set, 10, false);
         assert!(ctx.mergeset_diff.add.is_empty() && ctx.shielded.tip.is_empty(), "no record of the name is left behind");
         // The coin's own pool was open from the first block
         assert!(ctx.shielded.accept(&pools_tx(&[(COIN_POOL, 0, 1)]), &utxo_set));
@@ -521,7 +661,7 @@ mod tests {
         assert!(ctx.shielded.accept(&pools_tx(&[(token, -1, 1)]), &utxo_set));
         assert!(ctx.shielded.accept(&pools_tx(&[(token, 0, 3)]), &utxo_set));
         assert!(ctx.shielded.accept(&pools_tx(&[(token, 1, 5)]), &utxo_set));
-        ctx.seal_shielded(&utxo_set, 10);
+        ctx.seal_shielded(&utxo_set, 10, false);
         apply(&mut utxo_set, &ctx.mergeset_diff);
         assert_eq!(token_state(token, &utxo_set).unwrap().0, 0);
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), ShieldedTip::default());
@@ -538,7 +678,7 @@ mod tests {
         // Coins and two tokens enter their pools in one transaction
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), ShieldedTip::default());
         assert!(ctx.shielded.accept(&pools_tx(&[(COIN_POOL, -100, 1), (token, -7, 3), (other, -9, 5)]), &utxo_set));
-        ctx.seal_shielded(&utxo_set, 10);
+        ctx.seal_shielded(&utxo_set, 10, false);
         apply(&mut utxo_set, &ctx.mergeset_diff);
         let coin_tip = ctx.shielded.tip.clone();
         assert_eq!(coin_tip.pool_balance, 100);
@@ -556,7 +696,7 @@ mod tests {
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), coin_tip.clone());
         assert!(!ctx.shielded.accept(&pools_tx(&[(COIN_POOL, 50, 7), (token, 7, 9), (other, 10, 11)]), &utxo_set));
         assert!(!ctx.shielded.accept(&pools_tx(&[(COIN_POOL, 101, 7), (token, 1, 9)]), &utxo_set), "the first one does");
-        ctx.seal_shielded(&utxo_set, 20);
+        ctx.seal_shielded(&utxo_set, 20, false);
         assert!(ctx.mergeset_diff.add.is_empty() && ctx.mergeset_diff.remove.is_empty());
         assert_eq!(ctx.shielded.tip, coin_tip);
         assert_eq!(utxo_set, before);
@@ -568,7 +708,7 @@ mod tests {
         assert!(ctx.shielded.accept(&pools_tx(&[(COIN_POOL, 100, 9)]), &utxo_set));
         assert!(!ctx.shielded.accept(&pools_tx(&[(COIN_POOL, 1, 11)]), &utxo_set), "the tokens in their pools are no coins");
         // A transaction that moves only tokens leaves the coin's pool alone
-        ctx.seal_shielded(&utxo_set, 20);
+        ctx.seal_shielded(&utxo_set, 20, false);
         apply(&mut utxo_set, &ctx.mergeset_diff);
         assert_eq!((ctx.shielded.tip.pool_balance, token_state(token, &utxo_set).unwrap().0), (0, 0));
         assert_eq!(token_state(other, &utxo_set).unwrap().0, 9);
@@ -576,7 +716,7 @@ mod tests {
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), ctx.shielded.tip.clone());
         assert!(ctx.shielded.accept(&pools_tx(&[(other, -1, 13)]), &utxo_set));
         let coin_tip = ctx.shielded.tip.clone();
-        ctx.seal_shielded(&utxo_set, 30);
+        ctx.seal_shielded(&utxo_set, 30, false);
         assert_eq!(ctx.shielded.tip, coin_tip);
         assert!(ctx.mergeset_diff.add.keys().chain(ctx.mergeset_diff.remove.keys()).all(|outpoint| *outpoint != coin_tip.outpoint()));
     }
@@ -594,7 +734,7 @@ mod tests {
         let mut past = UtxoCollection::new();
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), ShieldedTip::default());
         assert!(ctx.shielded.accept(&pools_tx(&[(token, -10, 1)]), &past));
-        ctx.seal_shielded(&past, 10);
+        ctx.seal_shielded(&past, 10, false);
         apply(&mut past, &ctx.mergeset_diff);
         let past_commitment = ctx.multiset_hash.clone();
 
@@ -604,7 +744,7 @@ mod tests {
             for tx in txs {
                 assert!(ctx.shielded.accept(tx, &past));
             }
-            ctx.seal_shielded(&past, 20);
+            ctx.seal_shielded(&past, 20, false);
             let mut utxo_set = past.clone();
             apply(&mut utxo_set, &ctx.mergeset_diff);
             (ctx.mergeset_diff, utxo_set, ctx.multiset_hash.finalize())
@@ -655,7 +795,7 @@ mod tests {
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), ShieldedTip::default());
         assert!(ctx.shielded.accept(&Transaction::new(0, vec![], vec![], 0, Default::default(), 0, vec![]), &utxo_set));
         assert!(!ctx.shielded.accept(&shielded_tx(5), &utxo_set));
-        ctx.seal_shielded(&utxo_set, 10);
+        ctx.seal_shielded(&utxo_set, 10, false);
         assert!(ctx.mergeset_diff.add.is_empty() && ctx.mergeset_diff.remove.is_empty(), "no record is written");
         assert!(ctx.shielded.tip.is_empty());
         assert_eq!(ctx.multiset_hash.finalize(), untouched_hash);
@@ -663,7 +803,7 @@ mod tests {
         // Seven coins go in: the first tip record and the first anchor
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), MuHash::new(), ShieldedTip::default());
         assert!(ctx.shielded.accept(&shielded_tx(-7), &utxo_set));
-        ctx.seal_shielded(&utxo_set, 10);
+        ctx.seal_shielded(&utxo_set, 10, false);
         let tip = ctx.shielded.tip.clone();
         assert_eq!(tip.pool_balance, 7);
         assert_eq!(ctx.mergeset_diff.add.len(), 2);
@@ -677,7 +817,7 @@ mod tests {
         // the pool holds) leaves the tip record and the anchor exactly as they are
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), ctx.multiset_hash.clone(), tip.clone());
         assert!(!ctx.shielded.accept(&shielded_tx(8), &utxo_set));
-        ctx.seal_shielded(&utxo_set, 20);
+        ctx.seal_shielded(&utxo_set, 20, false);
         assert!(ctx.mergeset_diff.add.is_empty() && ctx.mergeset_diff.remove.is_empty(), "no record is touched");
         assert_eq!(ctx.shielded.tip, tip);
         assert_eq!(ctx.multiset_hash.finalize(), sealed_hash);
@@ -686,10 +826,185 @@ mod tests {
         let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), ctx.multiset_hash.clone(), tip.clone());
         assert!(!ctx.shielded.accept(&shielded_tx(8), &utxo_set));
         assert!(ctx.shielded.accept(&shielded_tx(3), &utxo_set));
-        ctx.seal_shielded(&utxo_set, 30);
+        ctx.seal_shielded(&utxo_set, 30, false);
         assert_eq!(ctx.shielded.tip.pool_balance, 4);
         assert_eq!(ctx.mergeset_diff.remove.len(), 1, "the old tip record goes");
         assert!(ctx.mergeset_diff.remove.contains_key(&tip.outpoint()));
         assert_eq!(ctx.mergeset_diff.add.len(), 2, "a new tip record and a new anchor come");
+    }
+
+    /// One chain block of the rewards owed, by hand: the blocks it merges with what each earned,
+    /// and what it leaves behind
+    struct OwedStep {
+        blue_score: u64,
+        /// The selected parent first
+        blues: Vec<(u64, u64, u8)>,
+        reds: Vec<(u64, u64, u8)>,
+        /// Of the blocks above, by place among blues and then reds, those outside the DAA window
+        non_daa: Vec<usize>,
+        /// How many scripts the list holds before it pays some
+        list_holds: usize,
+    }
+
+    impl OwedStep {
+        /// Works the step out on `utxo_set` and says what the block's coinbase must pay and what
+        /// the record holds after it
+        fn run(self, utxo_set: &mut UtxoCollection, commitment: &mut MuHash) -> (Vec<(ScriptPublicKey, u64)>, OwedRewards) {
+            use kaspa_consensus_core::coinbase::BlockRewardData;
+            use std::sync::Arc;
+
+            let hash_of = |place: usize| Hash::from_u64_word(self.blue_score * 1_000 + place as u64 + 1);
+            let blues: Vec<Hash> = (0..self.blues.len()).map(hash_of).collect();
+            let reds: Vec<Hash> = (self.blues.len()..self.blues.len() + self.reds.len()).map(hash_of).collect();
+            let non_daa: BlockHashSet = self.non_daa.iter().map(|place| hash_of(*place)).collect();
+            let ghostdag_data = GhostdagData {
+                blue_score: self.blue_score,
+                selected_parent: blues[0],
+                mergeset_blues: Arc::new(blues.clone()),
+                mergeset_reds: Arc::new(reds.clone()),
+                ..Default::default()
+            };
+            let mut ctx = UtxoProcessingContext::new((&ghostdag_data).into(), commitment.clone(), ShieldedTip::default());
+            for (hash, (subsidy, fees, miner)) in blues.iter().chain(reds.iter()).zip(self.blues.iter().chain(self.reds.iter())) {
+                ctx.mergeset_rewards.insert(*hash, BlockRewardData::new(*subsidy, *fees, miner_script(*miner)));
+            }
+            ctx.seal_owed_rewards(&*utxo_set, self.blue_score * 10, &non_daa, self.list_holds, REWARD_PAYOUT_INTERVAL);
+            apply(utxo_set, &ctx.mergeset_diff);
+            *commitment = ctx.multiset_hash.clone();
+
+            let outpoint = owed_rewards_outpoint(&*utxo_set).expect("a chain that added up a reward has the record");
+            let owed = OwedRewards::from_utxo(&outpoint, &utxo_set[&outpoint]).expect("the pointer names the record");
+            (ctx.reward_payout.expect("a block under the rule is told what its coinbase pays"), owed)
+        }
+    }
+
+    /// The interval the steps below are worked out with
+    const REWARD_PAYOUT_INTERVAL: u64 = 1_000;
+
+    fn miner_script(miner: u8) -> ScriptPublicKey {
+        ScriptPublicKey::from_vec(0, vec![miner; 34])
+    }
+
+    /// The commitment of a UTXO set worked out from nothing but its entries
+    fn commitment_of(utxo_set: &UtxoCollection) -> Hash {
+        let mut commitment = MuHash::new();
+        for (outpoint, entry) in utxo_set.iter() {
+            commitment.add_utxo(outpoint, entry);
+        }
+        commitment.finalize()
+    }
+
+    /// Block rewards are added to the list by miner, the reward of red blocks waits one block for the
+    /// name of the miner who merged them, and the list is paid whole where the blue score passes a
+    /// multiple of the interval. Nothing is paid twice and nothing is lost on the way.
+    #[test]
+    fn rewards_owed_are_listed_by_miner_and_paid_whole_at_set_blocks() {
+        let (mut utxo_set, mut commitment) = (UtxoCollection::new(), MuHash::new());
+        let (a, b, c) = (miner_script(1), miner_script(2), miner_script(3));
+        let k = kaspa_consensus_core::shielded::REWARD_SCRIPTS_AT_MOST;
+        assert!(owed_rewards_outpoint(&utxo_set).is_none());
+
+        // The first block under the rule: no record yet. Its coinbase pays nothing, and what its two
+        // blue blocks earned is on the list in the order they came.
+        let step = OwedStep { blue_score: 2, blues: vec![(100, 0, 1), (50, 0, 2)], reds: vec![], non_daa: vec![], list_holds: k };
+        let (payout, owed) = step.run(&mut utxo_set, &mut commitment);
+        assert!(payout.is_empty());
+        assert_eq!((owed.unassigned, owed.owed.clone()), (0, vec![(a.clone(), 100), (b.clone(), 50)]));
+        assert_eq!(utxo_set.len(), 1 + TOKEN_POINTER_PARTS, "the record and the parts of its pointer");
+        assert!(utxo_set.values().all(|entry| entry.amount == 0), "a record is no coin");
+        assert_eq!(commitment.finalize(), commitment_of(&utxo_set));
+
+        // A block that merges two red blocks, one of them outside the DAA window: fees and all of the
+        // one, the fees alone of the other, held with no name on them. The block is its own miner's
+        // business: nothing here reads who mined it.
+        let step =
+            OwedStep { blue_score: 3, blues: vec![(100, 3, 3)], reds: vec![(70, 2, 9), (60, 1, 9)], non_daa: vec![2], list_holds: k };
+        let (payout, owed) = step.run(&mut utxo_set, &mut commitment);
+        assert!(payout.is_empty());
+        assert_eq!((owed.unassigned, owed.owed.clone()), (73, vec![(a.clone(), 100), (b.clone(), 50), (c.clone(), 103)]));
+        assert_eq!(utxo_set.len(), 1 + TOKEN_POINTER_PARTS, "the record before it is gone");
+        assert_eq!(commitment.finalize(), commitment_of(&utxo_set));
+
+        // The next block has that block as its selected parent and so knows its miner: the held
+        // amount goes on the list under that name, then the block's own blue blocks. A blue block
+        // outside the DAA window earns nothing, as before the rule.
+        let step = OwedStep { blue_score: 5, blues: vec![(100, 0, 1), (40, 5, 2)], reds: vec![], non_daa: vec![1], list_holds: k };
+        let (payout, owed) = step.run(&mut utxo_set, &mut commitment);
+        assert!(payout.is_empty());
+        assert_eq!((owed.unassigned, owed.owed.clone()), (0, vec![(a.clone(), 273), (b.clone(), 50), (c.clone(), 103)]));
+        let listed = owed.total();
+        assert_eq!(listed, 100 + 50 + 103 + 73 + 100);
+
+        // A block that earned nothing changes nothing: the same record, not a new one like it
+        let step = OwedStep { blue_score: 6, blues: vec![(0, 0, 3)], reds: vec![], non_daa: vec![], list_holds: k };
+        let before = utxo_set.clone();
+        let (payout, _) = step.run(&mut utxo_set, &mut commitment);
+        assert!(payout.is_empty());
+        assert_eq!(utxo_set, before);
+
+        // The block before a multiple of the interval pays nothing yet, with a red reward waiting
+        let step = OwedStep {
+            blue_score: REWARD_PAYOUT_INTERVAL - 1,
+            blues: vec![(10, 0, 2)],
+            reds: vec![(7, 0, 9)],
+            non_daa: vec![],
+            list_holds: k,
+        };
+        let (payout, owed) = step.run(&mut utxo_set, &mut commitment);
+        assert!(payout.is_empty());
+        assert_eq!((owed.unassigned, owed.owed.clone()), (7, vec![(a.clone(), 273), (b.clone(), 60), (c.clone(), 103)]));
+
+        // The block that passes the multiple pays the list whole, the waiting amount with it under
+        // its selected parent's miner, one output a miner, and starts the list again with what its
+        // own blocks earned
+        let step = OwedStep {
+            blue_score: REWARD_PAYOUT_INTERVAL + 1,
+            blues: vec![(100, 0, 3), (100, 0, 3)],
+            reds: vec![(30, 0, 9)],
+            non_daa: vec![],
+            list_holds: k,
+        };
+        let (payout, owed) = step.run(&mut utxo_set, &mut commitment);
+        assert_eq!(payout, vec![(a.clone(), 273), (b.clone(), 60), (c.clone(), 110)]);
+        assert_eq!((owed.unassigned, owed.owed.clone()), (30, vec![(c.clone(), 200)]));
+        assert_eq!(utxo_set.len(), 1 + TOKEN_POINTER_PARTS);
+        assert_eq!(commitment.finalize(), commitment_of(&utxo_set));
+
+        // A list that has as many miners on it as the rule lets it hold pays those owed the least at
+        // once, wherever the blue score stands, and keeps the half owed the most (here one of three)
+        let step = OwedStep {
+            blue_score: REWARD_PAYOUT_INTERVAL + 2,
+            blues: vec![(100, 0, 1)],
+            reds: vec![],
+            non_daa: vec![],
+            list_holds: 3,
+        };
+        let (payout, owed) = step.run(&mut utxo_set, &mut commitment);
+        assert!(
+            payout.is_empty(),
+            "two miners on the list with the waiting amount, which goes to this block's selected parent: not full"
+        );
+        assert_eq!((owed.unassigned, owed.owed.clone()), (0, vec![(c.clone(), 200), (a.clone(), 130)]));
+        let step = OwedStep {
+            blue_score: REWARD_PAYOUT_INTERVAL + 3,
+            blues: vec![(100, 0, 2)],
+            reds: vec![],
+            non_daa: vec![],
+            list_holds: 3,
+        };
+        let (payout, owed) = step.run(&mut utxo_set, &mut commitment);
+        assert!(payout.is_empty(), "two miners: not full");
+        assert_eq!(owed.owed.len(), 3);
+        let step = OwedStep {
+            blue_score: REWARD_PAYOUT_INTERVAL + 4,
+            blues: vec![(100, 0, 2)],
+            reds: vec![],
+            non_daa: vec![],
+            list_holds: 3,
+        };
+        let (payout, owed) = step.run(&mut utxo_set, &mut commitment);
+        assert_eq!(payout, vec![(a.clone(), 130), (b.clone(), 100)]);
+        assert_eq!((owed.unassigned, owed.owed.clone()), (0, vec![(c.clone(), 200), (b.clone(), 100)]));
+        assert_eq!(commitment.finalize(), commitment_of(&utxo_set));
     }
 }

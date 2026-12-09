@@ -2049,6 +2049,8 @@ const DESK_SHOWN = "dahba.desk.shown";
 const DESK_INFO = "dahba.desk";
 /** Set once the wallet has asked where to pay dollars in: from then on it listens for them */
 const DESK_ASKED = "dahba.desk.asked";
+/** A desk that did not answer, or did not name its token, is asked again after this long, in milliseconds */
+const DESK_ASKED_AGAIN_AFTER = 10_000;
 
 function kept<T>(key: string): T | null {
   try {
@@ -2084,17 +2086,31 @@ function useDollars(network: string | undefined, upToDate: boolean, tokens: Toke
   useEffect(() => {
     if (!at) return setInfo(null);
     let alive = true;
+    let again: ReturnType<typeof setTimeout> | undefined;
     setInfo(keptInfo(at));
-    desk
-      .info(at)
-      .then((told) => {
-        if (!alive) return;
-        setInfo(told);
-        keep(DESK_INFO, { at, info: told });
-      })
-      .catch(() => undefined);
+    // A desk that cannot be reached, or that does not name its token (it has just started), is
+    // asked again. Its answer without a token does not take the place of one that named it: Home
+    // would go back to the two balances of before, for as long as the app stays open.
+    const ask = () =>
+      desk
+        .info(at)
+        .then((told) => {
+          if (!alive) return;
+          if (told.token) {
+            setInfo(told);
+            keep(DESK_INFO, { at, info: told });
+          } else {
+            setInfo((was) => (was?.token ? was : told));
+            again = setTimeout(ask, DESK_ASKED_AGAIN_AFTER);
+          }
+        })
+        .catch(() => {
+          if (alive) again = setTimeout(ask, DESK_ASKED_AGAIN_AFTER);
+        });
+    ask();
     return () => {
       alive = false;
+      clearTimeout(again);
     };
   }, [at]);
   const token = info?.token && tokens?.on ? tokens.tokens.find((row) => row.id === info.token) : undefined;

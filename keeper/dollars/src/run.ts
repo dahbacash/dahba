@@ -45,6 +45,9 @@ export interface RunSettings {
   gasLow: Record<Chain, bigint>;
 }
 
+/** The keeper is taken to be there for this long after it last answered, in milliseconds */
+export const KEEPER_HEARD_FOR = 60_000;
+
 /** Why payouts stop when the dollars held do not cover the token that is out */
 export const SHORT = "The dollars held are less than the token that is out.";
 
@@ -55,7 +58,14 @@ export interface Listeners {
 }
 
 export class Runner {
+  /**
+   * What the keeper said last. It stays while the keeper is asked again and while it does not
+   * answer: the wallets draw their screens from it (which token the dollar is, its ticker), and
+   * none of that changes. A turn's own work goes by what the keeper said in that turn.
+   */
   status: KeeperStatus | undefined;
+  /** When the keeper last answered; undefined until it has */
+  private heardAt: number | undefined;
   /** Requests on Dahba that are not deep enough to pay yet */
   waiting: Request[] = [];
   /** The dollars held on every chain, and the token out, when last counted */
@@ -74,6 +84,11 @@ export class Runner {
     this.listeners = listeners;
     this.settings = settings;
     this.clock = clock;
+  }
+
+  /** Whether the keeper answered a little while ago */
+  heard(): boolean {
+    return this.heardAt !== undefined && this.clock() - this.heardAt < KEEPER_HEARD_FOR;
   }
 
   /** A chain said something reached this deposit address */
@@ -103,11 +118,15 @@ export class Runner {
         world.log(`${what}: ${(why as Error).message}`);
       }
     };
-    await step("the keeper", async () => {
-      this.status = undefined;
-      this.status = await world.keeper.status();
+    const said = await world.keeper.status().catch((why: Error) => {
+      world.log(`the keeper: ${why.message}`);
+      return undefined;
     });
-    const terms = this.status?.terms;
+    if (said) {
+      this.status = said;
+      this.heardAt = now;
+    }
+    const terms = said?.terms;
     if (terms) {
       await step("the market's moves", async () => {
         for (const move of await readMoves(world, terms)) {
@@ -125,7 +144,7 @@ export class Runner {
     if (all) this.lookAtAllAt = now + this.settings.lookAtAllEvery;
     if (now >= this.countAt) {
       this.countAt = now + this.settings.countEvery;
-      await step("the count", () => this.count(now));
+      await step("the count", () => this.count(now, said?.out));
     }
     this.listeners.tell(world.book, this.waiting);
   }
@@ -135,9 +154,8 @@ export class Runner {
    * in before the token goes out, and the token comes back before dollars go out, so held is
    * never the smaller one unless something is wrong: then nothing more is paid or taken in.
    */
-  private async count(now: number): Promise<void> {
+  private async count(now: number, out: string | null | undefined): Promise<void> {
     const { world } = this;
-    const out = this.status?.out;
     if (out === null || out === undefined) return;
     let held = 0n;
     for (const side of world.sides.values()) {

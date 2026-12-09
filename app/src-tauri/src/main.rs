@@ -235,10 +235,19 @@ const HEADERS_AHEAD_AT_MOST: u64 = 10;
 /// than that, would fall without end; the next miner without this limit would then flood the network.
 /// At half of that a miner alone settles at ten a second with a search of the other half.
 const OWN_BLOCKS_APART: Duration = Duration::from_millis(50);
-/// While it mines on its own node, the app asks the network's always-on node this often whether it
-/// knows the block that was this app's newest at the asking before. A block is at every node of the
-/// network a second or two after it was found.
+/// While it mines, the app asks the network's always-on node this often how far the chain goes, and
+/// whether the block that was this app's newest at the asking before is in its chain. A block is at
+/// every node of the network, and under a newer one, a second or two after it was found.
 const SERVER_ASKED_OF_OUR_BLOCKS_EVERY: Duration = Duration::from_secs(5);
+/// For how long this app's node may neither have the chain nor fetch it, while the network's node
+/// serves the mining, before the app starts again by itself. A node that starts anew finds the
+/// others and fetches what it lacks; one that has lost them does not always find back.
+const OUT_OF_STEP_AT_MOST: Duration = Duration::from_secs(3 * 60);
+/// An app does not start again for that before it has run this long: a node needs its first
+/// minutes to reach the others, and an app that started again for it must not do so in a row.
+const REJOINS_NOT_BEFORE: Duration = Duration::from_secs(10 * 60);
+/// How often the app looks whether its node has been out of step for too long
+const OUT_OF_STEP_LOOKED_AT_EVERY: Duration = Duration::from_secs(15);
 /// Fetching the chain is two passes: the headers of all blocks, then the blocks. The window shows
 /// one figure for both, and this is the part of it the headers get: about the part of the time they take.
 const HEADERS_SHARE: f32 = 0.15;
@@ -679,6 +688,20 @@ impl Spent {
         }
         *self = Self::default();
     }
+}
+
+/// Whether this app's node has gone on apart from the network, by what the network's node (itself
+/// with the network) said of a block that was this app's newest seconds ago. `blue` is how that
+/// node's chain holds the block: as one that counts, as one that stood too far aside to count, or
+/// (None) not at all. `newest` is whether the block is that node's own newest, which no block can
+/// have taken in yet.
+///
+/// That the node has seen the block says nothing. It keeps the blocks of a miner that went on
+/// alone, beside its chain, and such a miner would be told that all is well while every block it
+/// makes is lost. A block that is in the chain but does not count was built on an end the network
+/// had long left: its maker is not hearing of the others' blocks either.
+fn apart_by(blue: Option<bool>, newest: bool) -> bool {
+    !newest && blue != Some(true)
 }
 
 /// Does `work` on a thread of its own and waits for it, for `limit` at most. Whether it was done by
@@ -1465,6 +1488,14 @@ fn takes_by_itself(moment: &Moment) -> bool {
         }
 }
 
+/// Whether this is a moment at which the app may start again because its node is out of step with
+/// the network: nobody is at the window, and no payment is on its way out. It does not go by the
+/// setting for updates: until the node is back the wallet shows a chain that is behind, and the
+/// mining leans on somebody else's node.
+fn rejoins_unasked(moment: &Moment) -> bool {
+    moment.open_for >= REJOINS_NOT_BEFORE && !moment.sending && moment.quiet_for.is_none_or(|quiet| quiet >= UPDATE_WAITS_FOR_QUIET)
+}
+
 /// How long the app waits after `failed` tries in a row to take a newer version by itself
 fn tries_update_again_after(failed: u32) -> Duration {
     UPDATE_TRIES_AGAIN.saturating_mul(1u32 << failed.saturating_sub(1).min(16)).min(UPDATE_WAITS_AT_MOST)
@@ -1621,10 +1652,11 @@ fn started_with_computer() -> bool {
     std::env::args().any(|arg| arg == WITH_COMPUTER)
 }
 
-/// How many reward addresses a wallet with a password makes for the app that opens next. One is
-/// named by each block that app finds, so this many blocks are found before an address is named
-/// a second time, which would tell that the two blocks are one miner's.
-const REWARD_ADDRESSES_CARRIED: usize = 100_000;
+/// How many reward addresses a wallet with a password makes for the app that opens next. That app
+/// names each of them for an hour (`REWARD_ADDRESS_KEPT`), so it mines for some twelve weeks with
+/// its wallet shut before an address is named a second time, which would tell that the blocks of
+/// the two hours are one miner's.
+const REWARD_ADDRESSES_CARRIED: usize = 2_000;
 
 /// Reward addresses a wallet with a password made before the app started again for a newer
 /// version of itself. That app comes up with the wallet shut, and making an address takes a key
@@ -1632,44 +1664,57 @@ const REWARD_ADDRESSES_CARRIED: usize = 100_000;
 /// what the wallet receives. An address shows nobody anything.
 struct Carried {
     addresses: Vec<kaspa_addresses::Address>,
-    /// How many blocks named one of them: the next block names the next, and after the last the first again
+    /// How many of them a mining has named: it moves on to the next, and after the last to the first again
     next: AtomicUsize,
     /// The wallet's own maker of addresses, from the moment its password is typed
     wallet: OnceLock<dahba_wallet::RewardAddresses>,
 }
 
-/// Where the rewards of a mining go
-enum Rewards {
-    /// To the wallet that was open when it began: a new private address with every block
+/// Where the rewards of a mining go, and the address its blocks name for the time being. Rewards
+/// are added up by address and paid out every ten minutes, so the blocks name one address for an
+/// hour and are paid one coin a payout, and not a new one each and a coin a block.
+struct Rewards {
+    from: RewardsFrom,
+    kept: dahba_wallet::KeptAddress<kaspa_addresses::Address>,
+}
+
+enum RewardsFrom {
+    /// To the wallet that was open when it began: a private address of its own
     Wallet(dahba_wallet::RewardAddresses),
     /// To a wallet nobody has opened since the app started again
     Carried(Arc<Carried>),
 }
 
 impl Rewards {
-    /// The address the next block names
-    fn next(&self) -> kaspa_addresses::Address {
-        match self {
-            Self::Wallet(wallet) => wallet.next(),
-            Self::Carried(carried) => match carried.wallet.get() {
-                Some(wallet) => wallet.next(),
-                None => carried.addresses[carried.next.load(Ordering::Relaxed) % carried.addresses.len()].clone(),
-            },
-        }
+    fn wallet(wallet: dahba_wallet::RewardAddresses) -> Self {
+        Self { from: RewardsFrom::Wallet(wallet), kept: Default::default() }
     }
 
-    /// A block was found: it named the address `next` gave
-    fn found(&self) {
-        if let Self::Carried(carried) = self {
-            carried.next.fetch_add(1, Ordering::Relaxed);
-        }
+    fn carried(carried: Arc<Carried>) -> Self {
+        Self { from: RewardsFrom::Carried(carried), kept: Default::default() }
+    }
+
+    /// The address the next block names
+    fn next(&self) -> kaspa_addresses::Address {
+        self.next_at(Instant::now())
+    }
+
+    /// The same for a block made at `now`
+    fn next_at(&self, now: Instant) -> kaspa_addresses::Address {
+        self.kept.get_at(now, || match &self.from {
+            RewardsFrom::Wallet(wallet) => wallet.next(),
+            RewardsFrom::Carried(carried) => match carried.wallet.get() {
+                Some(wallet) => wallet.next(),
+                None => carried.addresses[carried.next.fetch_add(1, Ordering::Relaxed) % carried.addresses.len()].clone(),
+            },
+        })
     }
 
     /// Addresses for the app that opens next, none of them named by a block yet where that can be
     fn to_carry(&self) -> Vec<kaspa_addresses::Address> {
-        match self {
-            Self::Wallet(wallet) => wallet.many(REWARD_ADDRESSES_CARRIED),
-            Self::Carried(carried) => match carried.wallet.get() {
+        match &self.from {
+            RewardsFrom::Wallet(wallet) => wallet.many(REWARD_ADDRESSES_CARRIED),
+            RewardsFrom::Carried(carried) => match carried.wallet.get() {
                 Some(wallet) => wallet.many(REWARD_ADDRESSES_CARRIED),
                 None => {
                     let from = carried.next.load(Ordering::Relaxed) % carried.addresses.len();
@@ -1722,11 +1767,17 @@ struct App {
     whole: Mutex<Option<(bool, Instant)>>,
     /// The blue score of the network's newest block, as that node named it when the wallet last read through it
     server_newest: AtomicU64,
-    /// Set while the network's node, itself with the network, does not know a block that was this
-    /// app's newest seconds ago: this app's node has gone on apart from the others
+    /// Set while the network's node, itself with the network, does not have in its chain a block
+    /// that was this app's newest seconds ago: this app's node has gone on apart from the others
     apart: Arc<AtomicBool>,
     /// Whether that is being asked just now
     asking_of_our_blocks: Arc<AtomicBool>,
+    /// How far the network's node said the chain goes when it was last asked of this app's blocks
+    /// (the count every node agrees on). Zero until it has said so in this mining.
+    server_chain: Arc<AtomicU64>,
+    /// Set while the app mines through the network's node and its own node has neither had the
+    /// chain nor fetched it for `OUT_OF_STEP_AT_MOST`
+    out_of_step: AtomicBool,
     /// How many hashes the mining has tried since the app started
     hashes: Arc<AtomicU64>,
     /// Whether the wallet combines the pieces of its private balance by itself (a setting, on at first)
@@ -1811,6 +1862,8 @@ impl App {
             server_newest: AtomicU64::new(0),
             apart: Arc::new(AtomicBool::new(false)),
             asking_of_our_blocks: Arc::new(AtomicBool::new(false)),
+            server_chain: Arc::new(AtomicU64::new(0)),
+            out_of_step: AtomicBool::new(false),
             hashes: Arc::new(AtomicU64::new(0)),
             auto_combine: AtomicBool::new(Settings::load(&dir).auto_combine),
             combining: AtomicBool::new(false),
@@ -2974,7 +3027,7 @@ impl App {
         }
     }
 
-    /// The key a separate miner is given to pay this wallet at a new address with every block
+    /// The key a separate miner is given to pay this wallet at addresses of its own, a new one every hour
     async fn mining_key(&self) -> CommandResult<String> {
         Ok(self.session.lock().await.as_ref().ok_or(LOCKED)?.wallet.mining_key())
     }
@@ -3029,8 +3082,8 @@ impl App {
                 Some(session) if !session.has_password => None,
                 // What the mining that is going on pays, else the open wallet, else what was carried here
                 session => (self.rewards.lock().unwrap().clone())
-                    .or_else(|| session.map(|session| Arc::new(Rewards::Wallet(session.wallet.reward_addresses()))))
-                    .or_else(|| self.carried.lock().unwrap().clone().map(|carried| Arc::new(Rewards::Carried(carried)))),
+                    .or_else(|| session.map(|session| Arc::new(Rewards::wallet(session.wallet.reward_addresses()))))
+                    .or_else(|| self.carried.lock().unwrap().clone().map(|carried| Arc::new(Rewards::carried(carried)))),
             }
         };
         match source {
@@ -3130,13 +3183,13 @@ impl App {
     }
 
     async fn mine_blocks(&self, blocks: u32, found: &mut u32, progress: impl Fn(MiningProgress)) -> CommandResult<()> {
-        // Every block names a new private address of the wallet. A wallet that is shut since the
-        // app started again for a newer version has the addresses it made before
+        // The blocks name a private address of the wallet, a new one every hour. A wallet that is
+        // shut since the app started again for a newer version has the addresses it made before
         let rewards = match self.session.lock().await.as_ref() {
-            Some(session) => Rewards::Wallet(session.wallet.reward_addresses()),
-            None => Rewards::Carried(self.carried.lock().unwrap().clone().ok_or(LOCKED)?),
+            Some(session) => Rewards::wallet(session.wallet.reward_addresses()),
+            None => Rewards::carried(self.carried.lock().unwrap().clone().ok_or(LOCKED)?),
         };
-        if let Rewards::Carried(carried) = &rewards {
+        if let RewardsFrom::Carried(carried) = &rewards.from {
             info!("Mining for a wallet that waits for its password, with {} addresses it made before", carried.addresses.len());
         }
         let rewards = Arc::new(rewards);
@@ -3148,6 +3201,7 @@ impl App {
         let listener = rpc.register_new_listener(ChannelConnection::new("dahba-app-miner", sender, ChannelType::Closable));
         let told = rpc.start_notify(listener, Scope::NewBlockTemplate(NewBlockTemplateScope {})).await.is_ok();
         let result = self.mine_with_news(blocks, found, &rewards, told.then_some(&news), progress).await;
+        self.out_of_step.store(false, Ordering::SeqCst);
         let _ = rpc.unregister_listener(listener).await;
         *self.rewards.lock().unwrap() = None;
         result
@@ -3170,9 +3224,15 @@ impl App {
         // long the network's node says the chain is
         let mut fetching: Option<Fetching> = None;
         let mut newest = None;
-        // This app's newest block when the network's node was last asked of this app's blocks
-        let (mut asked, mut newest_then) = (Instant::now(), None);
+        // This app's newest block when the network's node was last asked of this app's blocks. The
+        // first asking is made at once: it brings how far the chain goes.
+        let (mut asked, mut newest_then) = (None::<Instant>, None);
         self.apart.store(false, Ordering::SeqCst);
+        self.server_chain.store(0, Ordering::SeqCst);
+        self.out_of_step.store(false, Ordering::SeqCst);
+        let began = Instant::now();
+        // When this app's node last had the chain or was fetching it, or the network's node gave no work
+        let mut in_step_at = Instant::now();
         // When this app's node last took a block of this app's
         let mut found_at: Option<Instant> = None;
         let mut spent = Spent::default();
@@ -3191,15 +3251,26 @@ impl App {
             let asks = Instant::now();
             // Miners that hear of each other's blocks too late go on each on a chain of its own,
             // and only one of those chains stays. So the app keeps asking the network's node
-            // whether its blocks got there, and while they did not it mines through that node.
-            if self.server_address.is_some() && asked.elapsed() >= SERVER_ASKED_OF_OUR_BLOCKS_EVERY {
-                asked = Instant::now();
+            // whether its blocks are in that node's chain, and while they are not it mines through
+            // that node.
+            if self.server_address.is_some() && asked.is_none_or(|asked| asked.elapsed() >= SERVER_ASKED_OF_OUR_BLOCKS_EVERY) {
+                asked = Some(Instant::now());
                 let here = rpc.get_sink().await.ok().map(|sink| sink.sink);
-                if let Some(block) = std::mem::replace(&mut newest_then, here) {
-                    self.ask_server_of_our_block(block);
-                }
+                self.ask_server_of_our_block(std::mem::replace(&mut newest_then, here));
             }
             let apart = self.apart.load(Ordering::SeqCst);
+            // How far the chain goes is kept up to date while the app mines on its own node too: a
+            // node that stops taking in the others' blocks falls behind that, and is then no
+            // longer built on (`OWN_NODE_MAY_BE_BEHIND`)
+            match self.server_chain.load(Ordering::SeqCst) {
+                0 => {}
+                said => newest = Some(newest.map_or(said, |newest: u64| newest.max(said))),
+            }
+            // Until the network's node has said how far the chain goes, this app's node is not
+            // built on. It may have missed blocks while the app was closed, and what it holds looks
+            // recent to it all the same. Not for longer than that node is given to answer: where it
+            // cannot be reached, this app's node is trusted.
+            let unheard = self.server_address.is_some() && newest.is_none() && began.elapsed() < SERVER_ANSWERS_WITHIN;
             // Among others, this app's node builds blocks once it has the chain: it is connected, it
             // is not fetching blocks it lacks, and its newest block is a recent one (or the whole
             // network stands still). Fetching the chain takes minutes, so until then the app mines
@@ -3216,7 +3287,7 @@ impl App {
             // node, though (after the computer slept, or the connection was gone for a while): a
             // block built on the old end meanwhile is dropped as soon as the rest is in.
             let own = match self.node.joins {
-                true => !apart && self.has_the_chain().await,
+                true => !apart && !unheard && self.has_the_chain().await,
                 false => !self.takes_a_longer_chain().await,
             };
             let template = if own {
@@ -3230,6 +3301,13 @@ impl App {
             };
             let Some(template) = template else {
                 let mined = self.mine_through_server(rewards, found, &mut newest).await;
+                // Out of step: the network's node serves the mining, so the network is there, and
+                // this app's node neither has the chain nor fetches it. It is given a while to
+                // find back by itself; past that the app starts again (`rejoins_by_itself`).
+                if !mined || !self.node.joins || self.takes_a_longer_chain().await {
+                    in_step_at = Instant::now();
+                }
+                self.out_of_step.store(in_step_at.elapsed() >= OUT_OF_STEP_AT_MOST, Ordering::SeqCst);
                 if fetching.is_none() || said.elapsed() >= Duration::from_secs(1) {
                     let (fetched, left) = match rpc.get_block_dag_info().await {
                         // Apart from the others there is no telling how far it is
@@ -3255,6 +3333,8 @@ impl App {
             if fetching.take().is_some() {
                 progress(MiningProgress { done: *found, total: blocks, waiting: false, fetched: None, left: None });
             }
+            in_step_at = Instant::now();
+            self.out_of_step.store(false, Ordering::SeqCst);
             spent.template += asks.elapsed();
             let places = Instant::now();
             let mut block = template.block;
@@ -3314,7 +3394,6 @@ impl App {
             found_at = Some(Instant::now());
             spent.blocks += 1;
             *found += 1;
-            rewards.found();
             // A set number of blocks is mined one on another, so wait until the node has taken this one in
             if blocks != 0 {
                 let mut waited = 0;
@@ -3355,17 +3434,17 @@ impl App {
         held.clone()
     }
 
-    /// Asks the network's always-on node, beside the mining, whether it knows `block`, which was this
-    /// app's newest some seconds ago. If that node is with the network and has never seen the block,
-    /// this app's node is apart from the others. Where the node cannot be reached, or is behind
-    /// itself, there is nothing to go by and this app's node is trusted.
-    fn ask_server_of_our_block(&self, block: kaspa_rpc_core::RpcHash) {
+    /// Asks the network's always-on node, beside the mining, how far the chain goes and whether
+    /// `block`, which was this app's newest some seconds ago, is in its chain (`apart_by`). Where
+    /// the node cannot be reached, or is behind itself, there is nothing to go by and this app's
+    /// node is trusted.
+    fn ask_server_of_our_block(&self, block: Option<kaspa_rpc_core::RpcHash>) {
         let Some(address) = self.server_address.clone() else { return };
         if self.asking_of_our_blocks.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (held, apart, asking, network) =
-            (self.server.clone(), self.apart.clone(), self.asking_of_our_blocks.clone(), self.network);
+        let (held, apart, asking, said, network) =
+            (self.server.clone(), self.apart.clone(), self.asking_of_our_blocks.clone(), self.server_chain.clone(), self.network);
         tokio::spawn(async move {
             let server = {
                 let mut held = held.lock().await;
@@ -3378,19 +3457,31 @@ impl App {
                 Some(server) => {
                     let rpc = server.rpc();
                     tokio::time::timeout(SERVER_ANSWERS_WITHIN, async {
-                        tokio::join!(rpc.get_block(block, false), rpc.get_sync_status())
+                        let in_its_chain = async {
+                            match block {
+                                Some(block) => Some(rpc.get_current_block_color(block).await.ok().map(|color| color.blue)),
+                                None => None,
+                            }
+                        };
+                        tokio::join!(in_its_chain, rpc.get_sync_status(), rpc.get_block_dag_info())
                     })
                     .await
                     .ok()
                 }
                 None => None,
             };
-            let is_apart = matches!(answer, Some((Err(_), Ok(true))));
+            let is_apart = match answer {
+                Some((blue, Ok(true), Ok(chain))) => {
+                    said.store(chain.virtual_daa_score, Ordering::SeqCst);
+                    blue.is_some_and(|blue| apart_by(blue, Some(chain.sink) == block))
+                }
+                _ => false,
+            };
             if is_apart != apart.swap(is_apart, Ordering::SeqCst) {
                 if is_apart {
-                    warn!("The network's node does not know this node's blocks: mining through it until it does");
+                    warn!("This node's blocks are not in the chain of the network's node: mining through that node until they are");
                 } else {
-                    info!("The network's node knows this node's blocks again");
+                    info!("This node's blocks are in the chain of the network's node again");
                 }
             }
             asking.store(false, Ordering::SeqCst);
@@ -3461,7 +3552,6 @@ impl App {
         match tokio::time::timeout(SERVER_ANSWERS_WITHIN, rpc.submit_block(block, false)).await {
             Ok(Ok(answer)) if answer.report.is_success() => {
                 *found += 1;
-                rewards.found();
             }
             // Among other miners a block can come too late to be taken
             Ok(Ok(_)) => {}
@@ -4814,6 +4904,34 @@ fn updates_by_itself(handle: AppHandle) {
     });
 }
 
+/// Starts the app again when its node has stayed out of step with the network while it mines
+/// (`App::out_of_step`), once the moment is right (`rejoins_unasked`). As after an update, the
+/// mining goes on in the app that opens next.
+#[cfg(desktop)]
+fn rejoins_by_itself(handle: AppHandle) {
+    // A test build is driven by a script, which starts and ends it
+    if cfg!(feature = "e2e") {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(OUT_OF_STEP_LOOKED_AT_EVERY).await;
+            let app = settled(&handle).await;
+            if !app.out_of_step.load(Ordering::SeqCst) || app.updating.load(Ordering::Relaxed) || !rejoins_unasked(&app.moment().await) {
+                continue;
+            }
+            warn!(
+                "This app's node has not had the chain for {} minutes and is not fetching it: the app starts again",
+                OUT_OF_STEP_AT_MOST.as_secs() / 60
+            );
+            app.mining_goes_on_after_restart().await;
+            // The wallet stops reading the chain, so that this run can end at once
+            app.closing.store(true, Ordering::SeqCst);
+            starts_again(&handle);
+        }
+    });
+}
+
 /// The updater is a part of the desktop app only
 #[cfg(desktop)]
 fn updating(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
@@ -4910,6 +5028,7 @@ fn main() {
             });
             #[cfg(desktop)]
             updates_by_itself(app.handle().clone());
+            rejoins_by_itself(app.handle().clone());
             mining_goes_on(app.handle().clone());
             // Have the proving key ready before the first private payment
             std::thread::spawn(dahba_wallet::warm_up);
@@ -5687,21 +5806,28 @@ mod tests {
         assert_eq!(app.mine(1, |_| ()).await.err().as_deref(), Some(LOCKED));
         *app.carried.lock().unwrap() = Some(carried.clone());
         assert_eq!(app.mine(5, |_| ()).await.unwrap(), 5);
-        // One address for each block found, and the next app would get the ones not named yet
-        assert_eq!(carried.next.load(Ordering::Relaxed), 5);
-        let rewards = Rewards::Carried(carried.clone());
-        assert_eq!(rewards.next(), carried.addresses[5]);
+        // One address for all the blocks found within the hour, so that a payout is one coin
+        assert_eq!(carried.next.load(Ordering::Relaxed), 1);
+        // A mining names the next one, block after block until the hour is over, then the one after.
+        // The next app would get the ones not named yet.
+        let (rewards, now) = (Rewards::carried(carried.clone()), Instant::now());
+        let hour = dahba_wallet::REWARD_ADDRESS_KEPT;
+        assert_eq!(rewards.next_at(now), carried.addresses[1]);
+        assert_eq!(rewards.next(), carried.addresses[1]);
+        assert_eq!(rewards.next_at(now + hour - Duration::from_secs(1)), carried.addresses[1]);
         let rest = rewards.to_carry();
-        assert!(rest.len() == REWARD_ADDRESSES_CARRIED && rest[0] == carried.addresses[5] && rest.last() == Some(&carried.addresses[4]));
+        assert!(rest.len() == REWARD_ADDRESSES_CARRIED && rest[0] == carried.addresses[2] && rest.last() == Some(&carried.addresses[1]));
+        assert_eq!(rewards.next_at(now + hour), carried.addresses[2]);
+        assert_eq!(rewards.next_at(now + hour + hour / 2), carried.addresses[2]);
         // After the last one the first again
         carried.next.store(REWARD_ADDRESSES_CARRIED, Ordering::Relaxed);
-        assert_eq!(rewards.next(), carried.addresses[0]);
+        assert_eq!(rewards.next_at(now + 2 * hour), carried.addresses[0]);
 
         // The password is typed: the mining has the wallet's own addresses from here on, and the
         // blocks found meanwhile paid this wallet
         app.unlock("a long password".into()).await.unwrap();
         assert!(app.carried.lock().unwrap().is_none());
-        assert!(!carried.addresses.contains(&rewards.next()), "still an address made before the restart");
+        assert!(!carried.addresses.contains(&rewards.next_at(now + 3 * hour)), "still an address made before the restart");
         app.mine(2, |_| ()).await.unwrap();
         caught_up(&app).await;
         let after = mined().await;
@@ -5734,6 +5860,35 @@ mod tests {
         assert!(!takes_by_itself(&Moment { quiet_for: Some(UPDATE_WAITS_FOR_QUIET - Duration::from_secs(1)), ..quiet }), "somebody is at the window");
         assert!(!takes_by_itself(&Moment { has_wallet: false, ..quiet }), "somebody is making a wallet");
         assert!(!takes_by_itself(&Moment { sending: true, ..quiet }), "a payment is on its way out");
+    }
+
+    #[test]
+    fn a_miner_whose_blocks_are_kept_beside_the_chain_is_apart() {
+        // In the chain and counted: with the others
+        assert!(!apart_by(Some(true), false));
+        // Seen by the network's node and kept, but under no block of its chain: the blocks of a
+        // miner that went on alone. Never seen: the same.
+        assert!(apart_by(None, false));
+        // In the chain, but built on an end the network had long left
+        assert!(apart_by(Some(false), false));
+        // That node's own newest block has nothing above it yet
+        assert!(!apart_by(None, true));
+    }
+
+    #[test]
+    fn an_app_out_of_step_starts_again_only_when_nothing_is_cut_off() {
+        let quiet = Moment {
+            automatic: false,
+            open_for: REJOINS_NOT_BEFORE,
+            quiet_for: Some(UPDATE_WAITS_FOR_QUIET),
+            has_wallet: true,
+            sending: false,
+        };
+        // Whatever the setting for updates says
+        assert!(rejoins_unasked(&quiet) && rejoins_unasked(&Moment { automatic: true, quiet_for: None, ..quiet }));
+        assert!(!rejoins_unasked(&Moment { open_for: REJOINS_NOT_BEFORE - Duration::from_secs(1), ..quiet }), "it started a moment ago");
+        assert!(!rejoins_unasked(&Moment { quiet_for: Some(UPDATE_WAITS_FOR_QUIET - Duration::from_secs(1)), ..quiet }), "somebody is at the window");
+        assert!(!rejoins_unasked(&Moment { sending: true, ..quiet }), "a payment is on its way out");
     }
 
     #[test]

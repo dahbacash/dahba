@@ -11,8 +11,10 @@ import type { KeeperStatus, Request } from "./keeper.ts";
 /** What the door needs from the program around it */
 export interface Desk {
   world: World;
-  /** The keeper, as last asked */
+  /** What the keeper said last */
   status(): KeeperStatus | undefined;
+  /** Whether the keeper answered a little while ago */
+  heard(): boolean;
   waiting(): Request[];
   cover(): { held: bigint; out: bigint } | undefined;
   /** The deposit addresses a slot's keys have */
@@ -246,7 +248,7 @@ export function door(desk: Desk, live: Live): Server {
     const query = url.searchParams;
     switch (route) {
       case "GET /health":
-        return { ok: desk.status() !== undefined };
+        return { ok: desk.heard() };
       case "GET /info":
         return info();
       case "POST /deposit-address": {

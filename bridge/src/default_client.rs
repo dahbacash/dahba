@@ -224,8 +224,8 @@ pub async fn handle_authorize(
     address = clean_wallet(&address)?;
     tracing::debug!("[AUTHORIZE] Cleaned address: '{}'", address);
 
-    // On the main network a miner gives its wallet's mining key, so that every block names a new
-    // address. One that gave an address is told so and gets no work.
+    // On the main network a miner gives its wallet's mining key, so that its blocks move on to a
+    // new address every hour. One that gave an address is told so and gets no work.
     if let Err(reason) = crate::mining_key::check_miner(&address) {
         tracing::warn!("[AUTHORIZE] {}:{} turned away: {}", ctx.remote_addr, ctx.remote_port, reason);
         let _ = ctx.reply(JsonRpcResponse::error(event.id.clone(), 24, &reason, None)).await;

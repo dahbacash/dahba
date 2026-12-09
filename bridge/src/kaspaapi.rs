@@ -666,8 +666,8 @@ impl KaspaApi {
         let mut last_error = None;
 
         for attempt in 0..max_retries {
-            // The address this block names for its reward: a new one of the miner's wallet with every
-            // template if the miner gave a mining key, the address it gave otherwise
+            // The address this block names for its reward: one of the miner's wallet, a new one every
+            // hour, if the miner gave a mining key, the address it gave otherwise
             let address = crate::mining_key::reward_address(wallet_addr).map_err(|e| anyhow::anyhow!(e))?;
 
             // Request block template using RPC client wrapper. Blocks carry no tag on this network, so

@@ -35,7 +35,7 @@ use kaspa_consensus_core::{
     header::Header,
     muhash::MuHashExtensions,
     shielded::{ShieldedTip, pool_bundles},
-    tx::{MutableTransaction, PopulatedTransaction, Transaction, ValidatedTransaction, VerifiableTransaction},
+    tx::{MutableTransaction, PopulatedTransaction, ScriptPublicKey, Transaction, ValidatedTransaction, VerifiableTransaction},
     utxo::{
         utxo_diff::UtxoDiff,
         utxo_view::{UtxoView, UtxoViewComposition},
@@ -87,6 +87,9 @@ pub(super) struct UtxoProcessingContext<'a> {
     pub mergeset_rewards: BlockHashMap<BlockRewardData>,
     pub pruning_sample_from_pov: Option<Hash>,
     pub(super) shielded: ShieldedProcessing,
+    /// What the block's coinbase transaction has to pay, on a chain that adds its rewards up
+    /// (see `seal_owed_rewards`). `None` on one that does not.
+    pub reward_payout: Option<Vec<(ScriptPublicKey, u64)>>,
 }
 
 impl<'a> UtxoProcessingContext<'a> {
@@ -105,6 +108,7 @@ impl<'a> UtxoProcessingContext<'a> {
             mergeset_acceptance_data: Vec::with_capacity(mergeset_size),
             pruning_sample_from_pov: Default::default(),
             shielded: ShieldedProcessing::new(selected_parent_shielded_tip),
+            reward_payout: None,
         }
     }
 
@@ -120,6 +124,7 @@ impl VirtualStateProcessor {
         ctx: &mut UtxoProcessingContext,
         selected_parent_utxo_view: &V,
         pov_daa_score: u64,
+        mergeset_non_daa: &BlockHashSet,
     ) {
         let selected_parent_transactions = self.block_transactions_store.get(ctx.selected_parent()).unwrap();
         let validated_coinbase = ValidatedTransaction::new_coinbase(&selected_parent_transactions[0]);
@@ -207,7 +212,17 @@ impl VirtualStateProcessor {
             );
         }
 
-        ctx.seal_shielded(selected_parent_utxo_view, pov_daa_score);
+        let pooled = self.pooled_rewards_activation.is_active(pov_daa_score);
+        ctx.seal_shielded(selected_parent_utxo_view, pov_daa_score, pooled || self.public_rewards);
+        if pooled {
+            ctx.seal_owed_rewards(
+                selected_parent_utxo_view,
+                pov_daa_score,
+                mergeset_non_daa,
+                kaspa_consensus_core::shielded::REWARD_SCRIPTS_AT_MOST,
+                self.reward_payout_interval,
+            );
+        }
     }
 
     /// Verify that the current block fully respects its own UTXO view. We define a block as
@@ -248,6 +263,7 @@ impl VirtualStateProcessor {
             &ctx.ghostdag_data,
             &ctx.mergeset_rewards,
             &self.daa_excluded_store.get_mergeset_non_daa(header.hash).unwrap(),
+            ctx.reward_payout.as_deref(),
         )?;
 
         // Verify the header pruning point
@@ -323,12 +339,13 @@ impl VirtualStateProcessor {
         ghostdag_data: &GhostdagData,
         mergeset_rewards: &BlockHashMap<BlockRewardData>,
         mergeset_non_daa: &BlockHashSet,
+        reward_payout: Option<&[(ScriptPublicKey, u64)]>,
     ) -> BlockProcessResult<()> {
         // Extract only miner data from the provided coinbase
         let miner_data = self.coinbase_manager.deserialize_coinbase_payload(&coinbase.payload).unwrap().miner_data;
         let expected_coinbase = self
             .coinbase_manager
-            .expected_coinbase_transaction(daa_score, miner_data, ghostdag_data, mergeset_rewards, mergeset_non_daa)
+            .expected_coinbase_transaction(daa_score, miner_data, ghostdag_data, mergeset_rewards, mergeset_non_daa, reward_payout)
             .unwrap()
             .tx;
         if hashing::tx::hash(coinbase) != hashing::tx::hash(&expected_coinbase) { Err(BadCoinbaseTransaction) } else { Ok(()) }

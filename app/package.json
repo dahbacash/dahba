@@ -1,8 +1,8 @@
 {
   "name": "dahba-app",
   "private": true,
-  "version": "0.2.41",
-  "rulesFrom": "0.2.40",
+  "version": "0.2.42",
+  "rulesFrom": "0.2.42",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -48,6 +48,7 @@ use crate::{
         window::WindowManager,
     },
 };
+use kaspa_consensus_core::fixed_point::FixedPointCell;
 use kaspa_consensus_core::{
     BlockHashSet, ChainPath,
     acceptance_data::AcceptanceData,
@@ -77,7 +78,6 @@ use kaspa_consensus_notify::{
 use kaspa_consensusmanager::SessionLock;
 use kaspa_core::{debug, info, time::unix_now, trace, warn};
 use kaspa_database::prelude::{StoreError, StoreResultExt, StoreResultUnitExt};
-use kaspa_consensus_core::fixed_point::FixedPointCell;
 use kaspa_hashes::{Hash, ZERO_HASH};
 use kaspa_muhash::MuHash;
 use kaspa_notify::{events::EventType, notifier::Notify};
@@ -135,6 +135,13 @@ pub struct VirtualStateProcessor {
     pub(super) finality_depth: u64,
     pub(super) mempool_mass_cofactors: kaspa_consensus_core::mass::MassCofactors,
     pub(super) block_version: u16,
+    /// From where on the chain adds its block rewards up, and how many blocks a block merges at
+    /// most, which is how many scripts the list holds before it is paid out (see `seal_owed_rewards`)
+    pub(super) pooled_rewards_activation: kaspa_consensus_core::config::params::ForkActivation,
+    pub(super) reward_payout_interval: u64,
+    /// Whether a miner may name a public script for its reward: a chain block can then go without
+    /// paying a reward into the pool, as it does where rewards are added up (see `seal_shielded`)
+    pub(super) public_rewards: bool,
 
     // Stores
     /// The newest fixed point the node has been told (see `kaspa_consensus_core::fixed_point`)
@@ -229,6 +236,9 @@ impl VirtualStateProcessor {
             mergeset_size_limit: params.mergeset_size_limit(),
             mempool_mass_cofactors: params.block_mass_cofactors(),
             block_version: params.block_version(),
+            pooled_rewards_activation: params.pooled_rewards_activation,
+            reward_payout_interval: params.reward_payout_interval,
+            public_rewards: params.public_rewards,
 
             db,
             statuses_store: storage.statuses_store.clone(),
@@ -479,7 +489,10 @@ impl VirtualStateProcessor {
                     let mut ctx =
                         UtxoProcessingContext::new(mergeset_data.into(), selected_parent_multiset_hash, selected_parent_shielded_tip);
 
-                    self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, pov_daa_score);
+                    let mergeset_non_daa =
+                        crate::model::stores::daa::DaaStoreReader::get_mergeset_non_daa(self.daa_excluded_store.as_ref(), current)
+                            .unwrap();
+                    self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, pov_daa_score, &mergeset_non_daa);
                     let res = self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header);
 
                     match res {
@@ -600,7 +613,12 @@ impl VirtualStateProcessor {
         let virtual_past_median_time = self.window_manager.calc_past_median_time(&virtual_ghostdag_data)?.0;
 
         // Calc virtual UTXO state relative to selected parent
-        self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, virtual_daa_window.daa_score);
+        self.calculate_utxo_state(
+            &mut ctx,
+            &selected_parent_utxo_view,
+            virtual_daa_window.daa_score,
+            &virtual_daa_window.mergeset_non_daa,
+        );
 
         // Update the accumulated diff
         accumulated_diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
@@ -613,6 +631,7 @@ impl VirtualStateProcessor {
 
         // Build the new virtual state
         let shielded_tip = std::mem::take(&mut ctx.shielded.tip);
+        let reward_payout = ctx.reward_payout.take();
         let mut virtual_state = VirtualState::new(
             virtual_parents,
             virtual_daa_window.daa_score,
@@ -626,6 +645,7 @@ impl VirtualStateProcessor {
             virtual_ghostdag_data,
         );
         virtual_state.shielded_tip = shielded_tip;
+        virtual_state.reward_payout.0 = reward_payout;
         Ok(Arc::new(virtual_state))
     }
 
@@ -1577,6 +1597,7 @@ impl VirtualStateProcessor {
                 &virtual_state.ghostdag_data,
                 &virtual_state.mergeset_rewards,
                 &virtual_state.mergeset_non_daa,
+                virtual_state.reward_payout.0.as_deref(),
             )
             .map_err(RuleError::BadCoinbasePayload)?;
         txs.insert(0, coinbase.tx);

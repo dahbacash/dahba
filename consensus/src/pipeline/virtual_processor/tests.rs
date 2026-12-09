@@ -358,7 +358,11 @@ async fn a_chain_without_the_fixed_point_is_not_followed() {
     assert_eq!(ctx.consensus.get_sink(), sink, "the node stays on the chain of the fixed point");
     assert_eq!(BlockHashSet::from_iter([sink, other_tip(20)]), BlockHashSet::from_iter(ctx.consensus.get_tips().into_iter()));
     assert!(!ctx.consensus.get_virtual_parents().contains(&other_tip(20)));
-    assert_eq!(ctx.consensus.get_block_status(other_tip(20)), Some(BlockStatus::StatusUTXOPendingVerification), "a block all the same");
+    assert_eq!(
+        ctx.consensus.get_block_status(other_tip(20)),
+        Some(BlockStatus::StatusUTXOPendingVerification),
+        "a block all the same"
+    );
 
     // The node's next block is built on its own chain
     ctx.build_block_template_row(0..1).validate_and_insert_row().await;
@@ -562,4 +566,343 @@ async fn wallet_chain_leaves_are_kept_after_the_first_ask() {
     store.insert(changed, Arc::new(vec![Some([0xab; 32])])).unwrap();
     assert_eq!(ask().1, first);
     assert_eq!(*store.get(changed).unwrap(), leaves);
+}
+
+/// Where the block rewards stand in the eyes of the virtual block of a chain that adds them up
+struct RewardsAtVirtual {
+    /// The coins of the UTXO set: what coinbase transactions have paid
+    coins: u64,
+    /// How many coins that is
+    coin_count: usize,
+    /// What is on the list of rewards owed, the part no miner is named for yet with it
+    listed: u64,
+    /// What the next block's coinbase transaction has to pay: `None` before the rule
+    due: Option<Vec<(ScriptPublicKey, u64)>>,
+    daa_score: u64,
+    blue_score: u64,
+}
+
+impl RewardsAtVirtual {
+    fn read(consensus: &TestConsensus) -> Self {
+        use kaspa_consensus_core::{
+            shielded::{OwedRewards, owed_rewards_outpoint},
+            utxo::utxo_view::UtxoView,
+        };
+        let stores = consensus.virtual_stores();
+        let read = stores.read();
+        let state = crate::model::stores::virtual_state::VirtualStateStoreReader::get(&read.state).unwrap();
+        let amounts: Vec<u64> = read.utxo_set.iterator().map(|entry| entry.unwrap().1.amount).filter(|amount| *amount > 0).collect();
+        let listed = owed_rewards_outpoint(&read.utxo_set)
+            .map_or(0, |outpoint| OwedRewards::from_utxo(&outpoint, &read.utxo_set.get(&outpoint).unwrap()).unwrap().total());
+        Self {
+            coins: amounts.iter().sum(),
+            coin_count: amounts.len(),
+            listed,
+            due: state.reward_payout.0.clone(),
+            daa_score: state.daa_score,
+            blue_score: state.ghostdag_data.blue_score,
+        }
+    }
+
+    /// All the rewards there are, wherever they stand
+    fn all(&self) -> u64 {
+        self.coins + self.listed + self.due.iter().flatten().map(|(_, amount)| amount).sum::<u64>()
+    }
+}
+
+/// The subsidy a block says it brings (the second field of its coinbase payload)
+fn subsidy_of(coinbase_payload: &[u8]) -> u64 {
+    u64::from_le_bytes(coinbase_payload[8..16].try_into().unwrap())
+}
+
+fn miner_named(name: u8) -> MinerData {
+    MinerData::new(ScriptPublicKey::new(0, ScriptVec::from_slice(&[name; 33])), vec![])
+}
+
+/// The blue score between two payouts on the chains of the tests below
+const PAYOUT_EVERY: u64 = 400;
+
+fn pooled_rewards_config(blocks_before: u64) -> kaspa_consensus_core::config::Config {
+    use kaspa_consensus_core::config::params::ForkActivation;
+    ConfigBuilder::new(MAINNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| {
+            p.pooled_rewards_activation = ForkActivation::new(p.genesis.daa_score + blocks_before);
+            p.reward_payout_interval = PAYOUT_EVERY;
+        })
+        .build()
+}
+
+/// Puts another transaction list in a block: the header says the new list
+fn with_coinbase_outputs(
+    mut block: MutableBlock,
+    change: impl FnOnce(&mut Vec<kaspa_consensus_core::tx::TransactionOutput>),
+) -> Block {
+    change(&mut block.transactions[0].outputs);
+    block.transactions[0].finalize();
+    block.header.hash_merkle_root = kaspa_consensus_core::merkle::calc_hash_merkle_root(block.transactions.iter());
+    block.header.finalize();
+    block.to_immutable()
+}
+
+/// From the block the rule starts at, a chain adds the rewards of its blocks up by miner and pays
+/// them at the blocks where the blue score passes a multiple of the interval: one coin a miner there,
+/// no coin anywhere else, and to the last unit what the blocks earned. A block that pays anything
+/// else is not followed, and what a block has to pay does not depend on who mines it.
+#[tokio::test]
+async fn under_the_rule_rewards_are_added_up_and_paid_at_set_blocks() {
+    use kaspa_consensus_core::{shielded::crosses_reward_payout_interval, tx::TransactionOutput};
+
+    let config = pooled_rewards_config(30);
+    let activation = config.genesis.daa_score + 30;
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+    let miners = [miner_named(1), miner_named(2), miner_named(3)];
+    let template_of = |ctx: &TestContext, miner: &MinerData| {
+        ctx.consensus
+            .build_block_template(miner.clone(), Box::new(OnetimeTxSelector::new(Default::default())), TemplateBuildMode::Standard)
+            .unwrap()
+    };
+
+    let mut earned = subsidy_of(config.genesis.coinbase_payload);
+    let mut blocks = Vec::new();
+    let (mut coins_at_the_rule, mut refused_between, mut refused_at_payout, mut payouts_seen) = (None, false, false, 0);
+    // The blocks that were not followed, until a block merges them
+    let mut not_followed: Vec<(Hash, u64)> = Vec::new();
+    let mut round = 0;
+    loop {
+        // A block that is not followed stays a block of the DAG all the same: one of the next
+        // blocks merges it, and what it earned goes on the list under its miner like any other's
+        let (tips, parents) = (ctx.consensus.get_tips(), ctx.consensus.get_virtual_parents());
+        not_followed.retain(|(hash, subsidy)| {
+            let merged = parents.contains(hash) || !tips.contains(hash);
+            earned += if merged { *subsidy } else { 0 };
+            !merged
+        });
+        let at = RewardsAtVirtual::read(&ctx.consensus);
+        if at.blue_score > 2 * PAYOUT_EVERY + 20 {
+            break;
+        }
+        if at.daa_score >= activation {
+            // Nothing is made and nothing is lost on the way from the blocks to the coins
+            assert_eq!(at.all(), earned, "at blue score {}", at.blue_score);
+            coins_at_the_rule.get_or_insert(at.coin_count);
+            let due = at.due.as_ref().expect("under the rule every block is told what to pay");
+
+            // The next block pays the same and leaves the same UTXO set behind whoever mines it
+            if !due.is_empty() || round % 97 == 0 {
+                let (one, other) = (template_of(&ctx, &miners[0]), template_of(&ctx, &miners[1]));
+                assert_eq!(one.block.header.utxo_commitment, other.block.header.utxo_commitment);
+                assert_eq!(one.block.transactions[0].outputs, other.block.transactions[0].outputs);
+                let paid: Vec<_> =
+                    one.block.transactions[0].outputs.iter().map(|output| (output.script_public_key.clone(), output.value)).collect();
+                assert_eq!(&paid, due);
+            }
+
+            // A block that pays what the rule does not say is not followed: between payouts one that
+            // pays a coin, at a payout one that pays nothing and one that moves a unit between miners
+            let sink = ctx.consensus.get_sink();
+            let mut wrong = Vec::new();
+            if due.is_empty() && !refused_between && at.blue_score > 100 {
+                refused_between = true;
+                let script = miners[0].script_public_key.clone();
+                wrong.push(with_coinbase_outputs(ctx.build_block_template(900, ctx.simulated_time + 1).block, |outputs| {
+                    outputs.push(TransactionOutput::new(1, script))
+                }));
+            }
+            if due.len() > 1 && !refused_at_payout {
+                refused_at_payout = true;
+                wrong.push(with_coinbase_outputs(ctx.build_block_template(901, ctx.simulated_time + 1).block, |outputs| {
+                    outputs.clear()
+                }));
+                wrong.push(with_coinbase_outputs(ctx.build_block_template(902, ctx.simulated_time + 1).block, |outputs| {
+                    outputs[0].value -= 1;
+                    outputs[1].value += 1;
+                }));
+            }
+            for block in wrong {
+                let hash = block.header.hash;
+                not_followed.push((hash, subsidy_of(&block.transactions[0].payload)));
+                ctx.consensus.validate_and_insert_block(block).virtual_state_task.await.unwrap();
+                assert_eq!(ctx.consensus.block_status(hash), BlockStatus::StatusDisqualifiedFromChain);
+                assert_eq!(ctx.consensus.get_sink(), sink);
+            }
+            payouts_seen += usize::from(!due.is_empty());
+        }
+
+        // Three miners take turns, and every few blocks two blocks are found at once
+        ctx.miner_data = miners[round % miners.len()].clone();
+        let width = if round % 7 == 3 { 2 } else { 1 };
+        ctx.build_block_template_row(0..width).validate_and_insert_row().await;
+        for hash in ctx.current_tips.iter() {
+            let block = ctx.consensus.get_block(*hash).unwrap();
+            earned += subsidy_of(&block.transactions[0].payload);
+            blocks.push(block);
+        }
+        round += 1;
+    }
+    assert!(refused_between && refused_at_payout && not_followed.is_empty());
+    assert!(payouts_seen >= 2);
+
+    // Block by block: under the rule a coinbase transaction pays at the set blocks alone, a miner once
+    let (mut paying, mut silent) = (0, 0);
+    for block in blocks.iter().filter(|block| block.header.daa_score >= activation) {
+        let ghostdag = ctx.consensus.get_ghostdag_data(block.header.hash).unwrap();
+        let outputs = &block.transactions[0].outputs;
+        if crosses_reward_payout_interval(ghostdag.blue_score, ghostdag.mergeset_blues.len() as u64, PAYOUT_EVERY) {
+            let scripts: std::collections::HashSet<_> = outputs.iter().map(|output| output.script_public_key.clone()).collect();
+            assert_eq!(scripts.len(), outputs.len(), "a miner is paid once");
+            assert!(!outputs.is_empty() && outputs.len() <= miners.len());
+            paying += 1;
+        } else {
+            assert!(outputs.is_empty(), "the block at blue score {} pays nothing", ghostdag.blue_score);
+            silent += 1;
+        }
+    }
+    assert!(paying >= 2 && silent > 2 * PAYOUT_EVERY as usize - 100);
+
+    // Some eight hundred blocks under the rule made a handful of coins
+    let at = RewardsAtVirtual::read(&ctx.consensus);
+    assert_eq!(at.all(), earned);
+    assert!(at.coin_count <= coins_at_the_rule.unwrap() + 2 * miners.len(), "{} coins", at.coin_count);
+}
+
+/// A chain that paid the rewards owed is left for a heavier one that pays them at a block of its
+/// own: the node that went over stands exactly where a node stands that never saw the first chain
+/// ahead, and no reward is paid twice or lost.
+#[tokio::test]
+async fn rewards_owed_follow_the_chain_over_a_reorg() {
+    let config = pooled_rewards_config(10);
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+    let (alice, bob) = (miner_named(1), miner_named(2));
+    let mut earned = subsidy_of(config.genesis.coinbase_payload);
+    let utxo_set_of = |consensus: &TestConsensus| {
+        let stores = consensus.virtual_stores();
+        let read = stores.read();
+        let mut entries: Vec<_> = read.utxo_set.iterator().map(|entry| entry.unwrap()).collect();
+        entries.sort_by_key(|(outpoint, _)| (outpoint.transaction_id, outpoint.index));
+        entries
+    };
+
+    // One chain up to a few blocks before the first payout
+    let mut common = Vec::new();
+    ctx.miner_data = alice.clone();
+    while RewardsAtVirtual::read(&ctx.consensus).blue_score < PAYOUT_EVERY - 5 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        common.push(ctx.consensus.get_block(ctx.consensus.get_sink()).unwrap());
+    }
+    earned += common.iter().map(|block| subsidy_of(&block.transactions[0].payload)).sum::<u64>();
+    let fork = ctx.consensus.get_sink();
+    let before = RewardsAtVirtual::read(&ctx.consensus);
+    assert_eq!(before.all(), earned);
+
+    // The first chain goes past the payout: its coins are in the UTXO set
+    let mut first = Vec::new();
+    for _ in 0..10 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        first.push(ctx.consensus.get_block(ctx.consensus.get_sink()).unwrap());
+    }
+    earned += first.iter().map(|block| subsidy_of(&block.transactions[0].payload)).sum::<u64>();
+    let on_first = RewardsAtVirtual::read(&ctx.consensus);
+    assert_eq!(on_first.all(), earned);
+    assert!(on_first.coin_count > before.coin_count, "the first chain paid");
+    let first_tip = ctx.consensus.get_sink();
+
+    // Another miner's chain from the same block, twice as long. Every step of the way the sums hold.
+    let mut second = Vec::new();
+    let mut tip = fork;
+    for _ in 0..20 {
+        ctx.simulated_time += config.target_time_per_block();
+        let mut block = ctx.consensus.build_utxo_valid_block_with_parents(blockhash::NONE, vec![tip], bob.clone(), vec![]);
+        block.header.timestamp = ctx.simulated_time;
+        block.header.finalize();
+        let block = block.to_immutable();
+        tip = block.header.hash;
+        earned += subsidy_of(&block.transactions[0].payload);
+        ctx.validate_and_insert_block(block.clone()).await;
+        second.push(block);
+        assert_eq!(RewardsAtVirtual::read(&ctx.consensus).all(), earned);
+    }
+    assert_eq!(ctx.consensus.get_sink(), tip, "the heavier chain is followed");
+    assert_ne!(tip, first_tip);
+
+    // A few blocks on top of both
+    let mut after = Vec::new();
+    for _ in 0..3 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        after.push(ctx.consensus.get_block(ctx.consensus.get_sink()).unwrap());
+    }
+    earned += after.iter().map(|block| subsidy_of(&block.transactions[0].payload)).sum::<u64>();
+    assert_eq!(RewardsAtVirtual::read(&ctx.consensus).all(), earned);
+
+    // A node that hears of the second chain first never follows the first one
+    let other = TestConsensus::new(&config);
+    let other_handles = other.init();
+    for block in common.iter().chain(second.iter()).chain(first.iter()).chain(after.iter()) {
+        let status = other.validate_and_insert_block(block.clone()).virtual_state_task.await.unwrap();
+        assert!(status.has_block_body());
+    }
+    assert_eq!(other.get_sink(), ctx.consensus.get_sink());
+    assert_eq!(utxo_set_of(&other), utxo_set_of(&ctx.consensus));
+    assert_eq!(RewardsAtVirtual::read(&other).all(), earned);
+    other.shutdown(other_handles);
+}
+
+/// A miner that names a new address in every block fills the list of rewards owed. It is then paid
+/// block by block, as every miner was before the rule, and the miner beside it that keeps its
+/// address is still paid one coin at each set block and nowhere else.
+#[tokio::test]
+async fn a_new_address_every_block_does_not_bring_the_payout_of_others_forward() {
+    use kaspa_consensus_core::shielded::{crosses_reward_payout_interval, payout_outputs_limit};
+
+    let config = pooled_rewards_config(10);
+    let activation = config.genesis.daa_score + 10;
+    let mut ctx = TestContext::new(TestConsensus::new(&config));
+    let steady = miner_named(1);
+    let mut earned = subsidy_of(config.genesis.coinbase_payload);
+    let mut chain = Vec::new();
+    let mut round = 0u32;
+    while RewardsAtVirtual::read(&ctx.consensus).blue_score <= 3 * PAYOUT_EVERY + 20 {
+        // Two blocks in three are the other miner's, each under a script no block named before
+        ctx.miner_data = match round % 3 {
+            0 => steady.clone(),
+            _ => {
+                let mut script = [0xee; 33];
+                script[..4].copy_from_slice(&round.to_le_bytes());
+                MinerData::new(ScriptPublicKey::new(0, ScriptVec::from_slice(&script)), vec![])
+            }
+        };
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await;
+        let block = ctx.consensus.get_block(ctx.consensus.get_sink()).unwrap();
+        earned += subsidy_of(&block.transactions[0].payload);
+        chain.push(block);
+        let at = RewardsAtVirtual::read(&ctx.consensus);
+        if at.daa_score >= activation {
+            assert_eq!(at.all(), earned, "at blue score {}", at.blue_score);
+        }
+        round += 1;
+    }
+
+    let of_one_block: std::collections::HashSet<u64> = chain.iter().map(|block| subsidy_of(&block.transactions[0].payload)).collect();
+    let (mut at_set_blocks, mut from_a_full_list) = (0, 0);
+    for block in chain.iter().filter(|block| block.header.daa_score >= activation) {
+        let ghostdag = ctx.consensus.get_ghostdag_data(block.header.hash).unwrap();
+        let outputs = &block.transactions[0].outputs;
+        assert!(outputs.len() as u64 <= payout_outputs_limit(config.ghostdag_k() as u64));
+        let to_steady = outputs.iter().filter(|output| output.script_public_key == steady.script_public_key).count();
+        if crosses_reward_payout_interval(ghostdag.blue_score, ghostdag.mergeset_blues.len() as u64, PAYOUT_EVERY) {
+            assert_eq!(to_steady, 1, "one coin for all it found since the last set block");
+            at_set_blocks += 1;
+        } else if !outputs.is_empty() {
+            // The list was full: the scripts owed one block each are paid, the steady miner's stays
+            assert_eq!(to_steady, 0, "the block at blue score {} pays the steady miner early", ghostdag.blue_score);
+            assert!(
+                outputs.iter().all(|output| of_one_block.contains(&output.value)),
+                "{:?}",
+                outputs.iter().map(|o| o.value).collect::<Vec<_>>()
+            );
+            from_a_full_list += 1;
+        }
+    }
+    assert_eq!(at_set_blocks, 3);
+    assert!(from_a_full_list >= 3, "the list filled {from_a_full_list} times");
 }

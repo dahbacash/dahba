@@ -7,8 +7,8 @@ pub use super::{
 };
 use crate::{
     BlockLevel, KType,
-    header::Header,
     constants::{BLOCK_VERSION, STORAGE_MASS_PARAMETER},
+    header::Header,
     mass::{BlockLaneLimits, BlockMassLimits, MassCofactors},
     network::{NetworkId, NetworkType},
 };
@@ -268,6 +268,11 @@ pub struct OverrideParams {
     pub max_block_level_before: Option<BlockLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more_levels_activation: Option<ForkActivation>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pooled_rewards_activation: Option<ForkActivation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward_payout_interval: Option<u64>,
     pub pruning_proof_m: Option<u64>,
 
     /// Blockrate-related params
@@ -309,6 +314,8 @@ impl From<Params> for OverrideParams {
             max_block_level: Some(p.max_block_level),
             max_block_level_before: (p.max_block_level_before != p.max_block_level).then_some(p.max_block_level_before),
             more_levels_activation: (p.more_levels_activation != ForkActivation::always()).then_some(p.more_levels_activation),
+            pooled_rewards_activation: (p.pooled_rewards_activation != ForkActivation::never()).then_some(p.pooled_rewards_activation),
+            reward_payout_interval: (p.pooled_rewards_activation != ForkActivation::never()).then_some(p.reward_payout_interval),
             pruning_proof_m: Some(p.pruning_proof_m),
             blockrate: Some(p.blockrate),
             crescendo_activation: Some(p.crescendo_activation),
@@ -391,6 +398,20 @@ pub struct Params {
     /// `kaspa_consensus::processes::coinbase`). Both tables end under the same 21 billion. Never on
     /// the networks that are made new for each test.
     pub lower_reward_activation: ForkActivation,
+
+    /// From this DAA score on, a chain block does not pay the blocks it merges in its own coinbase
+    /// transaction. What they are owed is added up in a record of the UTXO set, by the script
+    /// each miner named, and paid out whole by the coinbase transaction of a chain block every
+    /// `reward_payout_interval` of blue score (see `kaspa_consensus_core::shielded::OwedRewards`).
+    /// A miner that keeps one address for that long is then paid one coin for the blocks it found
+    /// meanwhile, where it was paid one for each.
+    pub pooled_rewards_activation: ForkActivation,
+
+    /// How far apart, in blue score, the chain blocks are that pay out the rewards owed. Ten
+    /// minutes of blocks on the networks people use: long enough that a miner holds a hundred and
+    /// some coins after a day and not hundreds of thousands, short enough that nobody waits long
+    /// for the first one. Read from `pooled_rewards_activation` on.
+    pub reward_payout_interval: u64,
 
     /// The public key whose signed messages say which block is final (see
     /// `kaspa_consensus_core::fixed_point`). A node follows no chain that the block of the newest
@@ -681,6 +702,8 @@ impl Params {
                 .or(overrides.max_block_level.filter(|_| overrides.more_levels_activation.is_none()))
                 .unwrap_or(self.max_block_level_before),
             more_levels_activation: overrides.more_levels_activation.unwrap_or(self.more_levels_activation),
+            pooled_rewards_activation: overrides.pooled_rewards_activation.unwrap_or(self.pooled_rewards_activation),
+            reward_payout_interval: overrides.reward_payout_interval.unwrap_or(self.reward_payout_interval),
 
             pruning_proof_m: overrides.pruning_proof_m.unwrap_or(self.pruning_proof_m),
 
@@ -755,14 +778,14 @@ pub const MORE_LEVELS_FROM: u64 = 3_000_000;
 /// The public key of the main network's fixed points. The secret one is held by one node of the
 /// team's and nowhere in this repository.
 pub const FIXED_POINT_KEY: [u8; 32] = [
-    0x47, 0x5b, 0x4f, 0xf5, 0x68, 0x36, 0xe0, 0xe0, 0x26, 0xeb, 0xb1, 0xea, 0xb0, 0x1c, 0x0a, 0xf3,
-    0xc7, 0xe1, 0x23, 0xc0, 0x00, 0xf6, 0xa6, 0x62, 0xc2, 0xcf, 0xc0, 0x14, 0xcc, 0xbe, 0x9e, 0x9a,
+    0x47, 0x5b, 0x4f, 0xf5, 0x68, 0x36, 0xe0, 0xe0, 0x26, 0xeb, 0xb1, 0xea, 0xb0, 0x1c, 0x0a, 0xf3, 0xc7, 0xe1, 0x23, 0xc0, 0x00,
+    0xf6, 0xa6, 0x62, 0xc2, 0xcf, 0xc0, 0x14, 0xcc, 0xbe, 0x9e, 0x9a,
 ];
 
 /// The public key of the test network's fixed points: another key, held by that network's node
 pub const TESTNET_FIXED_POINT_KEY: [u8; 32] = [
-    0x01, 0x1e, 0xb8, 0xb2, 0x3b, 0xbe, 0x4e, 0xec, 0xa0, 0x57, 0xe7, 0xb0, 0x24, 0xbe, 0x53, 0x52,
-    0xaa, 0x6d, 0xa7, 0xf1, 0xd2, 0xb3, 0xeb, 0xc4, 0xfa, 0x93, 0x7e, 0x27, 0x53, 0x8a, 0x05, 0xb2,
+    0x01, 0x1e, 0xb8, 0xb2, 0x3b, 0xbe, 0x4e, 0xec, 0xa0, 0x57, 0xe7, 0xb0, 0x24, 0xbe, 0x53, 0x52, 0xaa, 0x6d, 0xa7, 0xf1, 0xd2,
+    0xb3, 0xeb, 0xc4, 0xfa, 0x93, 0x7e, 0x27, 0x53, 0x8a, 0x05, 0xb2,
 ];
 
 /// The secret key of the fixed points of the networks that are made new for a test (the simulation
@@ -772,9 +795,17 @@ pub const LOCAL_FIXED_POINT_SECRET: [u8; 32] = [0x46; 32];
 
 /// The public key that goes with `LOCAL_FIXED_POINT_SECRET`
 pub const LOCAL_FIXED_POINT_KEY: [u8; 32] = [
-    0x4b, 0xc2, 0xa3, 0x12, 0x65, 0x15, 0x3f, 0x07, 0xe7, 0x0e, 0x0b, 0xab, 0x08, 0x72, 0x4e, 0x6b,
-    0x85, 0xe2, 0x17, 0xf8, 0xcd, 0x62, 0x8c, 0xeb, 0x62, 0x97, 0x42, 0x47, 0xbb, 0x49, 0x33, 0x82,
+    0x4b, 0xc2, 0xa3, 0x12, 0x65, 0x15, 0x3f, 0x07, 0xe7, 0x0e, 0x0b, 0xab, 0x08, 0x72, 0x4e, 0x6b, 0x85, 0xe2, 0x17, 0xf8, 0xcd,
+    0x62, 0x8c, 0xeb, 0x62, 0x97, 0x42, 0x47, 0xbb, 0x49, 0x33, 0x82,
 ];
+
+/// The DAA score from which the main network adds block rewards up and pays them at set blocks
+/// (`Params::pooled_rewards_activation`)
+pub const POOLED_REWARDS_FROM: u64 = 5_500_000;
+
+/// How far apart, in blue score, the chain blocks of every network are that pay out the rewards
+/// owed, unless a test sets another figure: ten minutes at ten blocks a second
+pub const REWARD_PAYOUT_INTERVAL: u64 = 6_000;
 
 pub const MAINNET_PARAMS: Params = Params {
     // A name whose addresses are the team's always-on nodes, on the network's own port. A node
@@ -829,6 +860,8 @@ pub const MAINNET_PARAMS: Params = Params {
     max_block_level: 250,
     max_block_level_before: 225,
     more_levels_activation: ForkActivation::new(MORE_LEVELS_FROM),
+    pooled_rewards_activation: ForkActivation::new(POOLED_REWARDS_FROM),
+    reward_payout_interval: REWARD_PAYOUT_INTERVAL,
     pruning_proof_m: 1000,
 
     blockrate: BlockrateParams::new::<10>(),
@@ -883,6 +916,8 @@ pub const TESTNET_PARAMS: Params = Params {
     max_block_level: 250,
     max_block_level_before: 250,
     more_levels_activation: ForkActivation::always(),
+    pooled_rewards_activation: ForkActivation::never(),
+    reward_payout_interval: REWARD_PAYOUT_INTERVAL,
     pruning_proof_m: 1000,
 
     blockrate: BlockrateParams::new::<10>(),
@@ -935,6 +970,8 @@ pub const SIMNET_PARAMS: Params = Params {
     max_block_level: 250,
     max_block_level_before: 250,
     more_levels_activation: ForkActivation::always(),
+    pooled_rewards_activation: ForkActivation::never(),
+    reward_payout_interval: REWARD_PAYOUT_INTERVAL,
     pruning_proof_m: PRUNING_PROOF_M,
 
     // For simnet, we deviate from default 10BPS configuration and allow at least 64 parents in order to support mempool benchmarks out of the box
@@ -986,6 +1023,8 @@ pub const DEVNET_PARAMS: Params = Params {
     max_block_level: 250,
     max_block_level_before: 250,
     more_levels_activation: ForkActivation::always(),
+    pooled_rewards_activation: ForkActivation::never(),
+    reward_payout_interval: REWARD_PAYOUT_INTERVAL,
     pruning_proof_m: 1000,
 
     blockrate: BlockrateParams::new::<10>(),

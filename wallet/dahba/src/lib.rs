@@ -24,6 +24,7 @@ mod tree;
 mod vault;
 
 pub use chain_place::ChainPlaceLeft;
+pub use dahba_shielded::address::{KeptAddress, REWARD_ADDRESS_KEPT};
 pub use keys::{HashBasedKey, KeyPath, new_phrase};
 pub use market::{Market, Payout, Terms, Trade};
 pub use pace::{Pace, between_saves, rest_after_combining, rest_after_refusals};
@@ -502,9 +503,9 @@ impl Wallet {
         self.private_address()
     }
 
-    /// Makes the addresses blocks name to pay this wallet their reward: a new one of the wallet's
-    /// private addresses for every block, so that its blocks cannot be told to be by the same miner.
-    /// Keeps working after the wallet is locked.
+    /// Makes the addresses blocks name to pay this wallet their reward: private addresses of the
+    /// wallet which nothing but its key links to it or to one another. A miner names one for an
+    /// hour and then the next ([`KeptAddress`]). Keeps working after the wallet is locked.
     pub fn reward_addresses(&self) -> RewardAddresses {
         RewardAddresses { key: self.keys.mining_key(), network: self.keys.network }
     }

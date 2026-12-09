@@ -127,4 +127,11 @@ test("dollars held are counted against the token out, and less held stops every 
   solana.treasuryDollars = 0n;
   await runner.tick();
   assert.equal(stopped.size, 0);
+  // What it said last stays, for the wallets' screens: an app that asks while the keeper is
+  // away, or is being asked, is still told which token the dollar is
+  assert.equal(runner.status?.token, "token-id");
+  assert.equal(runner.heard(), false);
+  keeper.away = false;
+  await runner.tick();
+  assert.equal(runner.heard(), true);
 });

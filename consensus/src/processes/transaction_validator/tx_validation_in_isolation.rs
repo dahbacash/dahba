@@ -90,7 +90,10 @@ impl TransactionValidator {
             return Err(TxRuleError::CoinbaseNonZeroMassCommitment);
         }
 
-        let outputs_limit = self.ghostdag_k as u64 + 2;
+        // What a coinbase transaction pays is checked to the output where its block is (see
+        // `verify_coinbase_transaction`). Here it only has to be no larger than any can be: the
+        // list of rewards owed when it is paid out, which is longer than the blocks one block merges.
+        let outputs_limit = kaspa_consensus_core::shielded::payout_outputs_limit(self.ghostdag_k as u64);
         if tx.outputs.len() as u64 > outputs_limit {
             return Err(TxRuleError::CoinbaseTooManyOutputs(tx.outputs.len(), outputs_limit));
         }

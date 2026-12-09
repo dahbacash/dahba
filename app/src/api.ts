@@ -211,7 +211,7 @@ export const api = {
   /** Turns the smallest pieces of the private balance into one, as many as one payment can use */
   combine: () => invoke<Combined>("combine"),
   setAutoCombine: (on: boolean) => invoke<void>("set_auto_combine", { on }),
-  /** The key a separate miner is given to pay this wallet at a new address with every block */
+  /** The key a separate miner is given to pay this wallet at addresses of its own, a new one every hour */
   miningKey: () => invoke<string>("mining_key"),
   /** Mines that many blocks, or with 0 until `stopMining`. Resolves to how many it found. */
   mine: (blocks: number) => invoke<number>("mine", { blocks }),

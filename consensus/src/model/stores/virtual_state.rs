@@ -6,6 +6,7 @@ use super::utxo_set::DbUtxoSetStore;
 use arc_swap::ArcSwap;
 use kaspa_consensus_core::api::stats::VirtualStateStats;
 use kaspa_consensus_core::shielded::ShieldedTip;
+use kaspa_consensus_core::tx::ScriptPublicKey;
 use kaspa_consensus_core::utxo::pre_toccata::PreToccataUtxoDiff;
 use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet, HashMapCustomHasher, block::VirtualStateApproxId, coinbase::BlockRewardData,
@@ -45,6 +46,25 @@ pub struct VirtualState {
     pub mergeset_non_daa: BlockHashSet,
     /// The head of the shielded pool as of virtual
     pub shielded_tip: ShieldedTip,
+    /// What the coinbase transaction of a block on top of virtual has to pay, on a chain that adds
+    /// its rewards up (see `kaspa_consensus_core::shielded::OwedRewards`): the list as it is paid
+    /// out, or nothing where that block pays none out. `None` on a chain that does not add them
+    /// up: its coinbase pays the blocks it merges.
+    pub reward_payout: Later<Option<Vec<(ScriptPublicKey, u64)>>>,
+}
+
+/// A part of the state that came after nodes were already saving theirs. A saved state is its
+/// fields one after another, and one saved before this part existed ends where it would start:
+/// read back, the part is then as it is for a state that never had it. So it has to be the last
+/// field, and the next part to come goes after it.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(transparent)]
+pub struct Later<T>(pub T);
+
+impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for Later<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(T::deserialize(deserializer).unwrap_or_default()))
+    }
 }
 
 impl VirtualState {
@@ -73,6 +93,7 @@ impl VirtualState {
             mergeset_rewards,
             mergeset_non_daa,
             shielded_tip: Default::default(),
+            reward_payout: Default::default(),
         }
     }
 
@@ -93,6 +114,7 @@ impl VirtualState {
             mergeset_rewards: BlockHashMap::new(),
             mergeset_non_daa: BlockHashSet::from_iter(std::iter::once(genesis.hash)),
             shielded_tip: Default::default(),
+            reward_payout: Default::default(),
         }
     }
 
@@ -153,6 +175,7 @@ impl From<PreToccataVirtualState> for VirtualState {
             mergeset_rewards: v.mergeset_rewards,
             mergeset_non_daa: v.mergeset_non_daa,
             shielded_tip: Default::default(),
+            reward_payout: Default::default(),
         }
     }
 }
@@ -415,6 +438,7 @@ mod tests {
             mergeset_rewards: BlockHashMap::new(),
             mergeset_non_daa: BlockHashSet::default(),
             shielded_tip: Default::default(),
+            reward_payout: Default::default(),
         });
 
         store.set(state.clone()).unwrap();
