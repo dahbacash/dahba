@@ -918,14 +918,17 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   behind itself, there is nothing to go by and the app's own node is trusted,
   so a network without that node still mines.
   A copy that is given one node to stay with (`peer.txt`) asks nobody.
-- **An app whose node stays out of step starts again by itself.** While the
-  network's node serves the mining and the app's own node has neither had the
-  chain nor fetched it for three minutes (`OUT_OF_STEP_AT_MOST`), the app
-  starts again the way it does after an update, and the mining goes on in the
-  app that opens next (`rejoins_by_itself`). A node that starts anew finds the
-  others and fetches what it lacks; one that has lost them does not always
-  find back. Not while somebody is at the window or a payment is on its way
-  out, and not in an app's first ten minutes, so it does not happen in a row.
+- **An app whose node stays out of step goes on mining through the network's
+  node, and does not start itself again.** While the network's node serves the
+  mining and the app's own node has neither had the chain nor fetched it for
+  three minutes (`OUT_OF_STEP_AT_MOST`), the log says so. A node that starts
+  anew often finds back where one that lost the others does not, but an app
+  that ends itself for that is not sure to open again: a run that ends while
+  its node is in that state can end before the next run is started (the
+  node's last steps fail, and such a failure ends the process on the spot).
+  A closed app mines nothing; an app that mines through the network's node
+  loses nothing. Starting again by itself waits for a way of opening the next
+  run that does not hang on how this one ends.
 - **A side branch with less work is left aside.** A relayed block that cannot
   be joined to what a node has, parent by parent, makes the node fetch the
   chain under it from that peer only if the block stands for more work than

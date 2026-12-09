@@ -240,14 +240,8 @@ const OWN_BLOCKS_APART: Duration = Duration::from_millis(50);
 /// every node of the network, and under a newer one, a second or two after it was found.
 const SERVER_ASKED_OF_OUR_BLOCKS_EVERY: Duration = Duration::from_secs(5);
 /// For how long this app's node may neither have the chain nor fetch it, while the network's node
-/// serves the mining, before the app starts again by itself. A node that starts anew finds the
-/// others and fetches what it lacks; one that has lost them does not always find back.
+/// serves the mining, before the app says so in its log (`App::out_of_step`)
 const OUT_OF_STEP_AT_MOST: Duration = Duration::from_secs(3 * 60);
-/// An app does not start again for that before it has run this long: a node needs its first
-/// minutes to reach the others, and an app that started again for it must not do so in a row.
-const REJOINS_NOT_BEFORE: Duration = Duration::from_secs(10 * 60);
-/// How often the app looks whether its node has been out of step for too long
-const OUT_OF_STEP_LOOKED_AT_EVERY: Duration = Duration::from_secs(15);
 /// Fetching the chain is two passes: the headers of all blocks, then the blocks. The window shows
 /// one figure for both, and this is the part of it the headers get: about the part of the time they take.
 const HEADERS_SHARE: f32 = 0.15;
@@ -1486,14 +1480,6 @@ fn takes_by_itself(moment: &Moment) -> bool {
             None => true,
             Some(quiet) => moment.has_wallet && quiet >= UPDATE_WAITS_FOR_QUIET,
         }
-}
-
-/// Whether this is a moment at which the app may start again because its node is out of step with
-/// the network: nobody is at the window, and no payment is on its way out. It does not go by the
-/// setting for updates: until the node is back the wallet shows a chain that is behind, and the
-/// mining leans on somebody else's node.
-fn rejoins_unasked(moment: &Moment) -> bool {
-    moment.open_for >= REJOINS_NOT_BEFORE && !moment.sending && moment.quiet_for.is_none_or(|quiet| quiet >= UPDATE_WAITS_FOR_QUIET)
 }
 
 /// How long the app waits after `failed` tries in a row to take a newer version by itself
@@ -3302,12 +3288,25 @@ impl App {
             let Some(template) = template else {
                 let mined = self.mine_through_server(rewards, found, &mut newest).await;
                 // Out of step: the network's node serves the mining, so the network is there, and
-                // this app's node neither has the chain nor fetches it. It is given a while to
-                // find back by itself; past that the app starts again (`rejoins_by_itself`).
+                // this app's node neither has the chain nor fetches it. The mining goes on through
+                // the network's node for as long as that lasts, and the log says when it began.
+                //
+                // The app does not start itself again for it. A run that ends while its node is
+                // in that state can end before the next run is started (the node's last steps
+                // fail there, and a failure of that kind ends the process on the spot): the app
+                // would stay closed, and a closed app mines nothing.
                 if !mined || !self.node.joins || self.takes_a_longer_chain().await {
                     in_step_at = Instant::now();
                 }
-                self.out_of_step.store(in_step_at.elapsed() >= OUT_OF_STEP_AT_MOST, Ordering::SeqCst);
+                let out_of_step = in_step_at.elapsed() >= OUT_OF_STEP_AT_MOST;
+                if out_of_step && !self.out_of_step.swap(true, Ordering::SeqCst) {
+                    warn!(
+                        "This app's node has not had the chain for {} minutes and is not fetching it: the mining goes on through the network's node",
+                        OUT_OF_STEP_AT_MOST.as_secs() / 60
+                    );
+                } else if !out_of_step {
+                    self.out_of_step.store(false, Ordering::SeqCst);
+                }
                 if fetching.is_none() || said.elapsed() >= Duration::from_secs(1) {
                     let (fetched, left) = match rpc.get_block_dag_info().await {
                         // Apart from the others there is no telling how far it is
@@ -4904,34 +4903,6 @@ fn updates_by_itself(handle: AppHandle) {
     });
 }
 
-/// Starts the app again when its node has stayed out of step with the network while it mines
-/// (`App::out_of_step`), once the moment is right (`rejoins_unasked`). As after an update, the
-/// mining goes on in the app that opens next.
-#[cfg(desktop)]
-fn rejoins_by_itself(handle: AppHandle) {
-    // A test build is driven by a script, which starts and ends it
-    if cfg!(feature = "e2e") {
-        return;
-    }
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(OUT_OF_STEP_LOOKED_AT_EVERY).await;
-            let app = settled(&handle).await;
-            if !app.out_of_step.load(Ordering::SeqCst) || app.updating.load(Ordering::Relaxed) || !rejoins_unasked(&app.moment().await) {
-                continue;
-            }
-            warn!(
-                "This app's node has not had the chain for {} minutes and is not fetching it: the app starts again",
-                OUT_OF_STEP_AT_MOST.as_secs() / 60
-            );
-            app.mining_goes_on_after_restart().await;
-            // The wallet stops reading the chain, so that this run can end at once
-            app.closing.store(true, Ordering::SeqCst);
-            starts_again(&handle);
-        }
-    });
-}
-
 /// The updater is a part of the desktop app only
 #[cfg(desktop)]
 fn updating(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
@@ -5028,7 +4999,6 @@ fn main() {
             });
             #[cfg(desktop)]
             updates_by_itself(app.handle().clone());
-            rejoins_by_itself(app.handle().clone());
             mining_goes_on(app.handle().clone());
             // Have the proving key ready before the first private payment
             std::thread::spawn(dahba_wallet::warm_up);
@@ -5873,22 +5843,6 @@ mod tests {
         assert!(apart_by(Some(false), false));
         // That node's own newest block has nothing above it yet
         assert!(!apart_by(None, true));
-    }
-
-    #[test]
-    fn an_app_out_of_step_starts_again_only_when_nothing_is_cut_off() {
-        let quiet = Moment {
-            automatic: false,
-            open_for: REJOINS_NOT_BEFORE,
-            quiet_for: Some(UPDATE_WAITS_FOR_QUIET),
-            has_wallet: true,
-            sending: false,
-        };
-        // Whatever the setting for updates says
-        assert!(rejoins_unasked(&quiet) && rejoins_unasked(&Moment { automatic: true, quiet_for: None, ..quiet }));
-        assert!(!rejoins_unasked(&Moment { open_for: REJOINS_NOT_BEFORE - Duration::from_secs(1), ..quiet }), "it started a moment ago");
-        assert!(!rejoins_unasked(&Moment { quiet_for: Some(UPDATE_WAITS_FOR_QUIET - Duration::from_secs(1)), ..quiet }), "somebody is at the window");
-        assert!(!rejoins_unasked(&Moment { sending: true, ..quiet }), "a payment is on its way out");
     }
 
     #[test]
