@@ -57,6 +57,8 @@ pub enum KaspadMessagePayloadType {
     TrustedDataChunk,
     TrustedDataChunksEnd,
     FixedPoint,
+    RelayBlock,
+    WholeBlocks,
 }
 
 impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
@@ -122,6 +124,8 @@ impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
             KaspadMessagePayload::TrustedDataChunk(_) => KaspadMessagePayloadType::TrustedDataChunk,
             KaspadMessagePayload::TrustedDataChunksEnd(_) => KaspadMessagePayloadType::TrustedDataChunksEnd,
             KaspadMessagePayload::FixedPoint(_) => KaspadMessagePayloadType::FixedPoint,
+            KaspadMessagePayload::RelayBlock(_) => KaspadMessagePayloadType::RelayBlock,
+            KaspadMessagePayload::WholeBlocks(_) => KaspadMessagePayloadType::WholeBlocks,
         }
     }
 }

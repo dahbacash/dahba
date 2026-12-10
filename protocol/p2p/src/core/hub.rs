@@ -147,6 +147,28 @@ impl Hub {
         }
     }
 
+    /// Sends each peer (except an optional filtered peer) the message `pick` gives for it, or none.
+    /// For news that goes out in one form to some peers and in another to the rest.
+    pub async fn broadcast_each(&self, filter_peer: Option<PeerKey>, pick: impl Fn(&Router) -> Option<KaspadMessage>) {
+        let peers = self
+            .peers
+            .read()
+            .values()
+            .filter(|&r| filter_peer.is_none_or(|filter_peer| r.key() != filter_peer))
+            .cloned()
+            .collect::<Vec<_>>();
+        for router in peers {
+            if let Some(msg) = pick(&router) {
+                let _ = router.enqueue(msg).await;
+            }
+        }
+    }
+
+    /// The peers that speak protocol `version` or a later one
+    pub fn peers_from_version(&self, version: u32) -> Vec<PeerKey> {
+        self.peers.read().values().filter(|r| r.properties().protocol_version >= version).map(|r| r.key()).collect()
+    }
+
     /// Broadcast a message to only some number of peers
     pub async fn broadcast_to_some_peers(&self, msg: KaspadMessage, num_peers: usize) {
         assert!(num_peers > 0);

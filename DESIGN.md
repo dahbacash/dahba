@@ -406,6 +406,49 @@ A node that connects through a stand-in proxy is tested in
 sends and receives new blocks over that one connection, and cannot be
 connected to.
 
+### New blocks go whole
+
+Passing a new block on used to take three messages: its hash, the peer's
+request for it, the block. Through Tor one message takes about a quarter of a
+second to cross, so a hidden miner's block reached the network most of a second
+after it was made, and the network's blocks reached that miner as late.
+
+Measured on the main network on December 10, 2026, when two miners made nearly
+all blocks (one on its own node, one handing blocks in at a server): a block
+was 0.6 to 1.0 s old when the servers had it (one in a hundred: 9 s), each
+miner built on the other's blocks 1.1 to 1.3 s late, and the chain under the
+newest block changed all the while: at half of the changes 8 blocks deep, at
+one in ten over 80, at the worst 230 to 400 (20 to 40 seconds). No block was
+lost by it (3 in 1,000 were left out), but what a wallet had just read was
+another chain a moment later, and a payment could not be called final for most
+of a minute.
+
+Why: each miner builds on its own newest block, because that one stands for
+more work than anything it has heard of from the other, which is a second old.
+Two lines of blocks run side by side with nearly the same work, the heavier of
+the two changes, and with each change the chain is the other line's back to
+where they last met. A small model of the rule (blocks made at the measured
+rate and heard at the measured delays) gives the same depths, and says the
+depth goes with the square of the delay counted in blocks: with 0.25 s it is
+26 blocks at the worst, and it is the same with twenty small miners as with
+two large ones.
+
+So from protocol version 13 a block crosses a link in one message
+(`RelayBlockMessage`, `protocol/flows/src/flowcontext/whole_blocks.rs`):
+
+- A block the node made itself goes whole to every peer that knows the message.
+- A block passed on goes whole to the peers that asked for it
+  (`WholeBlocksMessage`). A node asks two of its peers, and another when one
+  of them leaves; the rest tell it of blocks by hash as before. A block of the
+  main network is about 3 kB, mostly the parents its header names, so each
+  such peer costs 30 kB a second.
+- A block over 32 kB is told of by hash to everybody.
+- With a peer of version 12 nothing changes.
+
+`slow_link_tests` passes ten blocks a second over a link that holds every
+message back 150 ms each way: they came 458 ms late before, and come 155 ms
+late now, in both directions.
+
 ## Speed
 
 Measured on one machine (Apple M6, December 2026) against a real node finding a

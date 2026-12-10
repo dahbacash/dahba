@@ -63,6 +63,8 @@ message KaspadMessage {
     TrustedDataChunkMessage trustedDataChunk = 66;
     TrustedDataChunksEndMessage trustedDataChunksEnd = 67;
     FixedPointMessage fixedPoint = 68;
+    RelayBlockMessage relayBlock = 69;
+    WholeBlocksMessage wholeBlocks = 70;
   }
 }
 

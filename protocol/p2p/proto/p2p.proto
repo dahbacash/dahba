@@ -370,3 +370,18 @@ message FixedPointMessage {
   Hash block = 2;        // absent or all zeroes: no block
   bytes signature = 3;   // 64 bytes
 }
+
+// A new block, sent whole and unasked. The other way of passing a block on takes three messages:
+// its hash (InvRelayBlockMessage), the peer's request for it and the block. On a slow link each
+// message takes a good part of a second to cross, and ten blocks a second are made. Only between
+// peers of protocol version 13 and up.
+message RelayBlockMessage {
+  BlockMessage block = 1;
+}
+
+// Asks the peer to send the new blocks it passes on whole (RelayBlockMessage) from now on, or to
+// go back to telling of them by hash. A node asks a few of its peers, so that a block does not
+// come whole from every one of them. Only between peers of protocol version 13 and up.
+message WholeBlocksMessage {
+  bool wanted = 1;
+}

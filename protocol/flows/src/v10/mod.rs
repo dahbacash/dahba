@@ -165,7 +165,11 @@ pub(crate) fn register_flows(ctx: FlowContext, router: Arc<Router>, use_ibd_chun
         )),
     ];
 
-    let invs_route = router.subscribe_with_capacity(vec![KaspadMessagePayloadType::InvRelayBlock], ctx.block_invs_channel_size());
+    // A new block comes by its hash or whole (the latter from peers of version 13 and up alone)
+    let invs_route = router.subscribe_with_capacity(
+        vec![KaspadMessagePayloadType::InvRelayBlock, KaspadMessagePayloadType::RelayBlock],
+        ctx.block_invs_channel_size(),
+    );
     let shared_invs_route = SharedIncomingRoute::new(invs_route);
 
     let num_relay_flows = (ctx.config.bps() as usize / 2).max(1);

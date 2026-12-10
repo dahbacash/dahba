@@ -4,7 +4,7 @@ use crate::flowcontext::{
     transactions::TransactionsSpread,
 };
 use crate::user_agent_rule::{UserAgentRuleRejectReason, UserAgentRuleSet};
-use crate::{v10, v11, v12};
+use crate::{v10, v11, v12, v13};
 use async_trait::async_trait;
 use futures::future::join_all;
 use kaspa_addressmanager::AddressManager;
@@ -61,7 +61,7 @@ use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 use uuid::Uuid;
 
 /// The P2P protocol version.
-const PROTOCOL_VERSION: u32 = 12;
+const PROTOCOL_VERSION: u32 = 13;
 
 /// See `check_orphan_resolution_range`
 const BASELINE_ORPHAN_RESOLUTION_RANGE: u32 = 5;
@@ -257,6 +257,9 @@ pub struct FlowContextInner {
 
     // Mining rule engine
     mining_rule_engine: Arc<MiningRuleEngine>,
+
+    /// Which peers send this node new blocks whole and which it sends them to
+    pub(crate) whole_blocks: crate::flowcontext::whole_blocks::WholeBlocks,
 }
 
 #[derive(Clone)]
@@ -367,6 +370,7 @@ impl FlowContext {
                 max_orphans,
                 config,
                 mining_rule_engine,
+                whole_blocks: Default::default(),
             }),
         }
     }
@@ -559,7 +563,8 @@ impl FlowContext {
             return Err(err)?;
         }
         // Broadcast as soon as the block has been validated and inserted into the DAG
-        self.hub.broadcast(make_message!(Payload::InvRelayBlock, InvRelayBlockMessage { hash: Some(hash.into()) }), None).await;
+        // It is this node's own, so no peer has it: it goes whole to every peer that takes whole blocks
+        self.tell_of_block(&block, true, None).await;
 
         self.on_new_block(consensus, Default::default(), block, virtual_state_task).await;
         self.log_block_event(BlockLogEvent::Submit(hash));
@@ -855,7 +860,8 @@ impl ConnectionInitializer for FlowContext {
 
         // Peers must advertise at least the current protocol version. Register all flows according to version.
         let (flows, applied_protocol_version) = match peer_protocol_version {
-            v if v >= PROTOCOL_VERSION => (v12::register(self.clone(), router.clone()), PROTOCOL_VERSION),
+            v if v >= PROTOCOL_VERSION => (v13::register(self.clone(), router.clone()), PROTOCOL_VERSION),
+            12 => (v12::register(self.clone(), router.clone()), 12),
             11 => (v11::register(self.clone(), router.clone()), 11),
             10 => (v10::register(self.clone(), router.clone()), 10),
             v => return Err(ProtocolError::VersionMismatch(PROTOCOL_VERSION, v)),

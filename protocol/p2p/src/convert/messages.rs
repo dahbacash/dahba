@@ -183,6 +183,14 @@ impl TryFrom<protowire::InvRelayBlockMessage> for Hash {
     }
 }
 
+impl TryFrom<protowire::RelayBlockMessage> for Block {
+    type Error = ConversionError;
+
+    fn try_from(msg: protowire::RelayBlockMessage) -> Result<Self, Self::Error> {
+        msg.block.ok_or(ConversionError::NoneValue)?.try_into()
+    }
+}
+
 impl TryFrom<protowire::RequestRelayBlocksMessage> for Vec<Hash> {
     type Error = ConversionError;
 

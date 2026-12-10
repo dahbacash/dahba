@@ -12,7 +12,7 @@ use kaspa_hashes::Hash;
 use kaspa_p2p_lib::{
     IncomingRoute, Router, SharedIncomingRoute,
     common::ProtocolError,
-    dequeue, dequeue_with_timeout, make_message, make_request,
+    dequeue_with_timeout, make_message, make_request,
     pb::{InvRelayBlockMessage, RequestBlockLocatorMessage, RequestRelayBlocksMessage, kaspad_message::Payload},
 };
 use kaspa_utils::channel::{JobSender, JobTrySendError as TrySendError};
@@ -84,6 +84,9 @@ pub struct RelayInvMessage {
 
     /// Indicates whether this inv is already known to be within orphan resolution range
     known_within_range: bool,
+
+    /// The block itself, when the peer sent it whole: it is not asked for
+    block: Option<Block>,
 }
 
 /// Encapsulates an incoming invs route which also receives data locally
@@ -104,7 +107,7 @@ impl TwoWayIncomingRoute {
         // All indirect invs are orphan roots; not all are known to be within orphan resolution range
         for hash in iter {
             if self.waiting.insert(hash) {
-                self.indirect_invs.push_back(RelayInvMessage { hash, is_orphan_root: true, known_within_range });
+                self.indirect_invs.push_back(RelayInvMessage { hash, is_orphan_root: true, known_within_range, block: None });
             }
         }
     }
@@ -125,9 +128,19 @@ impl TwoWayIncomingRoute {
             self.waiting.remove(&inv.hash);
             Ok(inv)
         } else {
-            let msg = dequeue!(self.incoming_route, Payload::InvRelayBlock)?;
-            let inv = msg.try_into()?;
-            Ok(RelayInvMessage { hash: inv, is_orphan_root: false, known_within_range: false })
+            // The peer tells of a new block by its hash, or sends the block whole
+            let Some(msg) = self.incoming_route.recv().await else {
+                return Err(ProtocolError::ConnectionClosed);
+            };
+            let (hash, block) = match msg.payload {
+                Some(Payload::InvRelayBlock(inv)) => (inv.try_into()?, None),
+                Some(Payload::RelayBlock(whole)) => {
+                    let block: Block = whole.try_into()?;
+                    (block.hash(), Some(block))
+                }
+                other => return Err(ProtocolError::UnexpectedMessage("Payload::InvRelayBlock", other.as_ref().map(|v| v.into()))),
+            };
+            Ok(RelayInvMessage { hash, is_orphan_root: false, known_within_range: false, block })
         }
     }
 }
@@ -170,7 +183,7 @@ impl HandleRelayInvsFlow {
     async fn start_impl(&mut self) -> Result<(), ProtocolError> {
         loop {
             // Loop over incoming block inv messages
-            let inv = self.invs_route.dequeue().await?;
+            let mut inv = self.invs_route.dequeue().await?;
             let session = self.ctx.consensus().unguarded_session();
             if !inv.is_orphan_root {
                 // No missing block was waiting: whatever was fetched one at a time is in
@@ -215,9 +228,19 @@ impl HandleRelayInvsFlow {
             }
 
             // We keep the request scope alive until consensus processes the block
-            let Some((block, request_scope)) = self.request_block(inv.hash, self.msg_route.id()).await? else {
-                debug!("Relay block {} was already requested from another peer, continuing...", inv.hash);
-                continue;
+            let (block, request_scope) = match inv.block.take() {
+                // Sent whole: nothing to ask for. Another link may be taking the same block in just now
+                Some(block) => match self.ctx.try_adding_block_request(inv.hash) {
+                    Some(request_scope) => (block, request_scope),
+                    None => continue,
+                },
+                None => match self.request_block(inv.hash, self.msg_route.id()).await? {
+                    Some(obtained) => obtained,
+                    None => {
+                        debug!("Relay block {} was already requested from another peer, continuing...", inv.hash);
+                        continue;
+                    }
+                },
             };
             request_scope.report_obtained();
             if inv.is_orphan_root {
@@ -299,14 +322,8 @@ impl HandleRelayInvsFlow {
                 // we filter out the current peer to avoid sending it back invs we know it already has
                 self.ctx.hub().broadcast_many(msgs, Some(self.router.key())).await;
 
-                // we filter out the current peer to avoid sending it back the same invs
-                self.ctx
-                    .hub()
-                    .broadcast(
-                        make_message!(Payload::InvRelayBlock, InvRelayBlockMessage { hash: Some(inv.hash.into()) }),
-                        Some(self.router.key()),
-                    )
-                    .await;
+                // The peer it came from is left out: it has the block
+                self.ctx.tell_of_block(&block, false, Some(self.router.key())).await;
             }
 
             // We spawn post-processing as a separate task so that this loop

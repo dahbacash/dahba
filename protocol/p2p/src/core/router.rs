@@ -82,8 +82,11 @@ pub enum IncomingRouteOverflowPolicy {
 impl From<KaspadMessagePayloadType> for IncomingRouteOverflowPolicy {
     fn from(msg_type: KaspadMessagePayloadType) -> Self {
         match msg_type {
-            // Inv messages are unique in the sense that no harm is done if some of them are dropped
-            KaspadMessagePayloadType::InvTransactions | KaspadMessagePayloadType::InvRelayBlock => IncomingRouteOverflowPolicy::Drop,
+            // Inv messages are unique in the sense that no harm is done if some of them are dropped.
+            // A block sent whole stands where its inv would: one that is dropped is asked for when a child names it
+            KaspadMessagePayloadType::InvTransactions
+            | KaspadMessagePayloadType::InvRelayBlock
+            | KaspadMessagePayloadType::RelayBlock => IncomingRouteOverflowPolicy::Drop,
             _ => IncomingRouteOverflowPolicy::Disconnect,
         }
     }

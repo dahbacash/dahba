@@ -44,6 +44,9 @@ pub mod signer_tests;
 pub mod hidden_node_tests;
 
 #[cfg(test)]
+pub mod slow_link_tests;
+
+#[cfg(test)]
 pub mod speed_tests;
 
 #[cfg(test)]
