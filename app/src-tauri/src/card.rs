@@ -11,6 +11,11 @@
 //! processor's own check of the hash, and it is faster than the processor. A card picked by name
 //! mines when the first three hold. Anything else is said once in the log and the processor mines.
 //! The same on every computer the app runs on.
+//!
+//! A card that was timed slower than the processor is timed again, after half a minute and then
+//! at longer waits: one timing is 400 ms of a card that may be busy with something else in that
+//! very moment (a computer that just started timed its card at a thousandth of what it makes, and
+//! mined on its processor until the app was closed).
 
 use kaspa_consensus_core::{hashing, header::Header};
 use kaspa_math::Uint256;
@@ -45,6 +50,10 @@ const RUN: Duration = Duration::from_millis(20);
 const LARGEST_RUN: usize = 1 << 27;
 /// How long the card is timed for, with a target nothing passes, before it is compared with the processor
 const TIMED_FOR: Duration = Duration::from_millis(400);
+/// How long after a card was timed slower than the processor it is timed again; twice as long
+/// each further time, up to `TIMED_AGAIN_AT_MOST`
+const TIMED_AGAIN_AFTER: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(30) };
+const TIMED_AGAIN_AT_MOST: Duration = Duration::from_secs(600);
 /// After this many answers in a row that the processor's check of the hash turns down, the card is
 /// given up for this run of the app: its driver computes something else than the hash
 const WRONG_ANSWERS: u32 = 3;
@@ -76,9 +85,22 @@ enum Tried {
     /// Being set up and timed, on a thread of its own; the processor mines meanwhile
     SettingUp,
     Mines(Box<Card>),
+    /// The pick is the fastest and the card was timed slower than the processor: the processor
+    /// mines until `at`, when the card is set up and timed again; `after` is how long this wait is
+    Slower { at: Instant, after: Duration },
     /// The processor mines; why was said in the log once
     No,
 }
+
+/// How long a card that was just timed slower than the processor waits for its next timing:
+/// `waited` is the wait before this timing, none at the first
+fn timed_again_after(waited: Option<Duration>) -> Duration {
+    waited.map_or(TIMED_AGAIN_AFTER, |waited| (waited * 2).min(TIMED_AGAIN_AT_MOST))
+}
+
+/// How many of the next timings come out as a card that makes one hash a second
+#[cfg(test)]
+static TIMED_SLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The pick that mines the fastest: a card where there is one faster than the processor
 pub const FASTEST: &str = "fastest";
@@ -150,9 +172,9 @@ pub fn name() -> Option<String> {
 /// The outer `None` says that the card did not do this search and the processor has to: the pick
 /// is the processor, there is no card, it is still being set up (the first search after a pick
 /// starts that, on a thread of its own: a driver takes seconds to build the kernel, and mining
-/// does not wait for it), the pick is the fastest and the card is slower than the processor
-/// (`processor_rate` gives the processor's hashes a second, and is asked once), another search
-/// has the card, or it failed.
+/// does not wait for it), the pick is the fastest and the card was timed slower than the processor
+/// (`processor_rate` gives the processor's hashes a second, and is asked at each timing; the card
+/// is timed again later, see `timed_again_after`), another search has the card, or it failed.
 pub fn find_nonce(
     header: &Header,
     stop: &AtomicBool,
@@ -173,7 +195,13 @@ pub fn find_nonce(
     if with == PROCESSOR || kept_off() {
         return None;
     }
-    if matches!(card.0, Tried::NotYet) {
+    // The wait before the timing that is due now: none at the first one of a pick
+    let due = match card.0 {
+        Tried::NotYet => Some(None),
+        Tried::Slower { at, after } if Instant::now() >= at => Some(Some(after)),
+        _ => None,
+    };
+    if let Some(waited) = due {
         card.0 = Tried::SettingUp;
         std::thread::spawn(move || {
             let fastest = with == FASTEST;
@@ -185,13 +213,16 @@ pub fn find_nonce(
                         log::info!("Mining on the graphics card {}: {:.0} hashes a second", found.name, found.rate);
                         Tried::Mines(Box::new(found))
                     } else {
+                        // Not for good: the card may have been busy with something else just then
+                        let after = timed_again_after(waited);
                         log::info!(
-                            "Mining on the processor: it makes {:.0} hashes a second, the graphics card {} {:.0}",
+                            "Mining on the processor: it makes {:.0} hashes a second, the graphics card {} {:.0}. The card is timed again in {} s",
                             processor,
                             found.name,
-                            found.rate
+                            found.rate,
+                            after.as_secs()
                         );
-                        Tried::No
+                        Tried::Slower { at: Instant::now() + after, after }
                     }
                 }
                 Ok(Err(why)) => {
@@ -247,6 +278,14 @@ fn set_up(named: Option<&str>) -> Result<Card, String> {
             continue;
         }
         match Card::new(&device).and_then(Card::timed) {
+            #[cfg(test)]
+            Ok(mut card) => {
+                if TIMED_SLOW.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_ok() {
+                    card.rate = 1.0;
+                }
+                return Ok(card);
+            }
+            #[cfg(not(test))]
             Ok(card) => return Ok(card),
             Err(e) => why = format!("{}: {e}", device.name().unwrap_or_default().trim()),
         }
@@ -492,5 +531,41 @@ mod tests {
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(find_nonce(&header, &stop, &hashes, || f64::MAX), None);
         assert_eq!(name(), None);
+    }
+
+    /// A card whose first two timings come out slower than the processor (as on a computer that
+    /// just started, where the card is busy with everything else) is not left for the rest of the
+    /// app's run: it is timed again after a wait, and again after a longer one, and then mines.
+    /// Run by name, in a process of its own.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn a_card_timed_slower_than_the_processor_is_timed_again() {
+        TIMED_SLOW.store(2, Ordering::Relaxed);
+        let mut header = Header::from_precomputed_hash(Default::default(), vec![]);
+        header.bits = 0x1e00ffff;
+        let (stop, hashes) = (AtomicBool::new(false), AtomicU64::new(0));
+        pick(FASTEST);
+        let began = Instant::now();
+        let nonce = loop {
+            // A processor that makes a thousand hashes a second: more than the card's one, far less than a card's own
+            match find_nonce(&header, &stop, &hashes, || 1000.0) {
+                Some(found) => break found.unwrap(),
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+            assert!(began.elapsed() < Duration::from_secs(90), "the card did not take over in a minute and a half");
+        };
+        assert!(kaspa_pow::State::new(&header).check_pow(nonce).0);
+        assert_eq!(TIMED_SLOW.load(Ordering::Relaxed), 0, "both slow timings were made");
+        // The first wait and the second, which is twice the first
+        assert!(began.elapsed() >= TIMED_AGAIN_AFTER * 3, "the card took over after {:?}", began.elapsed());
+        println!("CARD {} took over at its third timing, after {} ms", name().unwrap(), began.elapsed().as_millis());
+    }
+
+    #[test]
+    fn the_wait_for_the_next_timing_doubles_up_to_its_limit() {
+        assert_eq!(timed_again_after(None), TIMED_AGAIN_AFTER);
+        assert_eq!(timed_again_after(Some(TIMED_AGAIN_AFTER)), TIMED_AGAIN_AFTER * 2);
+        assert_eq!(timed_again_after(Some(TIMED_AGAIN_AT_MOST - Duration::from_secs(1))), TIMED_AGAIN_AT_MOST);
+        assert_eq!(timed_again_after(Some(TIMED_AGAIN_AT_MOST)), TIMED_AGAIN_AT_MOST);
     }
 }

@@ -125,7 +125,12 @@ const world: World = {
   settings: {
     leastDeposit: whole("LEAST_DEPOSIT", "10000"),
     gift: whole("GIFT", "200000000"),
-    requestDepth: Number(whole("REQUEST_DEPTH", "300")),
+    // How deep a request to pay out has to be before dollars leave on the other chain, which
+    // nothing takes back. 300 blocks was half a minute, and a fixed point covers a block only a
+    // minute or two after it is made: until then more hashing power than the network's can
+    // take the request out of the chain again, after it was paid. 1,500 is two and a half
+    // minutes: a fixed point covers the request by then, for as long as fixed points are signed.
+    requestDepth: Number(whole("REQUEST_DEPTH", "1500")),
   },
   now: () => BigInt(Math.floor(Date.now() / 1000)),
   log,

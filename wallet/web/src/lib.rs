@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 use wasm_bindgen::prelude::*;
@@ -100,6 +101,23 @@ const CHECK_KEY: &str = "check-1";
 /// ... and, beside it, the nullifiers of the payments the wallet on screen has applied since
 /// that second wallet began (see `Session::spends`)
 const SPENDS_KEY: &str = "spends-1";
+/// A state of the wallet from deep in the chain, saved beside what the wallet has read (see
+/// `Engine::keep_settled`): what a wallet goes back to when the newest blocks it had read left
+/// the chain and it has nothing put aside, which is every wallet in a page that was just loaded.
+/// Without it that wallet read the chain from its first block: on the main network the block a
+/// wallet has read to leaves the chain every few seconds, so one reload in two ended there.
+const SETTLED_KEY: &str = "settled-1";
+/// How far under where the wallet has read to that state stands at the least: a minute of the
+/// main network's blocks. The deepest change of the chain measured there was 407 blocks.
+const SETTLED_UNDER: u64 = 600;
+/// The least time between two savings of it
+const SETTLED_INTERVAL: Duration = Duration::from_secs(60);
+/// The node's newest block when this browser made the wallet's phrase, for a wallet made here
+/// (see `dahba_wallet::Wallet::was_made_at`)
+const MADE_KEY: &str = "made-1";
+/// How often a wallet that went back to nothing asks the node anew where to begin before it has
+/// read all there is once: a place that does not hold is not asked for for ever
+const BEGINS_ANEW_AT_MOST: u8 = 3;
 /// How many notes the wallet keeps before a mined coin of its own is only counted (see
 /// `dahba_wallet::Dormant`). A note with its path is some 350 bytes saved and about twice that
 /// in memory, the engine has 2 GB, and all of it is written whole at every save: a wallet with
@@ -201,13 +219,28 @@ struct Session {
     pace: Pace,
     check: Option<Check>,
     place: Kept,
+    /// The settled state that is saved (see `SETTLED_KEY`), as the wallet reads it back
+    settled: Settled,
+    /// The one this session saved: the blue score it stands at, when, and what the saving cost
+    settled_saved: Option<(u64, Instant, (Duration, usize))>,
 }
+
+/// The settled state that is saved, unsealed. The wallet reads it when it has to go back and
+/// has nothing put aside, so it is held here: what a page stores cannot be read on the spot.
+type Settled = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
 
 /// What this session did about the wallet's place at the node
 #[derive(Default)]
 struct Kept {
     /// The node was asked for the place since the wallet was opened
     looked: bool,
+    /// The node was asked for the chain's place, for a wallet made new
+    looked_chain: bool,
+    /// The wallet was made in this session: it has left no place to find
+    made_here: bool,
+    /// How often the wallet went back to nothing and asked anew where to begin, since it last
+    /// read all there was
+    began_anew: u8,
     /// The version of the place the node holds, after this wallet last left one
     left: Option<u64>,
     /// Nothing is left any more: the node keeps no places, or the wallet holds more than one may
@@ -242,10 +275,13 @@ enum Spends {
 }
 
 impl Session {
-    fn new(mut wallet: Wallet, vault: Vault, check: Option<Wallet>) -> Self {
+    fn new(mut wallet: Wallet, vault: Vault, check: Option<Wallet>, settled: Option<Vec<u8>>, made_here: bool) -> Self {
         wallet.stay_behind(STAYS_BEHIND);
         // With a second wallet reading behind it, this one passes over
         wallet.pass_over_rewards(check.is_some());
+        let settled: Settled = Arc::new(std::sync::Mutex::new(settled));
+        let read = settled.clone();
+        wallet.go_back_to_saved(Box::new(move || read.lock().ok().and_then(|settled| settled.clone())));
         Self {
             wallet,
             vault,
@@ -254,7 +290,9 @@ impl Session {
             read_to: None,
             pace: Pace::new(STAYS_BEHIND, CHAIN_IS_STILL_AFTER),
             check: check.map(|wallet| Check { wallet, saved: Instant::now(), save_cost: Default::default() }),
-            place: Kept::default(),
+            place: Kept { made_here, ..Kept::default() },
+            settled,
+            settled_saved: None,
         }
     }
 }
@@ -965,6 +1003,60 @@ impl Inner {
         file.and_then(|file| vault.unseal(&file).ok()).and_then(|bytes| bincode::deserialize(&bytes).ok()).unwrap_or_default()
     }
 
+    fn settled_key(&self) -> String {
+        format!("{SETTLED_KEY}-{}", self.network)
+    }
+
+    /// The settled state that was saved (see `SETTLED_KEY`). A wallet that has read nothing has
+    /// no use for one: what is there was read another way, and goes.
+    async fn load_settled(&self, vault: &Vault, wallet: &Wallet) -> Option<Vec<u8>> {
+        if wallet.state.cursor.is_none() {
+            let _ = self.host.remove(&self.settled_key()).await;
+            return None;
+        }
+        self.host.read(&self.settled_key()).await.and_then(|file| vault.unseal(&file).ok())
+    }
+
+    /// Keeps the saved settled state in step with the wallet: one that is of no use any more
+    /// (`Wallet::saved_is_stale`) goes, and a newer one is saved when there is one, no more often
+    /// than its cost allows, or `at_once`: when the wallet has just taken its place, which is all
+    /// a wallet made a moment ago has to go back to, and as it locks.
+    async fn keep_settled(&self, session: &mut Session, at_once: bool) {
+        if session.wallet.saved_is_stale() {
+            let _ = self.host.remove(&self.settled_key()).await;
+            if let Ok(mut settled) = session.settled.lock() {
+                *settled = None;
+            }
+            session.wallet.forget_saved();
+            session.settled_saved = None;
+        }
+        let Some((blue_score, bytes)) = session.wallet.settled(SETTLED_UNDER) else { return };
+        let due = session.settled_saved.is_none_or(|(saved, at, (took, bytes))| {
+            blue_score > saved && (at_once || at.elapsed() >= between_saves(SETTLED_INTERVAL, took, bytes.saturating_mul(2)))
+        });
+        if !due {
+            return;
+        }
+        let started = Instant::now();
+        let bytes = bytes.to_vec();
+        if self.host.write(&self.settled_key(), &session.vault.seal(&bytes)).await.is_ok() {
+            session.settled_saved = Some((blue_score, Instant::now(), (started.elapsed(), bytes.len())));
+            if let Ok(mut settled) = session.settled.lock() {
+                *settled = Some(bytes);
+            }
+        }
+    }
+
+    fn made_key(&self) -> String {
+        format!("{MADE_KEY}-{}", self.network)
+    }
+
+    /// The block that was the node's newest when this browser made the wallet's phrase, if it did
+    async fn load_made(&self, vault: &Vault) -> Option<Hash> {
+        let file = self.host.read(&self.made_key()).await?;
+        vault.unseal(&file).ok().and_then(|bytes| Hash::try_from_slice(&bytes).ok())
+    }
+
     fn check_key(&self) -> String {
         format!("{CHECK_KEY}-{}", self.network)
     }
@@ -1012,8 +1104,8 @@ impl Inner {
         Status { has_wallet, unlocked: self.session.lock().await.is_some(), has_password: true, replaces: true }
     }
 
-    async fn open(&self, wallet: Wallet, vault: Vault, check: Option<Wallet>) {
-        *self.session.lock().await = Some(Session::new(wallet, vault, check));
+    async fn open(&self, wallet: Wallet, vault: Vault, check: Option<Wallet>, settled: Option<Vec<u8>>, made_here: bool) {
+        *self.session.lock().await = Some(Session::new(wallet, vault, check, settled, made_here));
         let _ = self.opened.0.try_send(());
     }
 
@@ -1089,12 +1181,17 @@ impl Inner {
         self.host.write(WALLET_KEY, &vault.seal(&file)).await?;
         // What the wallet before read, on every network: none of it opens with this one's password
         for network in [NetworkType::Mainnet, NetworkType::Testnet, NetworkType::Devnet, NetworkType::Simnet] {
-            for kept in [CACHE_KEY, CHECK_KEY, SPENDS_KEY] {
+            for kept in [CACHE_KEY, CHECK_KEY, SPENDS_KEY, SETTLED_KEY, MADE_KEY] {
                 let _ = self.host.remove(&format!("{kept}-{network}")).await;
             }
         }
+        // Where the chain was when the phrase was made is kept for as long as the wallet is: a
+        // page loaded later knows it too
+        if let Some(newest) = made {
+            let _ = self.host.write(&self.made_key(), &vault.seal(&newest.as_bytes())).await;
+        }
         self.made.borrow_mut().clear();
-        self.open(wallet, vault, None).await;
+        self.open(wallet, vault, None, None, made.is_some()).await;
         Ok(())
     }
 
@@ -1110,6 +1207,10 @@ impl Inner {
         let (vault, phrase) = self.read_phrase(&password).await?;
         let mut wallet = Wallet::new(&phrase, self.network, self.load_cache(&vault).await).map_err(text)?;
         wallet.keep_awake_at_most(Some(AWAKE_AT_MOST));
+        if let Some(made) = self.load_made(&vault).await {
+            wallet.was_made_at(made);
+        }
+        let settled = self.load_settled(&vault, &wallet).await;
         // A second wallet that was saved with far more notes than one keeps now is of a version
         // that kept a note for every mined coin, and of a phrase that mined more than this
         // engine holds: it looks from the first block again, and counts
@@ -1127,17 +1228,18 @@ impl Inner {
             }
         }
         let check = check.map(|state| wallet.beside(state));
-        self.open(wallet, vault, check).await;
+        self.open(wallet, vault, check, settled, false).await;
         Ok(())
     }
 
     async fn lock(&self) {
         self.drop_ahead();
-        if let Some(session) = self.session.lock().await.take() {
+        if let Some(mut session) = self.session.lock().await.take() {
             self.save_cache(&session).await;
             if let Some(check) = &session.check {
                 let _ = self.save_check(&session.vault, &check.wallet).await;
             }
+            self.keep_settled(&mut session, true).await;
         }
     }
 
@@ -1220,12 +1322,21 @@ impl Inner {
         self.paying.set(Some(Instant::now()));
         let feerate = self.feerate().await?;
         let session = self.session.lock().await;
-        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let session = session.as_ref().ok_or(LOCKED)?;
+        let wallet = &session.wallet;
         let destination = match to {
             Some(address) => wallet.parse_destination(address).map_err(text)?,
             None => wallet.own_destination(source),
         };
-        wallet.plan_all(source, destination, amount, feerate).map_err(text)
+        wallet.plan_all(source, destination, amount, feerate).map_err(|err| match err {
+            // The balance holds mined coins the second wallet has found and this one has not read
+            // yet (see `Check`): they cannot be paid from before they are taken over, and the
+            // answer says so, in place of "0 is available" under a balance that shows them
+            dahba_wallet::Error::InsufficientFunds { needed, available } if source == Source::Private && Self::found(session) > 0 => {
+                format!("Not enough funds yet. This needs {needed} and {available} can be sent now. Mined coins can be sent once they are counted.")
+            }
+            err => text(err),
+        })
     }
 
     async fn quote(&self, from: String, to: Option<String>, amount: String) -> CommandResult<Quote> {
@@ -1831,9 +1942,9 @@ impl Inner {
             let Some(session) = held.as_mut() else { return false };
             let wallet = &session.wallet;
             let far = newest.saturating_sub(wallet.state.blue_score) >= PASSES_OVER_FROM;
-            // Not a wallet made new, which has nothing to find; nor one whose second wallet is
-            // reading already, from a place of its own
-            let made_new = wallet.begins_where_made() || wallet.passes_to_where_made();
+            // Not a wallet made new in this page, which has nothing to find; nor one whose
+            // second wallet is reading already, from a place of its own
+            let made_new = session.place.made_here && (wallet.begins_where_made() || wallet.passes_to_where_made());
             if session.place.looked || !far || session.check.is_some() || made_new {
                 return false;
             }
@@ -1876,6 +1987,7 @@ impl Inner {
         // Saved at once: a page refreshed now would ask again, and until then show nothing
         session.save_cost = self.save_cache(session).await;
         session.saved = Instant::now();
+        self.keep_settled(session, true).await;
         true
     }
 
@@ -1888,8 +2000,8 @@ impl Inner {
         let made = {
             let mut held = self.session.lock().await;
             let Some(session) = held.as_mut() else { return false };
-            let Some(made) = session.wallet.made_block().filter(|_| !session.place.looked) else { return false };
-            session.place.looked = true;
+            let Some(made) = session.wallet.made_block().filter(|_| !session.place.looked_chain) else { return false };
+            session.place.looked_chain = true;
             made
         };
         // Asked with the wallet let go, as everything of the node's is
@@ -1901,7 +2013,7 @@ impl Inner {
             if !self.rpc.is_connected()
                 && let Some(session) = self.session.lock().await.as_mut()
             {
-                session.place.looked = false;
+                session.place.looked_chain = false;
             }
             return false;
         };
@@ -1914,6 +2026,9 @@ impl Inner {
         // Saved at once: a page refreshed now would know nothing of where this wallet began
         session.save_cost = self.save_cache(session).await;
         session.saved = Instant::now();
+        // And so is the place itself, as what to go back to: the block this wallet reads to
+        // next stands right under the newest, and is as likely as not to leave the chain
+        self.keep_settled(session, true).await;
         true
     }
 
@@ -2126,7 +2241,24 @@ impl Inner {
                 paced = false;
                 continue;
             }
-            let more = match session.wallet.sync_apply(&self.rpc, answer).await {
+            let stood = session.wallet.state.cursor.is_some();
+            let applied = session.wallet.sync_apply(&self.rpc, answer).await;
+            // Went back to nothing: every block it could go back to left the chain. It does not
+            // read the chain from its first block before the node was asked where to begin, as
+            // for a wallet that was just opened: its place, or the chain's for one made new.
+            // The screens say that it is reading, and not that it holds nothing.
+            if stood && session.wallet.state.cursor.is_none() {
+                session.read_to = None;
+                self.keep_settled(session, false).await;
+                if session.place.began_anew < BEGINS_ANEW_AT_MOST {
+                    session.place.began_anew += 1;
+                    session.place.looked = false;
+                    session.place.looked_chain = false;
+                    let _ = self.opened.0.try_send(());
+                    return true;
+                }
+            }
+            let more = match applied {
                 Ok((read, more)) => {
                     changed |= read;
                     more
@@ -2138,6 +2270,8 @@ impl Inner {
                 // The first time a wallet has read everything, the screen stops saying "Syncing"
                 changed |= session.read_to.is_none();
                 session.read_to = Some(newest);
+                // Read all there is: whatever it began at held
+                session.place.began_anew = 0;
             }
             // No more often than a save's cost allows: a wallet that mined a lot can be very large
             let (took, bytes) = session.save_cost;
@@ -2146,6 +2280,7 @@ impl Inner {
                 session.save_cost = self.save_cache(session).await;
                 session.saved = Instant::now();
             }
+            self.keep_settled(session, false).await;
             if !more {
                 return changed;
             }

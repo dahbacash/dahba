@@ -72,6 +72,7 @@ workflow-perf-monitor.workspace = true
 dahba-shielded.workspace = true
 dahba-wallet.workspace = true
 dahba-keeper.workspace = true
+dahba-signer.workspace = true
 dahba-placer.workspace = true
 criterion.workspace = true
 rand = { workspace = true, features = ["small_rng"] }

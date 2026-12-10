@@ -2500,6 +2500,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dahba-signer"
+version = "2.1.0"
+dependencies = [
+ "dahba-wallet",
+ "kaspa-addresses",
+ "kaspa-consensus-core",
+ "kaspa-hashes",
+ "kaspa-rpc-core",
+ "kaspa-txscript",
+ "kaspa-wrpc-client",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "dahba-wallet"
 version = "2.1.0"
 dependencies = [
@@ -6373,6 +6390,7 @@ dependencies = [
  "dahba-keeper",
  "dahba-placer",
  "dahba-shielded",
+ "dahba-signer",
  "dahba-wallet",
  "dhat",
  "faster-hex 0.9.0",

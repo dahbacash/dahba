@@ -466,6 +466,19 @@ impl Wallet {
         self.keys.public_address(KeyPath { change: false, index: self.state.receive_index })
     }
 
+    /// The wallet's public address of a number, whether or not the wallet has moved on to it:
+    /// for a program that hands out addresses by number and keeps count itself (see the
+    /// `dahba-signer` crate). A wallet app only finds coins up to a few addresses past the last
+    /// one that was paid.
+    pub fn public_address_at(&self, index: u32) -> Address {
+        self.keys.public_address(KeyPath { change: false, index })
+    }
+
+    /// The one address the change of every public payment of this wallet goes to
+    pub fn change_address(&self) -> Address {
+        self.keys.public_address(Self::CHANGE)
+    }
+
     /// The wallet's first public address: the same in every app that holds the phrase, whatever
     /// address each of them has moved on to
     pub fn first_public_address(&self) -> Address {
@@ -714,6 +727,19 @@ impl Wallet {
         if self.state.cursor.is_none() {
             self.made_at = Some((newest, 0));
             self.began = Some(newest);
+        }
+    }
+
+    /// Says that this wallet's phrase was made by this app, in an earlier run of it, when `block`
+    /// was the node's newest ([`Self::made_new`] was said then, and the app wrote the block down).
+    /// Nothing under it is this wallet's, so one that has to go back with nothing put aside gets
+    /// past the chain of before once more. Without this it read the chain from its first block,
+    /// and on a network where blocks are mined that is hours: what a wallet knows of where it was
+    /// made was gone with the page that made it.
+    pub fn was_made_at(&mut self, block: kaspa_hashes::Hash) {
+        self.began = Some(block);
+        if self.state.cursor.is_none() {
+            self.made_at = Some((block, 0));
         }
     }
 
@@ -1847,6 +1873,26 @@ mod tests {
         wallet.go_back(Why::BlockUnknown);
         assert_eq!((wallet.state.cursor, wallet.state.blue_score), (block(7), 700));
         assert!(!wallet.passes_to_where_made());
+
+        // Opened in a later run of the app, which wrote down where it was made: with what it
+        // read then, it is no wallet that begins anywhere...
+        let read = State { cursor: block(9), blue_score: 900, ..wallet.state.clone() };
+        let mut later = Wallet::new(PHRASE, NetworkType::Mainnet, read).unwrap();
+        later.was_made_at(block(5).unwrap());
+        assert!(!later.passes_to_where_made() && later.made_block().is_none());
+        // ...until the block it had read to left the chain, with nothing put aside in this run
+        later.go_back(Why::BlockLeft);
+        assert_eq!(later.state.cursor, None);
+        assert!(later.passes_to_where_made());
+        assert_eq!(later.made_block(), block(5), "it asks for the chain's place under where it was made");
+        // A place of its own, which the node kept, ends that: it stands above where it was made
+        later.take_place(State { cursor: block(8), blue_score: 800, ..later.state.clone() });
+        assert!(!later.passes_to_where_made());
+        assert_eq!(later.state.cursor, block(8));
+        // One that had read nothing when the app closed begins as it did when it was new
+        let mut unread = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
+        unread.was_made_at(block(5).unwrap());
+        assert_eq!(unread.made_block(), block(5));
 
         // On a network without tokens it begins under where it was made, and does so again
         let mut plain = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();

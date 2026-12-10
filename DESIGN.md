@@ -1010,8 +1010,12 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   estimate over the last 1,000 blocks, asked every five seconds) and the
   difficulty (event `mining-stats`). The rows under it name the processor,
   the threads that mine, the algorithm and the app's share of the network.
-  The app mines on the processor only; a graphics card is the separate
-  miner's.
+  The app mines with what "Mine with" names (`app/src-tauri/src/card.rs`):
+  the fastest by default, which is a graphics card when it is timed faster
+  than the processor. A card that was timed slower is timed again after half
+  a minute, then after twice as long each time, up to ten minutes: one timing
+  is 400 ms, and a card that is busy in that moment (a computer that just
+  started) must not leave the app on its processor until it is closed.
 - While blocks arrive the wallet reads thirty blocks (three seconds) behind
   the newest one (`Wallet::stay_behind`). With many miners the newest blocks
   of the chain change places all the time, and a wallet that has read a block

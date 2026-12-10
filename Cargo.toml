@@ -74,6 +74,7 @@ members = [
     "wallet/web",
     "keeper",
     "placer",
+    "signer",
     "app/src-tauri",
 ]
 
@@ -106,6 +107,7 @@ dahba-shielded = { version = "2.1.0", path = "shielded" }
 dahba-wallet = { version = "2.1.0", path = "wallet/dahba" }
 dahba-keeper = { version = "2.1.0", path = "keeper" }
 dahba-placer = { version = "2.1.0", path = "placer" }
+dahba-signer = { version = "2.1.0", path = "signer" }
 kaspa-consensus = { version = "2.1.0", path = "consensus" }
 kaspa-consensus-core = { version = "2.1.0", path = "consensus/core" }
 kaspa-consensus-client = { version = "2.1.0", path = "consensus/client" }

@@ -211,6 +211,8 @@ impl Wallet {
     pub fn take_place(&mut self, state: State) {
         let other = self.beside(state);
         self.take_from(other);
+        // A place of this wallet's stands above the block it was made at: nothing is left to get past
+        self.made_at = None;
         // What to go back to when a block read from here on leaves the chain: without it, that
         // would be the first block
         self.earlier.keep_given(&self.state, false);
