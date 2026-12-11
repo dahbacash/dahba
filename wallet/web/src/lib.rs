@@ -27,7 +27,7 @@ use kaspa_hashes::Hash;
 use kaspa_notify::{
     connection::ChannelType,
     listener::ListenerId,
-    scope::{Scope, VirtualChainChangedScope, VirtualDaaScoreChangedScope},
+    scope::{Scope, VirtualDaaScoreChangedScope},
 };
 use kaspa_rpc_core::{Notification, api::rpc::RpcApi, notify::connection::ChannelConnection};
 use kaspa_txscript::extract_script_pub_key_address;
@@ -810,7 +810,8 @@ struct Inner {
     /// The payments handed to the node that the wallet has not read yet
     handed: RefCell<Handed>,
     /// Whether this connection's node was asked to tell what the chain takes in
-    hears_of_payments: Cell<bool>,
+    /// What the node was asked to tell of payments, while it is (see `dahba_wallet::Handed`)
+    hears_of_payments: RefCell<Option<Scope>>,
     /// What the node tells is told to this listener of the connection's (see `Inner::hear`).
     /// None until the connection was first made.
     listener: Cell<Option<ListenerId>>,
@@ -866,7 +867,7 @@ impl Backend {
             newest: Cell::new(None),
             paying: Cell::new(None),
             handed: RefCell::new(Handed::default()),
-            hears_of_payments: Cell::new(false),
+            hears_of_payments: RefCell::new(None),
             listener: Cell::new(None),
             block: async_channel::bounded(1),
             node: Cell::new(None),
@@ -2329,9 +2330,11 @@ impl Inner {
 
     /// Has the node tell what the chain takes in, if it does not yet
     async fn hear_of_payments(&self) {
-        let Some(listener) = self.listener.get().filter(|_| !self.hears_of_payments.get()) else { return };
-        let scope = Scope::VirtualChainChanged(VirtualChainChangedScope::new(true));
-        self.hears_of_payments.set(self.rpc.start_notify(listener, scope).await.is_ok());
+        let Some(listener) = self.listener.get().filter(|_| self.hears_of_payments.borrow().is_none()) else { return };
+        let scope = Handed::asks(self.node_revision().await);
+        if self.rpc.start_notify(listener, scope.clone()).await.is_ok() {
+            *self.hears_of_payments.borrow_mut() = Some(scope);
+        }
     }
 
     /// Has the node tell what the chain takes in while a payment is priced or waited for, and no
@@ -2341,10 +2344,10 @@ impl Inner {
         let paying = self.handed.borrow_mut().is_waiting(Instant::now()) || priced;
         if paying {
             self.hear_of_payments().await;
-        } else if let Some(listener) = self.listener.get().filter(|_| self.hears_of_payments.get()) {
-            let scope = Scope::VirtualChainChanged(VirtualChainChangedScope::new(true));
+        } else if let Some(listener) = self.listener.get() {
+            let Some(scope) = self.hears_of_payments.borrow().clone() else { return };
             if self.rpc.stop_notify(listener, scope).await.is_ok() {
-                self.hears_of_payments.set(false);
+                *self.hears_of_payments.borrow_mut() = None;
             }
         }
     }
@@ -2355,10 +2358,8 @@ impl Inner {
     async fn hear(&self, told: async_channel::Receiver<Notification>) {
         while let Ok(notification) = told.recv().await {
             match notification {
-                Notification::VirtualChainChanged(changed) => {
-                    let accepted =
-                        changed.accepted_transaction_ids.iter().flat_map(|block| block.accepted_transaction_ids.iter().copied());
-                    let landed = self.handed.borrow_mut().took_in(accepted);
+                Notification::VirtualChainChanged(_) | Notification::AcceptedTransactions(_) => {
+                    let landed = self.handed.borrow_mut().hears(&notification);
                     if landed {
                         self.host.changed();
                     }

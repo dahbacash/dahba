@@ -1,5 +1,5 @@
 use derive_more::Display;
-use kaspa_consensus_core::{acceptance_data::AcceptanceData, block::Block, utxo::utxo_diff::UtxoDiff};
+use kaspa_consensus_core::{acceptance_data::AcceptanceData, block::Block, tx::TransactionId, utxo::utxo_diff::UtxoDiff};
 use kaspa_hashes::Hash;
 use kaspa_notify::{
     events::EventType,
@@ -42,6 +42,9 @@ pub enum Notification {
 
     #[display(fmt = "NewBlockTemplate notification")]
     NewBlockTemplate(NewBlockTemplateNotification),
+
+    #[display(fmt = "AcceptedTransactions notification: {} transactions", "_0.accepted_transaction_ids.len()")]
+    AcceptedTransactions(AcceptedTransactionsNotification),
 }
 }
 
@@ -182,3 +185,15 @@ pub struct PruningPointUtxoSetOverrideNotification {}
 
 #[derive(Debug, Clone)]
 pub struct NewBlockTemplateNotification {}
+
+/// The transactions a change of the virtual state took in (see `tell_accepted` of the virtual processor)
+#[derive(Debug, Clone)]
+pub struct AcceptedTransactionsNotification {
+    pub accepted_transaction_ids: Arc<Vec<TransactionId>>,
+}
+
+impl AcceptedTransactionsNotification {
+    pub fn new(accepted_transaction_ids: Arc<Vec<TransactionId>>) -> Self {
+        Self { accepted_transaction_ids }
+    }
+}

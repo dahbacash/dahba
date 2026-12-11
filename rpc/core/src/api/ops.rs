@@ -19,7 +19,8 @@ pub const RPC_API_VERSION: u16 = 1;
 /// 3: `GetWalletSkip` in the short form, for a wallet that asks for it.
 /// 4: `WalletPlace`.
 /// 5: `GetFixedPoint`.
-pub const RPC_API_REVISION: u16 = 5;
+/// 6: `NotifyAcceptedTransactions`.
+pub const RPC_API_REVISION: u16 = 6;
 
 #[derive(Describe, Clone, Copy, Debug, PartialEq, Eq, Hash, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +48,7 @@ pub enum RpcApiOps {
     NotifyVirtualDaaScoreChanged = 16,
     NotifyVirtualChainChanged = 17,
     NotifySinkBlueScoreChanged = 18,
+    NotifyAcceptedTransactions = 19,
 
     // Notification ops required by wRPC
 
@@ -61,6 +63,7 @@ pub enum RpcApiOps {
     VirtualDaaScoreChangedNotification = 66,
     PruningPointUtxoSetOverrideNotification = 67,
     NewBlockTemplateNotification = 68,
+    AcceptedTransactionsNotification = 69,
 
     // RPC methods
     /// Ping the node to check if connection is alive
@@ -176,6 +179,7 @@ impl RpcApiOps {
                 | RpcApiOps::NotifyFinalityConflictResolved
                 | RpcApiOps::NotifySinkBlueScoreChanged
                 | RpcApiOps::NotifyVirtualDaaScoreChanged
+                | RpcApiOps::NotifyAcceptedTransactions
                 | RpcApiOps::Subscribe
                 | RpcApiOps::Unsubscribe
         )
@@ -202,6 +206,7 @@ impl From<EventType> for RpcApiOps {
             EventType::VirtualDaaScoreChanged => RpcApiOps::VirtualDaaScoreChangedNotification,
             EventType::PruningPointUtxoSetOverride => RpcApiOps::PruningPointUtxoSetOverrideNotification,
             EventType::NewBlockTemplate => RpcApiOps::NewBlockTemplateNotification,
+            EventType::AcceptedTransactions => RpcApiOps::AcceptedTransactionsNotification,
         }
     }
 }

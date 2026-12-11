@@ -1,9 +1,10 @@
 //! Conversion of Notification related types
 
 use crate::{
-    BlockAddedNotification, FinalityConflictNotification, FinalityConflictResolvedNotification, NewBlockTemplateNotification,
-    Notification, PruningPointUtxoSetOverrideNotification, RpcAcceptedTransactionIds, SinkBlueScoreChangedNotification,
-    UtxosChangedNotification, VirtualChainChangedNotification, VirtualDaaScoreChangedNotification, convert::utxo::utxo_set_into_rpc,
+    AcceptedTransactionsNotification, BlockAddedNotification, FinalityConflictNotification, FinalityConflictResolvedNotification,
+    NewBlockTemplateNotification, Notification, PruningPointUtxoSetOverrideNotification, RpcAcceptedTransactionIds,
+    SinkBlueScoreChangedNotification, UtxosChangedNotification, VirtualChainChangedNotification, VirtualDaaScoreChangedNotification,
+    convert::utxo::utxo_set_into_rpc,
 };
 use kaspa_consensus_notify::notification as consensus_notify;
 use kaspa_index_core::notification as index_notify;
@@ -31,6 +32,7 @@ impl From<&consensus_notify::Notification> for Notification {
             consensus_notify::Notification::VirtualDaaScoreChanged(msg) => Notification::VirtualDaaScoreChanged(msg.into()),
             consensus_notify::Notification::PruningPointUtxoSetOverride(msg) => Notification::PruningPointUtxoSetOverride(msg.into()),
             consensus_notify::Notification::NewBlockTemplate(msg) => Notification::NewBlockTemplate(msg.into()),
+            consensus_notify::Notification::AcceptedTransactions(msg) => Notification::AcceptedTransactions(msg.into()),
         }
     }
 }
@@ -142,5 +144,11 @@ impl From<&index_notify::UtxosChangedNotification> for UtxosChangedNotification 
     // Use kaspa_rpc_service::converter::index::IndexConverter instead.
     fn from(item: &index_notify::UtxosChangedNotification) -> Self {
         Self { added: Arc::new(utxo_set_into_rpc(&item.added, None)), removed: Arc::new(utxo_set_into_rpc(&item.removed, None)) }
+    }
+}
+
+impl From<&consensus_notify::AcceptedTransactionsNotification> for AcceptedTransactionsNotification {
+    fn from(item: &consensus_notify::AcceptedTransactionsNotification) -> Self {
+        Self { accepted_transaction_ids: item.accepted_transaction_ids.clone() }
     }
 }

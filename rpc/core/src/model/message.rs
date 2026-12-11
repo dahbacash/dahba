@@ -4174,3 +4174,89 @@ impl Deserializer for GetSeqCommitLaneProofResponse {
         Ok(Self { smt_proof, lane, payload_and_ctx_digest, parent_seq_commit, inactivity_shortcut })
     }
 }
+
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// AcceptedTransactionsNotification
+
+// NotifyAcceptedTransactionsRequest registers this connection for
+// acceptedTransactions notifications.
+//
+// See: AcceptedTransactionsNotification
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotifyAcceptedTransactionsRequest {
+    pub command: Command,
+}
+
+impl NotifyAcceptedTransactionsRequest {
+    pub fn new(command: Command) -> Self {
+        Self { command }
+    }
+}
+
+impl Serializer for NotifyAcceptedTransactionsRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Command, &self.command, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for NotifyAcceptedTransactionsRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let command = load!(Command, reader)?;
+        Ok(Self { command })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotifyAcceptedTransactionsResponse {}
+
+impl Serializer for NotifyAcceptedTransactionsResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for NotifyAcceptedTransactionsResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        Ok(Self {})
+    }
+}
+
+/// AcceptedTransactionsNotification is sent when the node's newest state (the virtual state)
+/// takes transactions in: those of the chain blocks a change added, and those it accepts on top of
+/// them out of blocks no chain block has merged yet. `VirtualChainChangedNotification` names a
+/// transaction only once a chain block is built on top of its block; the UTXO set has it at once,
+/// and so does this. That is not final: a block is, at depth or by `GetFixedPoint`.
+///
+/// A transaction is told of once for as long as it stays accepted, and again where a change of
+/// the chain put it back and a later one took it in. Coinbase transactions are left out. A change
+/// that took nothing in sends nothing.
+///
+/// See NotifyAcceptedTransactionsRequest
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptedTransactionsNotification {
+    pub accepted_transaction_ids: Arc<Vec<RpcTransactionId>>,
+}
+
+impl Serializer for AcceptedTransactionsNotification {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(Vec<RpcTransactionId>, &self.accepted_transaction_ids, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for AcceptedTransactionsNotification {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let accepted_transaction_ids = load!(Vec<RpcTransactionId>, reader)?;
+        Ok(Self { accepted_transaction_ids: accepted_transaction_ids.into() })
+    }
+}

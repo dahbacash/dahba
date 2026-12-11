@@ -1,10 +1,10 @@
 use kaspa_notify::{scope::Scope, subscription::Command};
 
 use crate::protowire::{
-    KaspadRequest, KaspadResponse, NotifyBlockAddedRequestMessage, NotifyFinalityConflictRequestMessage,
-    NotifyNewBlockTemplateRequestMessage, NotifyPruningPointUtxoSetOverrideRequestMessage, NotifySinkBlueScoreChangedRequestMessage,
-    NotifyUtxosChangedRequestMessage, NotifyVirtualChainChangedRequestMessage, NotifyVirtualDaaScoreChangedRequestMessage,
-    kaspad_request, kaspad_response,
+    KaspadRequest, KaspadResponse, NotifyAcceptedTransactionsRequestMessage, NotifyBlockAddedRequestMessage,
+    NotifyFinalityConflictRequestMessage, NotifyNewBlockTemplateRequestMessage, NotifyPruningPointUtxoSetOverrideRequestMessage,
+    NotifySinkBlueScoreChangedRequestMessage, NotifyUtxosChangedRequestMessage, NotifyVirtualChainChangedRequestMessage,
+    NotifyVirtualDaaScoreChangedRequestMessage, kaspad_request, kaspad_response,
 };
 
 impl KaspadRequest {
@@ -64,6 +64,11 @@ impl kaspad_request::Payload {
                     command: command.into(),
                 })
             }
+            Scope::AcceptedTransactions(_) => {
+                kaspad_request::Payload::NotifyAcceptedTransactionsRequest(NotifyAcceptedTransactionsRequestMessage {
+                    command: command.into(),
+                })
+            }
         }
     }
 
@@ -77,6 +82,7 @@ impl kaspad_request::Payload {
                 | Payload::NotifyUtxosChangedRequest(_)
                 | Payload::NotifySinkBlueScoreChangedRequest(_)
                 | Payload::NotifyVirtualDaaScoreChangedRequest(_)
+                | Payload::NotifyAcceptedTransactionsRequest(_)
                 | Payload::NotifyPruningPointUtxoSetOverrideRequest(_)
                 | Payload::NotifyNewBlockTemplateRequest(_)
                 | Payload::StopNotifyingUtxosChangedRequest(_)
@@ -108,6 +114,7 @@ impl kaspad_response::Payload {
             Payload::VirtualDaaScoreChangedNotification(_) => true,
             Payload::PruningPointUtxoSetOverrideNotification(_) => true,
             Payload::NewBlockTemplateNotification(_) => true,
+            Payload::AcceptedTransactionsNotification(_) => true,
             _ => false,
         }
     }

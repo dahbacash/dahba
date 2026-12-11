@@ -1232,6 +1232,31 @@ message GetFixedPointResponseMessage {
   RPCError error = 1000;
 }
 
+// NotifyAcceptedTransactionsRequestMessage registers this connection for
+// acceptedTransactions notifications.
+//
+// See: AcceptedTransactionsNotificationMessage
+message NotifyAcceptedTransactionsRequestMessage {
+  RpcNotifyCommand command = 101;
+}
+
+message NotifyAcceptedTransactionsResponseMessage {
+  RPCError error = 1000;
+}
+
+// AcceptedTransactionsNotificationMessage is sent when the node's newest
+// state (the virtual state) takes transactions in: those of the chain blocks
+// a change added, and those it accepts on top of them out of blocks no chain
+// block has merged yet. VirtualChainChangedNotificationMessage names a
+// transaction only once a chain block is built on top of its block. Not
+// final: a block is, at depth or by GetFixedPoint. Coinbase transactions are
+// left out.
+//
+// See NotifyAcceptedTransactionsRequestMessage
+message AcceptedTransactionsNotificationMessage {
+  repeated string acceptedTransactionIds = 1;
+}
+
 // GetSeqCommitLaneProofRequestMessage requests the witness needed to prove a
 // single KIP-21 lane against the seq_commit carried in blockHash's header.
 //

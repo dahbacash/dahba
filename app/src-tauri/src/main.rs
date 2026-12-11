@@ -22,7 +22,7 @@ use kaspa_core::{core::Core, info, signals::Shutdown, warn};
 use kaspa_hashes::Hash;
 use kaspa_notify::{
     connection::ChannelType,
-    scope::{NewBlockTemplateScope, Scope, VirtualChainChangedScope, VirtualDaaScoreChangedScope},
+    scope::{NewBlockTemplateScope, Scope, VirtualDaaScoreChangedScope},
 };
 use kaspa_rpc_core::{api::rpc::RpcApi, notify::connection::ChannelConnection};
 use kaspa_rpc_service::service::RpcCoreService;
@@ -4048,15 +4048,12 @@ impl App {
         // when it has read it.
         let (sender, taken_in) = async_channel::unbounded();
         let listener = rpc.register_new_listener(ChannelConnection::new("dahba-app-payments", sender, ChannelType::Closable));
-        let hears = rpc.start_notify(listener, Scope::VirtualChainChanged(VirtualChainChangedScope::new(true))).await.is_ok();
+        let says = rpc.get_server_info().await.ok().map(|node| (node.rpc_api_version, node.rpc_api_revision));
+        let hears = rpc.start_notify(listener, Handed::asks(says)).await.is_ok();
         let hear = async {
             while hears && let Ok(told) = taken_in.recv().await {
-                if let kaspa_rpc_core::Notification::VirtualChainChanged(told) = told {
-                    let accepted =
-                        told.accepted_transaction_ids.iter().flat_map(|block| block.accepted_transaction_ids.iter().copied());
-                    if self.handed.lock().unwrap().took_in(accepted) {
-                        changed();
-                    }
+                if self.handed.lock().unwrap().hears(&told) {
+                    changed();
                 }
             }
             // The node has stopped, or does not tell: the reading of the chain below ends this

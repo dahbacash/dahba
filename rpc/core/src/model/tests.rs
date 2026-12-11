@@ -1521,6 +1521,30 @@ mod mockery {
 
     test!(VirtualDaaScoreChangedNotification);
 
+    impl Mock for NotifyAcceptedTransactionsRequest {
+        fn mock() -> Self {
+            NotifyAcceptedTransactionsRequest { command: Command::Start }
+        }
+    }
+
+    test!(NotifyAcceptedTransactionsRequest);
+
+    impl Mock for NotifyAcceptedTransactionsResponse {
+        fn mock() -> Self {
+            NotifyAcceptedTransactionsResponse {}
+        }
+    }
+
+    test!(NotifyAcceptedTransactionsResponse);
+
+    impl Mock for AcceptedTransactionsNotification {
+        fn mock() -> Self {
+            AcceptedTransactionsNotification { accepted_transaction_ids: mock() }
+        }
+    }
+
+    test!(AcceptedTransactionsNotification);
+
     impl Mock for NotifyPruningPointUtxoSetOverrideRequest {
         fn mock() -> Self {
             NotifyPruningPointUtxoSetOverrideRequest { command: Command::Start }

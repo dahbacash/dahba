@@ -74,6 +74,7 @@ message KaspadRequest {
     GetWalletSkipRequestMessage getWalletSkipRequest = 1124;
     WalletPlaceRequestMessage walletPlaceRequest = 1126;
     GetFixedPointRequestMessage getFixedPointRequest = 1128;
+    NotifyAcceptedTransactionsRequestMessage notifyAcceptedTransactionsRequest = 1130;
   }
 }
 
@@ -148,6 +149,8 @@ message KaspadResponse {
     GetWalletSkipResponseMessage getWalletSkipResponse = 1125;
     WalletPlaceResponseMessage walletPlaceResponse = 1127;
     GetFixedPointResponseMessage getFixedPointResponse = 1129;
+    NotifyAcceptedTransactionsResponseMessage notifyAcceptedTransactionsResponse = 1131;
+    AcceptedTransactionsNotificationMessage acceptedTransactionsNotification = 1132;
   }
 }
 

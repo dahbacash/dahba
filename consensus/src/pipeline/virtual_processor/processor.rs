@@ -62,7 +62,7 @@ use kaspa_consensus_core::{
     mining_rules::MiningRules,
     pruning::PruningPointsList,
     shielded::ShieldedTip,
-    tx::{MutableTransaction, Transaction},
+    tx::{MutableTransaction, Transaction, TransactionId},
     utxo::{
         utxo_diff::UtxoDiff,
         utxo_view::{UtxoView, UtxoViewComposition},
@@ -70,8 +70,8 @@ use kaspa_consensus_core::{
 };
 use kaspa_consensus_notify::{
     notification::{
-        NewBlockTemplateNotification, Notification, SinkBlueScoreChangedNotification, UtxosChangedNotification,
-        VirtualChainChangedNotification, VirtualDaaScoreChangedNotification,
+        AcceptedTransactionsNotification, NewBlockTemplateNotification, Notification, SinkBlueScoreChangedNotification,
+        UtxosChangedNotification, VirtualChainChangedNotification, VirtualDaaScoreChangedNotification,
     },
     root::ConsensusNotificationRoot,
 };
@@ -91,7 +91,7 @@ use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender
 use itertools::Itertools;
 use kaspa_consensus_core::tx::ValidatedTransaction;
 use kaspa_utils::binary_heap::BinaryHeapExtensions;
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use rand::{Rng, seq::SliceRandom};
 use rayon::{
     ThreadPool,
@@ -100,7 +100,7 @@ use rayon::{
 use rocksdb::WriteBatch;
 use std::{
     cmp::min,
-    collections::{BinaryHeap, HashMap, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     ops::Deref,
     sync::{
         Arc,
@@ -194,6 +194,8 @@ pub struct VirtualStateProcessor {
 
     // Notifier
     notification_root: Arc<ConsensusNotificationRoot>,
+    /// The transactions the virtual state took in when it was last told of (see `tell_accepted`)
+    told_accepted: Mutex<HashSet<TransactionId>>,
 
     // Counters
     pub(super) counters: Arc<ProcessingCounters>,
@@ -276,6 +278,7 @@ impl VirtualStateProcessor {
 
             pruning_lock,
             notification_root,
+            told_accepted: Mutex::new(HashSet::new()),
             counters,
             smt_stores: storage.smt_stores.clone(),
             smt_metadata_store: storage.smt_metadata_store.clone(),
@@ -355,7 +358,7 @@ impl VirtualStateProcessor {
         // Cache the DAA and Median time windows of the sink for future use, as well as prepare for virtual's window calculations
         self.cache_sink_windows(new_sink, prev_sink, &sink_ghostdag_data);
 
-        let new_virtual_state = self
+        let (new_virtual_state, virtual_acceptance_data) = self
             .calculate_and_commit_virtual_state(
                 virtual_read,
                 virtual_parents,
@@ -395,6 +398,7 @@ impl VirtualStateProcessor {
         self.notification_root
             .notify(Notification::VirtualDaaScoreChanged(VirtualDaaScoreChangedNotification::new(new_virtual_state.daa_score)))
             .expect("expecting an open unbounded channel");
+        self.tell_accepted(&chain_path, &virtual_acceptance_data);
         if self.notification_root.has_subscription(EventType::VirtualChainChanged) {
             // check for subscriptions before the heavy lifting
             let added_chain_blocks_acceptance_data =
@@ -405,6 +409,45 @@ impl VirtualStateProcessor {
                     chain_path.removed.into(),
                     Arc::new(added_chain_blocks_acceptance_data),
                 )))
+                .expect("expecting an open unbounded channel");
+        }
+    }
+
+    /// Tells who asked which transactions this change of the virtual state took in: those of the
+    /// chain blocks it added, and those the virtual state itself accepts on top of them, out of
+    /// blocks no chain block has merged yet. `VirtualChainChanged` names a transaction only once a
+    /// chain block is built on top of its block, which is a block later at best and takes as long
+    /// as the miners take to hear of each other; the UTXO set a wallet reads its balance from has
+    /// it at once, and so does this.
+    ///
+    /// A transaction is told of once for as long as it stays accepted. One that a change of the
+    /// chain put back and a later one took in again is told of again. Coinbase transactions are
+    /// left out, and a change that took nothing in tells nothing.
+    fn tell_accepted(&self, chain_path: &ChainPath, virtual_acceptance_data: &AcceptanceData) {
+        let mut told = self.told_accepted.lock();
+        if !self.notification_root.has_subscription(EventType::AcceptedTransactions) {
+            told.clear();
+            return;
+        }
+        // The first transaction of a block is its coinbase
+        let ids = |data: &AcceptanceData| {
+            let accepted = data.iter().flat_map(|block| block.accepted_transactions.iter());
+            accepted.filter(|entry| entry.index_within_block != 0).map(|entry| entry.transaction_id).collect_vec()
+        };
+        let by_virtual: HashSet<TransactionId> = ids(virtual_acceptance_data).into_iter().collect();
+        let by_chain = chain_path.added.iter().flat_map(|added| ids(&self.acceptance_data_store.get(*added).unwrap()));
+        let mut new = Vec::new();
+        let mut seen = HashSet::new();
+        for id in by_chain.chain(by_virtual.iter().copied()) {
+            if !told.contains(&id) && seen.insert(id) {
+                new.push(id);
+            }
+        }
+        *told = by_virtual;
+        drop(told);
+        if !new.is_empty() {
+            self.notification_root
+                .notify(Notification::AcceptedTransactions(AcceptedTransactionsNotification::new(Arc::new(new))))
                 .expect("expecting an open unbounded channel");
         }
     }
@@ -582,8 +625,8 @@ impl VirtualStateProcessor {
         selected_parent_multiset: MuHash,
         accumulated_diff: &mut UtxoDiff,
         chain_path: &ChainPath,
-    ) -> Result<Arc<VirtualState>, RuleError> {
-        let new_virtual_state = self.calculate_virtual_state(
+    ) -> Result<(Arc<VirtualState>, AcceptanceData), RuleError> {
+        let (new_virtual_state, acceptance_data) = self.calculate_virtual_state_and_acceptance(
             &virtual_read,
             virtual_parents,
             virtual_ghostdag_data,
@@ -591,7 +634,7 @@ impl VirtualStateProcessor {
             accumulated_diff,
         )?;
         self.commit_virtual_state(virtual_read, new_virtual_state.clone(), accumulated_diff, chain_path);
-        Ok(new_virtual_state)
+        Ok((new_virtual_state, acceptance_data))
     }
 
     pub(super) fn calculate_virtual_state(
@@ -602,6 +645,26 @@ impl VirtualStateProcessor {
         selected_parent_multiset: MuHash,
         accumulated_diff: &mut UtxoDiff,
     ) -> Result<Arc<VirtualState>, RuleError> {
+        let calculated = self.calculate_virtual_state_and_acceptance(
+            virtual_stores,
+            virtual_parents,
+            virtual_ghostdag_data,
+            selected_parent_multiset,
+            accumulated_diff,
+        )?;
+        Ok(calculated.0)
+    }
+
+    /// The virtual state, and with it the transactions it accepts out of the blocks it merges
+    /// (what is kept for a chain block as its acceptance data, and for the virtual state only told)
+    fn calculate_virtual_state_and_acceptance(
+        &self,
+        virtual_stores: &VirtualStores,
+        virtual_parents: Vec<Hash>,
+        virtual_ghostdag_data: GhostdagData,
+        selected_parent_multiset: MuHash,
+        accumulated_diff: &mut UtxoDiff,
+    ) -> Result<(Arc<VirtualState>, AcceptanceData), RuleError> {
         let selected_parent_utxo_view = (&virtual_stores.utxo_set).compose(&*accumulated_diff);
         let selected_parent_shielded_tip = self.shielded_tip_of(virtual_ghostdag_data.selected_parent, &selected_parent_utxo_view);
         let mut ctx =
@@ -630,6 +693,7 @@ impl VirtualStateProcessor {
         let accepted_id_digests = vec![self.compute_seq_commit(&ctx, &virtual_ghostdag_data, virtual_daa_window.daa_score)];
 
         // Build the new virtual state
+        let acceptance_data = std::mem::take(&mut ctx.mergeset_acceptance_data);
         let shielded_tip = std::mem::take(&mut ctx.shielded.tip);
         let reward_payout = ctx.reward_payout.take();
         let mut virtual_state = VirtualState::new(
@@ -646,7 +710,7 @@ impl VirtualStateProcessor {
         );
         virtual_state.shielded_tip = shielded_tip;
         virtual_state.reward_payout.0 = reward_payout;
-        Ok(Arc::new(virtual_state))
+        Ok((Arc::new(virtual_state), acceptance_data))
     }
 
     /// KIP-21: Compute the sequencing commitment for the virtual block.

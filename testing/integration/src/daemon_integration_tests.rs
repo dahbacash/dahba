@@ -23,7 +23,7 @@ use kaspa_grpc_client::GrpcClient;
 use kaspa_hashes::Hash;
 use kaspa_notify::{
     events::EventType,
-    scope::{BlockAddedScope, UtxosChangedScope, VirtualDaaScoreChangedScope},
+    scope::{AcceptedTransactionsScope, BlockAddedScope, UtxosChangedScope, VirtualChainChangedScope, VirtualDaaScoreChangedScope},
 };
 use kaspa_rpc_core::{
     Notification, RpcTransaction, RpcTransactionId, api::rpc::RpcApi, model::BanRequest, model::GetPeerAddressesRequest,
@@ -332,6 +332,9 @@ async fn daemon_utxos_propagation_test() {
     // the UTXO listener does not accumulate the 1000 coinbase notifications above.
     for x in clients.iter_mut() {
         x.start_notify(UtxosChangedScope::new(vec![miner_address.clone(), user_address.clone()]).into()).await.unwrap();
+        // What the node's newest state takes in, and what each new block of the chain took in
+        x.start_notify(AcceptedTransactionsScope {}.into()).await.unwrap();
+        x.start_notify(VirtualChainChangedScope::new(true).into()).await.unwrap();
     }
 
     // Mine some extra blocks so the latest miner reward is added to its balance and some UTXOs reach maturity
@@ -425,6 +428,28 @@ async fn daemon_utxos_propagation_test() {
         assert_eq!(uc.added.iter().map(|x| x.utxo_entry.amount).sum::<u64>(), TX_AMOUNT);
     }
 
+    // The node tells of the transaction with the block that holds it, as the UTXO set has it: no
+    // coinbase transaction with it, and nothing was told for the blocks without one before. What
+    // the chain's blocks took in does not name it yet: no block is built on top of its block.
+    let waits = Duration::from_secs(10);
+    let names_it = |told: &Notification| match told {
+        Notification::VirtualChainChanged(told) => {
+            told.accepted_transaction_ids.iter().any(|block| block.accepted_transaction_ids.contains(&transaction_id))
+        }
+        _ => panic!("wrong notification type"),
+    };
+    for x in clients.iter() {
+        let told = x.listener(EventType::AcceptedTransactions).unwrap().receiver;
+        let Notification::AcceptedTransactions(told) = tokio::time::timeout(waits, told.recv()).await.unwrap().unwrap() else {
+            panic!("wrong notification type")
+        };
+        assert_eq!(*told.accepted_transaction_ids, vec![transaction_id]);
+        let by_block = x.listener(EventType::VirtualChainChanged).unwrap().receiver;
+        while let Ok(told) = by_block.try_recv() {
+            assert!(!names_it(&told), "a chain block took the transaction in before one was built on its block");
+        }
+    }
+
     // Check the balance of both miner and user addresses
     for x in clients.iter() {
         let miner_balance = x.get_balance_by_address(miner_address.clone()).await.unwrap();
@@ -438,6 +463,12 @@ async fn daemon_utxos_propagation_test() {
     // Mine another block to accept the transactions from the previous block
     // The tx above is sending from miner address to user address
     mine_block(blank_address.clone(), &rpc_client1, &clients).await;
+    // Now a chain block has taken it in, and the node, which told of it already, does not again
+    for x in clients.iter() {
+        let by_block = x.listener(EventType::VirtualChainChanged).unwrap().receiver;
+        while !names_it(&tokio::time::timeout(waits, by_block.recv()).await.unwrap().unwrap()) {}
+        assert!(x.listener(EventType::AcceptedTransactions).unwrap().receiver.try_recv().is_err(), "told twice");
+    }
     let new_utxos = rpc_client1.get_utxos_by_addresses(vec![user_address]).await.unwrap();
     let new_utxo = new_utxos
         .iter()

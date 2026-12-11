@@ -106,6 +106,7 @@ pub enum KaspadPayloadOps {
     NotifyPruningPointUtxoSetOverride,
     NotifyVirtualDaaScoreChanged,
     NotifyVirtualChainChanged,
+    NotifyAcceptedTransactions,
 
     // Legacy stop subscription commands
     StopNotifyingUtxosChanged,

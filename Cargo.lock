@@ -2531,6 +2531,7 @@ dependencies = [
  "kaspa-bip32",
  "kaspa-consensus-core",
  "kaspa-hashes",
+ "kaspa-notify",
  "kaspa-rpc-core",
  "kaspa-txscript",
  "rand 0.8.6",

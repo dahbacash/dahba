@@ -11,7 +11,16 @@ use std::time::{Duration, Instant};
 /// Interval between mempool scanning tasks (in seconds)
 const SCANNING_TASK_INTERVAL: u64 = 10;
 const REBROADCAST_FREQUENCY: u64 = 3;
-const BROADCAST_INTERVAL: Duration = Duration::from_millis(500);
+/// For how long after transaction ids went out the next ones are gathered into one message.
+///
+/// It was 500 ms, and a call with nothing to send counted as a broadcast too. Every new block
+/// makes such a call, ten a second, so the clock was always running and every transaction
+/// waited for it: 0.3 s on average and up to 0.6 s at each node it passed, before a miner
+/// could put it in a block (measured on Mainnet on December 10 2026: a payment took up to 1.4 s
+/// to be in a block, on a chain that makes ten a second). Now a transaction that comes when
+/// none went out in the last 100 ms goes at once, and one that comes sooner goes with the next
+/// block, 100 ms later at most.
+const BROADCAST_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const MAX_INV_PER_TX_INV_MSG: usize = 131_072;
 
 pub struct TransactionsSpread {
@@ -82,11 +91,14 @@ impl TransactionsSpread {
     ///
     /// The broadcast itself may happen only during a subsequent call to this function since it is done at most
     /// every `BROADCAST_INTERVAL` milliseconds or when the queue length is larger than the Inv message
-    /// capacity.
+    /// capacity. A call with nothing to send is not a broadcast: it sends what is held, if its time has come.
     ///
     /// _GO-KASPAD: EnqueueTransactionIDsForPropagation_
     pub async fn broadcast_transactions<I: IntoIterator<Item = TransactionId>>(&mut self, transaction_ids: I, should_throttle: bool) {
         self.transaction_ids.enqueue_chunk(transaction_ids);
+        if self.transaction_ids.is_empty() {
+            return;
+        }
 
         let now = Instant::now();
 
@@ -112,5 +124,32 @@ impl TransactionsSpread {
         } else {
             self.hub.broadcast(msg, None).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaspa_hashes::Hash;
+
+    #[tokio::test]
+    async fn a_transaction_goes_at_once_unless_one_just_went() {
+        let mut spread = TransactionsSpread::new(Hub::new());
+        let id = |n: u64| Hash::from_u64_word(n);
+        tokio::time::sleep(BROADCAST_INTERVAL).await;
+
+        // A new block's call, with nothing to send, is no broadcast: the transaction after it goes at once
+        spread.broadcast_transactions([], false).await;
+        spread.broadcast_transactions([id(1)], false).await;
+        assert!(spread.transaction_ids.is_empty(), "held, though nothing went out before it");
+
+        // One that comes right after is held, and goes with the first call once the interval is over
+        spread.broadcast_transactions([id(2)], false).await;
+        assert_eq!(spread.transaction_ids.len(), 1);
+        spread.broadcast_transactions([], false).await;
+        assert_eq!(spread.transaction_ids.len(), 1);
+        tokio::time::sleep(BROADCAST_INTERVAL).await;
+        spread.broadcast_transactions([], false).await;
+        assert!(spread.transaction_ids.is_empty());
     }
 }

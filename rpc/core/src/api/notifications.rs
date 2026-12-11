@@ -48,6 +48,9 @@ pub enum Notification {
 
     #[display(fmt = "NewBlockTemplate notification")]
     NewBlockTemplate(NewBlockTemplateNotification),
+
+    #[display(fmt = "AcceptedTransactions notification: {} transactions", "_0.accepted_transaction_ids.len()")]
+    AcceptedTransactions(AcceptedTransactionsNotification),
 }
 }
 
@@ -64,6 +67,7 @@ impl Notification {
             Notification::VirtualDaaScoreChanged(v) => to_value(&v),
             Notification::SinkBlueScoreChanged(v) => to_value(&v),
             Notification::VirtualChainChanged(v) => to_value(&v),
+            Notification::AcceptedTransactions(v) => to_value(&v),
         }
     }
 }
@@ -158,6 +162,10 @@ impl Serializer for Notification {
                 store!(u16, &8, writer)?;
                 serialize!(NewBlockTemplateNotification, notification, writer)?;
             }
+            Notification::AcceptedTransactions(notification) => {
+                store!(u16, &9, writer)?;
+                serialize!(AcceptedTransactionsNotification, notification, writer)?;
+            }
         }
         Ok(())
     }
@@ -202,6 +210,10 @@ impl Deserializer for Notification {
             8 => {
                 let notification = deserialize!(NewBlockTemplateNotification, reader)?;
                 Ok(Notification::NewBlockTemplate(notification))
+            }
+            9 => {
+                let notification = deserialize!(AcceptedTransactionsNotification, reader)?;
+                Ok(Notification::AcceptedTransactions(notification))
             }
             _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid variant")),
         }

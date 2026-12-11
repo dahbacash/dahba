@@ -1,5 +1,6 @@
 use crate::protowire::{
-    BlockAddedNotificationMessage, KaspadResponse, NewBlockTemplateNotificationMessage, RpcNotifyCommand, kaspad_response::Payload,
+    AcceptedTransactionsNotificationMessage, BlockAddedNotificationMessage, KaspadResponse, NewBlockTemplateNotificationMessage,
+    RpcNotifyCommand, kaspad_response::Payload,
 };
 use crate::protowire::{
     FinalityConflictNotificationMessage, FinalityConflictResolvedNotificationMessage, NotifyPruningPointUtxoSetOverrideRequestMessage,
@@ -31,6 +32,7 @@ from!(item: &kaspa_rpc_core::Notification, Payload, {
         Notification::UtxosChanged(notification) => Payload::UtxosChangedNotification(notification.into()),
         Notification::SinkBlueScoreChanged(notification) => Payload::SinkBlueScoreChangedNotification(notification.into()),
         Notification::VirtualDaaScoreChanged(notification) => Payload::VirtualDaaScoreChangedNotification(notification.into()),
+        Notification::AcceptedTransactions(notification) => Payload::AcceptedTransactionsNotification(notification.into()),
         Notification::PruningPointUtxoSetOverride(notification) => {
             Payload::PruningPointUtxoSetOverrideNotification(notification.into())
         },
@@ -70,6 +72,10 @@ from!(item: &kaspa_rpc_core::SinkBlueScoreChangedNotification, SinkBlueScoreChan
 
 from!(item: &kaspa_rpc_core::VirtualDaaScoreChangedNotification, VirtualDaaScoreChangedNotificationMessage, {
     Self { virtual_daa_score: item.virtual_daa_score }
+});
+
+from!(item: &kaspa_rpc_core::AcceptedTransactionsNotification, AcceptedTransactionsNotificationMessage, {
+    Self { accepted_transaction_ids: item.accepted_transaction_ids.iter().map(|x| x.to_string()).collect() }
 });
 
 from!(&kaspa_rpc_core::PruningPointUtxoSetOverrideNotification, PruningPointUtxoSetOverrideNotificationMessage);
@@ -114,6 +120,7 @@ try_from!(item: &Payload, kaspa_rpc_core::Notification, {
         Payload::VirtualDaaScoreChangedNotification(notification) => {
             Notification::VirtualDaaScoreChanged(notification.try_into()?)
         }
+        Payload::AcceptedTransactionsNotification(notification) => Notification::AcceptedTransactions(notification.try_into()?),
         Payload::PruningPointUtxoSetOverrideNotification(notification) => {
             Notification::PruningPointUtxoSetOverride(notification.try_into()?)
         }
@@ -167,6 +174,14 @@ try_from!(item: &SinkBlueScoreChangedNotificationMessage, kaspa_rpc_core::SinkBl
 
 try_from!(item: &VirtualDaaScoreChangedNotificationMessage, kaspa_rpc_core::VirtualDaaScoreChangedNotification, {
     Self { virtual_daa_score: item.virtual_daa_score }
+});
+
+try_from!(item: &AcceptedTransactionsNotificationMessage, kaspa_rpc_core::AcceptedTransactionsNotification, {
+    Self {
+        accepted_transaction_ids: Arc::new(
+            item.accepted_transaction_ids.iter().map(|x| RpcHash::from_str(x)).collect::<Result<Vec<_>, _>>()?,
+        ),
+    }
 });
 
 try_from!(&PruningPointUtxoSetOverrideNotificationMessage, kaspa_rpc_core::PruningPointUtxoSetOverrideNotification);
