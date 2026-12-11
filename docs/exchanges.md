@@ -177,11 +177,18 @@ credit each coin once. A coin at the change address has `"address_index": "chang
 your own change, not a deposit.
 
 **When to credit.** `depth` is how many blocks were made since the block that took the coin
-in. Wait for a depth of **1,500**, about two and a half minutes. The newest blocks of a block
-DAG change places all the time, and a payment in them can still drop out. By 1,500 blocks the
-network's fixed points cover the block and it cannot be undone. A coin that was listed and
-then dropped out simply stops being listed: do not credit before the depth is reached, and
-you never have to take a credit back.
+in. Wait for a depth of **300**, half a minute. The newest blocks of a block DAG change
+places among themselves for a few seconds, and a payment in them can still drop out. The
+network's fixed points cover a block about twelve seconds after it is made (120 blocks), and
+from then on it cannot be undone. A coin that was listed and then dropped out simply stops
+being listed: do not credit before the depth is reached, and you never have to take a credit
+back.
+
+To know and not count: the call `getFixedPoint` (no arguments) answers the block your node
+holds final, `{ "serial", "block", "onChain", "daaScore", "blueScore" }`. While `onChain` is
+true, every coin your node lists whose block has a DAA score of `daaScore` or less is final.
+Ask it before you list the coins, not after. If `block` is missing, no fixed points are being
+signed: go by depth alone then, and wait for 1,500.
 
 To be told and not ask: `notifyUtxosChanged` with your addresses sends every coin as it
 arrives and as it is spent. Still check the depth before you credit.

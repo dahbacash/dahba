@@ -71,6 +71,7 @@ pub mod kaspad_request_convert {
     impl_into_kaspad_request!(GetWalletChain);
     impl_into_kaspad_request!(GetWalletSkip);
     impl_into_kaspad_request!(WalletPlace);
+    impl_into_kaspad_request!(GetFixedPoint);
 
     impl_into_kaspad_request!(NotifyBlockAdded);
     impl_into_kaspad_request!(NotifyNewBlockTemplate);
@@ -216,6 +217,7 @@ pub mod kaspad_response_convert {
     impl_into_kaspad_response!(GetWalletChain);
     impl_into_kaspad_response!(GetWalletSkip);
     impl_into_kaspad_response!(WalletPlace);
+    impl_into_kaspad_response!(GetFixedPoint);
 
     impl_into_kaspad_notify_response!(NotifyBlockAdded);
     impl_into_kaspad_notify_response!(NotifyNewBlockTemplate);

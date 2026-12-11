@@ -263,6 +263,14 @@ impl RpcApi for RpcCoreMock {
         Err(RpcError::NotImplemented)
     }
 
+    async fn get_fixed_point_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetFixedPointRequest,
+    ) -> RpcResult<GetFixedPointResponse> {
+        Err(RpcError::NotImplemented)
+    }
+
     async fn get_subnetwork_call(
         &self,
         _connection: Option<&DynRpcConnection>,

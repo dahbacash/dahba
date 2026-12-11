@@ -1214,6 +1214,24 @@ message WalletPlaceResponseMessage {
   RPCError error = 1000;
 }
 
+// GetFixedPointRequestMessage asks for the block the network's key holds final.
+message GetFixedPointRequestMessage {}
+
+message GetFixedPointResponseMessage {
+  // Which of the key's messages the node holds: 0 where it was told none.
+  uint64 serial = 1;
+  // The block held final: absent where the node was told none, and where the
+  // key ended the fixed points.
+  optional string block = 2;
+  // The node's chain has the block on it.
+  bool onChain = 3;
+  // The block's, and 0 where onChain is not so.
+  uint64 daaScore = 4;
+  uint64 blueScore = 5;
+
+  RPCError error = 1000;
+}
+
 // GetSeqCommitLaneProofRequestMessage requests the witness needed to prove a
 // single KIP-21 lane against the seq_commit carried in blockHash's header.
 //

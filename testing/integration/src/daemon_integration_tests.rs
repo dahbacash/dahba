@@ -1554,8 +1554,8 @@ async fn a_longer_chain_mined_in_private_is_not_followed() {
         async move { from.add_peer(address.as_str().try_into().unwrap(), false).await.unwrap() }
     };
 
-    // The network: the node that signs and a node beside it. A minute and more of blocks, so that
-    // there is a block old enough to sign.
+    // The network: the node that signs and a node beside it. More blocks than the ten seconds of
+    // them that a block has on top when it is signed.
     let mut signer = Daemon::new_random_with_args(signing(false), total_fd_limit);
     let mut node = Daemon::new_random_with_args(args.clone(), total_fd_limit);
     let signer_client = signer.start().await;
@@ -1563,8 +1563,17 @@ async fn a_longer_chain_mined_in_private_is_not_followed() {
     connect(&node_client, &signer).await;
     let chain_tip = mine(&signer_client, &address, 700).await;
     wait_until_sink(&node_client, chain_tip, "the node did not get the network's chain").await;
-    // The signing node looks every few seconds until it has signed once; the node is told at once
-    tokio::time::sleep(Duration::from_secs(12)).await;
+    // The signing node signs every two seconds; the node is told at once
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    // Both say what they hold final: the block of the chain with ten seconds of blocks on top
+    let (said, said_by_signer) = (node_client.get_fixed_point().await.unwrap(), signer_client.get_fixed_point().await.unwrap());
+    assert_eq!(said, said_by_signer, "the node holds what the signing node signed");
+    assert!(said.serial > 0 && said.on_chain, "the node's chain has the fixed point on it: {said:?}");
+    let fixed = node_client.get_block(said.block.unwrap(), false).await.unwrap();
+    assert!(fixed.verbose_data.unwrap().is_chain_block);
+    assert_eq!((fixed.header.daa_score, fixed.header.blue_score), (said.daa_score, said.blue_score));
+    let on_top = node_client.get_block(chain_tip, false).await.unwrap().header.blue_score - said.blue_score;
+    assert_eq!(on_top, 10 * SIMNET_PARAMS.bps(), "ten seconds of blocks are on top of it");
 
     // The other miner: more than twice the blocks, from the same first block, on a machine of its own
     let other_dir = tempfile::tempdir().unwrap();
@@ -1610,6 +1619,11 @@ async fn a_longer_chain_mined_in_private_is_not_followed() {
     let ender_client = ender.start().await;
     connect(&ender_client, &node).await;
     tokio::time::sleep(Duration::from_secs(10)).await;
+    let ended = node_client.get_fixed_point().await.unwrap();
+    assert!(
+        ended.serial > said.serial && ended.block.is_none() && !ended.on_chain,
+        "the node says that no block is held final: {ended:?}"
+    );
 
     // The other miner is back, and now its chain is the one to follow: the most work. Its node
     // looks at its chains again with the first block it sees, so its first block here may still

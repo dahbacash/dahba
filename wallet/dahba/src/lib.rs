@@ -9,6 +9,7 @@
 
 mod chain_place;
 mod earlier;
+mod handed;
 mod keys;
 mod lean;
 pub mod market;
@@ -25,6 +26,7 @@ mod vault;
 
 pub use chain_place::ChainPlaceLeft;
 pub use dahba_shielded::address::{KeptAddress, REWARD_ADDRESS_KEPT};
+pub use handed::Handed;
 pub use keys::{HashBasedKey, KeyPath, new_phrase};
 pub use market::{Market, Payout, Terms, Trade};
 pub use pace::{Pace, between_saves, rest_after_combining, rest_after_refusals};

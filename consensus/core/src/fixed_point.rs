@@ -7,8 +7,8 @@
 //! rules: such a chain cannot pay its miners more, nor spend what is not its to spend.)
 //!
 //! Until the network's own mining power is defense enough, one key says which chain is the chain.
-//! A node of the team's that holds the key signs, about once a minute, the block of its own chain
-//! that is a minute old (`FixedPoint`), and the nodes pass the message on to each other. A node
+//! A node of the team's that holds the key signs, every two seconds, the block of its own chain
+//! that is ten seconds old (`FixedPoint`), and the nodes pass the message on to each other. A node
 //! that holds a fixed point follows no chain that the block is not on, however much work is in it
 //! (`kaspa_consensus`'s search for the sink is where that is decided).
 //!

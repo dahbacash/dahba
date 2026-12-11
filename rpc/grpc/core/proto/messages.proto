@@ -73,6 +73,7 @@ message KaspadRequest {
     GetWalletChainRequestMessage getWalletChainRequest = 1122;
     GetWalletSkipRequestMessage getWalletSkipRequest = 1124;
     WalletPlaceRequestMessage walletPlaceRequest = 1126;
+    GetFixedPointRequestMessage getFixedPointRequest = 1128;
   }
 }
 
@@ -146,6 +147,7 @@ message KaspadResponse {
     GetWalletChainResponseMessage getWalletChainResponse = 1123;
     GetWalletSkipResponseMessage getWalletSkipResponse = 1125;
     WalletPlaceResponseMessage walletPlaceResponse = 1127;
+    GetFixedPointResponseMessage getFixedPointResponse = 1129;
   }
 }
 

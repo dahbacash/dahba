@@ -12,7 +12,7 @@ mod screens;
 mod server;
 
 use dahba_wallet::{
-    Destination, Forecast, Line, MAX_SPENDS, Market, MarketMove, Pace, Plan, Source, State, TokenPlan, TokenStep, Vault, Wallet,
+    Destination, Forecast, Handed, Line, MAX_SPENDS, Market, MarketMove, Pace, Plan, Source, State, TokenPlan, TokenStep, Vault, Wallet,
     between_saves, format_amount, holds_the_chain_from, new_phrase, parse_amount, rest_after_combining, rest_after_refusals,
     token::{Descriptor, PLATFORM_FEE_BPS},
 };
@@ -22,7 +22,7 @@ use kaspa_core::{core::Core, info, signals::Shutdown, warn};
 use kaspa_hashes::Hash;
 use kaspa_notify::{
     connection::ChannelType,
-    scope::{NewBlockTemplateScope, Scope, VirtualDaaScoreChangedScope},
+    scope::{NewBlockTemplateScope, Scope, VirtualChainChangedScope, VirtualDaaScoreChangedScope},
 };
 use kaspa_rpc_core::{api::rpc::RpcApi, notify::connection::ChannelConnection};
 use kaspa_rpc_service::service::RpcCoreService;
@@ -1174,6 +1174,9 @@ struct Overview {
     /// While block rewards are still being looked for behind the wallet (see `Check`): how much
     /// of the chain that has covered, from 0 to 1
     checking_part: Option<f64>,
+    /// The payments this app sent that the chain has taken in, as the node told: they are done,
+    /// a moment before `activity` shows them (see `dahba_wallet::Handed`)
+    landed: Vec<String>,
 }
 
 /// A payment proven before its form is sent (see `App::prove_ahead`)
@@ -1776,6 +1779,9 @@ struct App {
     ahead: Mutex<Option<Arc<Ahead>>>,
     /// A payment is being sent: nothing is proven ahead meanwhile, least of all that payment again
     sending: AtomicBool,
+    /// The payments handed to the node that the wallet has not read yet: the node says when the
+    /// chain has taken one in
+    handed: Mutex<Handed>,
     /// Until when the background combining rests, and how many of its transactions in a row the
     /// node turned down (see `rest_after_combining` and `rest_after_refusals`)
     combine_rests: Mutex<(Option<Instant>, u32)>,
@@ -1856,6 +1862,7 @@ impl App {
             last_combine: Mutex::new(None),
             ahead: Mutex::new(None),
             sending: AtomicBool::new(false),
+            handed: Mutex::new(Handed::default()),
             asks_password: AtomicBool::new(false),
             opened: Notify::new(),
             check_updates: AtomicBool::new(Settings::load(&dir).check_updates),
@@ -2379,6 +2386,7 @@ impl App {
             up_to_date: !fetching && (up_to_date || (info.block_count == 0 && !self.node.joins)),
             read_part: (!fetching && newest > 0).then(|| (wallet.state.blue_score as f64 / newest as f64).min(1.0)),
             checking_part: session.check.as_ref().filter(|_| !fetching && newest > 0).map(|check| (check.wallet.state.blue_score as f64 / newest as f64).min(1.0)),
+            landed: self.handed.lock().unwrap().landed(),
         })
     }
 
@@ -2613,6 +2621,7 @@ impl App {
                 0 => err,
                 done => format!("{done} of {} transactions were sent, then: {err}", plans.len()),
             })?;
+            self.handed.lock().unwrap().handed(id, Instant::now());
             first.get_or_insert(id);
             progress(SendProgress { done: done.saturating_add(1), total: plans.len() });
         }
@@ -4032,34 +4041,61 @@ impl App {
         if let Err(err) = rpc.start_notify(listener, Scope::VirtualDaaScoreChanged(VirtualDaaScoreChangedScope {})).await {
             warn!("The node does not tell of new blocks ({err}), so the wallet looks for them every {FALLBACK:?}");
         }
-        // The node's tree for wallets is begun as soon as the node has the chain, whether or not a
-        // wallet needs it yet: the day one is far behind, the tree is level
-        let mut tree = (false, Instant::now());
-        loop {
-            if self.closing.load(Ordering::Relaxed) {
-                return;
+        // What the chain takes in, told by this app's own node: a payment this app sent is done
+        // when it is among that, a second after it went, while the wallet reads the chain some
+        // seconds behind (see `dahba_wallet::Handed`). A wallet that reads through the network's
+        // node while this one fetches the chain is told nothing here, and shows the payment
+        // when it has read it.
+        let (sender, taken_in) = async_channel::unbounded();
+        let listener = rpc.register_new_listener(ChannelConnection::new("dahba-app-payments", sender, ChannelType::Closable));
+        let hears = rpc.start_notify(listener, Scope::VirtualChainChanged(VirtualChainChangedScope::new(true))).await.is_ok();
+        let hear = async {
+            while hears && let Ok(told) = taken_in.recv().await {
+                if let kaspa_rpc_core::Notification::VirtualChainChanged(told) = told {
+                    let accepted =
+                        told.accepted_transaction_ids.iter().flat_map(|block| block.accepted_transaction_ids.iter().copied());
+                    if self.handed.lock().unwrap().took_in(accepted) {
+                        changed();
+                    }
+                }
             }
-            if !tree.0 && tree.1.elapsed() >= LOOKS_EVERY && !(self.node.joins && !self.has_the_chain().await) {
-                tree = (self.node_passes_over().await, Instant::now());
+            // The node has stopped, or does not tell: the reading of the chain below ends this
+            std::future::pending::<()>().await
+        };
+        let follow = async {
+            // The node's tree for wallets is begun as soon as the node has the chain, whether or not a
+            // wallet needs it yet: the day one is far behind, the tree is level
+            let mut tree = (false, Instant::now());
+            loop {
+                if self.closing.load(Ordering::Relaxed) {
+                    return;
+                }
+                if !tree.0 && tree.1.elapsed() >= LOOKS_EVERY && !(self.node.joins && !self.has_the_chain().await) {
+                    tree = (self.node_passes_over().await, Instant::now());
+                }
+                let new_block = tokio::select! {
+                    block = blocks.recv() => match block {
+                        Ok(_) => true,
+                        // The node has stopped
+                        Err(_) => return,
+                    },
+                    _ = self.opened.notified() => false,
+                    // This app's node tells of the blocks it fetches, not of the network's newest
+                    _ = tokio::time::sleep(if self.through_server.load(Ordering::SeqCst) { SERVER_LOOKED_AT_EVERY } else { FALLBACK }) => false,
+                };
+                while blocks.try_recv().is_ok() {}
+                if self.sync(&changed).await || new_block {
+                    changed();
+                }
+                if self.check_rewards(&changed).await {
+                    changed();
+                }
+                tokio::time::sleep(SETTLE).await;
             }
-            let new_block = tokio::select! {
-                block = blocks.recv() => match block {
-                    Ok(_) => true,
-                    // The node has stopped
-                    Err(_) => return,
-                },
-                _ = self.opened.notified() => false,
-                // This app's node tells of the blocks it fetches, not of the network's newest
-                _ = tokio::time::sleep(if self.through_server.load(Ordering::SeqCst) { SERVER_LOOKED_AT_EVERY } else { FALLBACK }) => false,
-            };
-            while blocks.try_recv().is_ok() {}
-            if self.sync(&changed).await || new_block {
-                changed();
-            }
-            if self.check_rewards(&changed).await {
-                changed();
-            }
-            tokio::time::sleep(SETTLE).await;
+        };
+        tokio::select! {
+            _ = follow => {}
+            _ = hear => {}
         }
     }
 }
@@ -5554,7 +5590,15 @@ mod tests {
         let too_low = app.send("private".into(), None, "250".into(), "0.00000001".into(), |_| ()).await;
         assert_eq!(too_low.err().as_deref(), Some("The network fee went up. Check the new fee and send again."));
         let id = app.send("private".into(), None, "250".into(), quote.fee.clone(), |_| ()).await.unwrap();
+        assert!(!app.overview().await.unwrap().landed.contains(&id), "no block has it yet");
         app.mine(2, |_| ()).await.unwrap();
+        // The node says that the chain took the payment in: what the window that sent it goes by
+        let told = async {
+            while !app.overview().await.unwrap().landed.contains(&id) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), told).await.expect("the node tells when the chain has taken a payment in");
         let moved = caught_up(&app).await;
         assert_eq!(moved.public, "250");
         assert_eq!(moved.private_spendable, moved.private, "a private payment makes the chain record a root at once");

@@ -17,14 +17,24 @@ use std::time::Duration;
 pub const FIXED_POINT_PROTOCOL_VERSION: u32 = 12;
 
 /// How old the block is that the signing node signs, in seconds: a block of its chain with this
-/// many seconds of blocks on top. In an honest network the chain does not change that far down.
-pub const FIXED_POINT_AGE: u64 = 60;
+/// many seconds of blocks on top.
+///
+/// The newest blocks of the chain change places while the miners' blocks cross each other, and a
+/// block that is signed no longer does: it is signed once the chain has left it alone. Measured
+/// on the main network over half an hour, with new blocks crossing a link whole (protocol 13):
+/// the deepest change took 43 blocks off the chain, four seconds, and one in a hundred took more
+/// than 21. Ten seconds is more than twice the deepest. Where the chain would still change
+/// under a block of that age, the nodes go with the signed one: that is what a fixed point is,
+/// and no block or payment is lost by it (the blocks of the other side are joined as any are).
+///
+/// It was 60 while a new block took three messages to cross a link and the chain changed up to
+/// 40 seconds deep.
+pub const FIXED_POINT_AGE: u64 = 10;
 
-/// How often the signing node signs
-pub const FIXED_POINT_EVERY: Duration = Duration::from_secs(60);
-
-/// How often it looks whether it can sign while it holds no fixed point at all
-pub const FIXED_POINT_SOON: Duration = Duration::from_secs(5);
+/// How often the signing node signs. With the age above, a block is under a fixed point twelve
+/// seconds after it was made, and whoever waits for that (a payout to another chain, an
+/// exchange's deposit) waits that long. A message is 104 bytes to each peer.
+pub const FIXED_POINT_EVERY: Duration = Duration::from_secs(2);
 
 impl FlowContext {
     /// A fixed point that a peer sent (`from`) or that this node signed. If the network's key
@@ -44,7 +54,7 @@ impl FlowContext {
         if !self.config.fixed_point.take(point) {
             return Ok(false);
         }
-        // Said when the fixed points end or start; each one in between is one a minute
+        // Said when the fixed points end or start, and not each one in between
         match (before.is_none_or(|before| before.is_off()), point.is_off()) {
             (false, true) => info!("The network's key ended the fixed points: no block is held final beyond finality"),
             (true, false) => info!("The network's key holds block {} final, and newer ones as it signs them", point.block),
@@ -69,11 +79,9 @@ impl FlowContext {
         let ctx = self.clone();
         tokio::spawn(async move {
             loop {
-                // Soon after the start and until there is a first one, so that a node that was started
-                // again signs as soon as it has the chain, and one started to end the fixed points
-                // ends them at once
-                let wait = if ctx.config.fixed_point.newest().is_some() { FIXED_POINT_EVERY } else { FIXED_POINT_SOON };
-                if let TickReason::Shutdown = ctx.tick_service.tick(wait).await {
+                // A node that was started again signs as soon as it has the chain, and one started to
+                // end the fixed points ends them at once
+                if let TickReason::Shutdown = ctx.tick_service.tick(FIXED_POINT_EVERY).await {
                     return;
                 }
                 ctx.sign_fixed_point(&signing).await;

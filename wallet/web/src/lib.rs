@@ -12,8 +12,8 @@
 
 use async_lock::Mutex;
 use dahba_wallet::{
-    Destination, Forecast, Line, MAX_SPENDS, Market, MarketMove, NoPlace, Pace, Plan, Source, State, Terms, TokenPlan, TokenStep, Unsealed,
-    Vault, Wallet,
+    Destination, Forecast, Handed, Line, MAX_SPENDS, Market, MarketMove, NoPlace, Pace, Plan, Source, State, Terms, TokenPlan, TokenStep,
+    Unsealed, Vault, Wallet,
     between_saves, rest_after_combining, rest_after_refusals,
     format_amount, new_phrase, parse_amount,
     token::{Descriptor, PLATFORM_FEE_BPS},
@@ -25,10 +25,11 @@ use kaspa_consensus_core::{
 };
 use kaspa_hashes::Hash;
 use kaspa_notify::{
+    connection::ChannelType,
     listener::ListenerId,
-    scope::{Scope, VirtualDaaScoreChangedScope},
+    scope::{Scope, VirtualChainChangedScope, VirtualDaaScoreChangedScope},
 };
-use kaspa_rpc_core::api::rpc::RpcApi;
+use kaspa_rpc_core::{Notification, api::rpc::RpcApi, notify::connection::ChannelConnection};
 use kaspa_txscript::extract_script_pub_key_address;
 use kaspa_wrpc_client::{
     KaspaRpcClient, WrpcEncoding,
@@ -78,6 +79,10 @@ const FALLBACK: Duration = Duration::from_secs(5);
 /// How many blocks behind the newest one the wallet reads while blocks arrive: three seconds'
 /// worth. See `dahba_wallet::Pace`.
 const STAYS_BEHIND: u64 = 30;
+/// For how long after a payment was last priced or sent the node is asked to tell what the
+/// chain takes in (see `dahba_wallet::Handed`): a form is priced before it is sent, so the node
+/// tells by the time the payment goes, and for as long as one that went is waited for
+const HEARS_OF_PAYMENTS_FOR: Duration = Duration::from_secs(90);
 const CHAIN_IS_STILL_AFTER: Duration = Duration::from_secs(4);
 /// A newest block this old by its own time, found when a wallet is opened, means the chain is
 /// standing still
@@ -385,6 +390,9 @@ struct Overview {
     /// While block rewards are still being looked for behind the wallet (see [`Check`]): how
     /// much of the chain that has covered, from 0 to 1
     checking_part: Option<f64>,
+    /// The payments this page sent that the chain has taken in, as the node told: they are
+    /// done, a moment before `activity` shows them (see `dahba_wallet::Handed`)
+    landed: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -799,6 +807,15 @@ struct Inner {
     newest: Cell<Option<u64>>,
     /// When a payment was last priced or sent
     paying: Cell<Option<Instant>>,
+    /// The payments handed to the node that the wallet has not read yet
+    handed: RefCell<Handed>,
+    /// Whether this connection's node was asked to tell what the chain takes in
+    hears_of_payments: Cell<bool>,
+    /// What the node tells is told to this listener of the connection's (see `Inner::hear`).
+    /// None until the connection was first made.
+    listener: Cell<Option<ListenerId>>,
+    /// Told of every new block the node tells of: what wakes the reading of the chain
+    block: (async_channel::Sender<()>, async_channel::Receiver<()>),
     /// The revision of its API the node says, asked once for a connection: what it can be asked
     node: Cell<Option<(u16, u16)>>,
     /// The seed phrases made in this page, each with the node's newest block when it was made, once
@@ -848,6 +865,10 @@ impl Backend {
             blocks: Cell::new(0),
             newest: Cell::new(None),
             paying: Cell::new(None),
+            handed: RefCell::new(Handed::default()),
+            hears_of_payments: Cell::new(false),
+            listener: Cell::new(None),
+            block: async_channel::bounded(1),
             node: Cell::new(None),
             made: RefCell::new(Vec::new()),
         });
@@ -872,6 +893,16 @@ impl Backend {
         wasm_bindgen_futures::spawn_local({
             let inner = inner.clone();
             async move { inner.follow_chain().await }
+        });
+        // What the node tells goes to a listener of the connection's, and the node is told what
+        // that listener wants to hear. (Asked for no listener, the connection refuses, and the
+        // wallet hears of no block: it then looks every `FALLBACK` and no sooner.)
+        let (sender, told) = async_channel::unbounded();
+        let listener = inner.rpc.register_new_listener(ChannelConnection::new("dahba-web-wallet", sender, ChannelType::Closable));
+        inner.listener.set(Some(listener));
+        wasm_bindgen_futures::spawn_local({
+            let inner = inner.clone();
+            async move { inner.hear(told).await }
         });
         wasm_bindgen_futures::spawn_local(async move { inner.combine_in_background().await });
         Ok(())
@@ -1288,6 +1319,7 @@ impl Inner {
             up_to_date,
             read_part: newest.filter(|newest| *newest > 0).map(|newest| (wallet.state.blue_score as f64 / newest as f64).min(1.0)),
             checking_part: session.check.as_ref().zip(newest.filter(|newest| *newest > 0)).map(|(check, newest)| (check.wallet.state.blue_score as f64 / newest as f64).min(1.0)),
+            landed: self.handed.borrow().landed(),
         })
     }
 
@@ -1502,6 +1534,9 @@ impl Inner {
             }
             same
         });
+        // The node tells when the chain has taken the payment in: asked before the payment goes,
+        // which is nearly always long before (the form was priced)
+        self.hear_of_payments().await;
         let mut first = None;
         for (done, plan) in plans.iter().enumerate() {
             let sent = match &ahead {
@@ -1512,6 +1547,7 @@ impl Inner {
                 0 => err,
                 done => format!("{done} of {} transactions were sent, then: {err}", plans.len()),
             })?;
+            self.handed.borrow_mut().handed(id, Instant::now());
             first.get_or_insert(id);
             self.host.tell(SEND_PROGRESS, &SendProgress { done: done.saturating_add(1), total: plans.len() });
         }
@@ -2291,10 +2327,53 @@ impl Inner {
         }
     }
 
+    /// Has the node tell what the chain takes in, if it does not yet
+    async fn hear_of_payments(&self) {
+        let Some(listener) = self.listener.get().filter(|_| !self.hears_of_payments.get()) else { return };
+        let scope = Scope::VirtualChainChanged(VirtualChainChangedScope::new(true));
+        self.hears_of_payments.set(self.rpc.start_notify(listener, scope).await.is_ok());
+    }
+
+    /// Has the node tell what the chain takes in while a payment is priced or waited for, and no
+    /// longer: it is a message for every block, ten a second
+    async fn hear_of_payments_while_paying(&self) {
+        let priced = self.paying.get().is_some_and(|at| at.elapsed() < HEARS_OF_PAYMENTS_FOR);
+        let paying = self.handed.borrow_mut().is_waiting(Instant::now()) || priced;
+        if paying {
+            self.hear_of_payments().await;
+        } else if let Some(listener) = self.listener.get().filter(|_| self.hears_of_payments.get()) {
+            let scope = Scope::VirtualChainChanged(VirtualChainChangedScope::new(true));
+            if self.rpc.stop_notify(listener, scope).await.is_ok() {
+                self.hears_of_payments.set(false);
+            }
+        }
+    }
+
+    /// Takes what the node tells for as long as the page is open: of a new block, which wakes the
+    /// reading of the chain, and of what the chain took in, among which a payment of this
+    /// page's may be (see `dahba_wallet::Handed`)
+    async fn hear(&self, told: async_channel::Receiver<Notification>) {
+        while let Ok(notification) = told.recv().await {
+            match notification {
+                Notification::VirtualChainChanged(changed) => {
+                    let accepted =
+                        changed.accepted_transaction_ids.iter().flat_map(|block| block.accepted_transaction_ids.iter().copied());
+                    let landed = self.handed.borrow_mut().took_in(accepted);
+                    if landed {
+                        self.host.changed();
+                    }
+                }
+                // Full already: the reading of the chain knows there is a block
+                _ => drop(self.block.0.try_send(())),
+            }
+        }
+    }
+
     /// Keeps the unlocked wallet in step with the chain for as long as the page is open
     async fn follow_chain(&self) {
-        let blocks = self.rpc.notification_channel_receiver();
-        let mut listening = false;
+        let blocks = self.block.1.clone();
+        // Whether this connection's node was asked to tell of new blocks, and whether any was
+        let (mut listening, mut asked) = (false, false);
         let mut was_behind = false;
         loop {
             if !self.rpc.is_connected() {
@@ -2305,11 +2384,18 @@ impl Inner {
                 continue;
             }
             self.note_where_made().await;
-            // After every new connection the node is asked again to tell of new blocks
+            // A new connection's node knows nothing of what the one before was asked: it is asked
+            // again, for the blocks and for whatever else the listener hears of
             if !listening {
                 let scope = Scope::VirtualDaaScoreChanged(VirtualDaaScoreChangedScope {});
-                listening = self.rpc.start_notify(ListenerId::default(), scope).await.is_ok();
+                listening = match self.listener.get() {
+                    Some(listener) if !asked => self.rpc.start_notify(listener, scope).await.is_ok(),
+                    Some(_) => self.rpc.renew_subscriptions().is_ok(),
+                    None => false,
+                };
+                asked |= listening;
             }
+            self.hear_of_payments_while_paying().await;
             let changed = self.sync().await;
             // The screen shows "Syncing" by `up_to_date`, which changes without the balances changing
             let behind = self.overview().await.is_ok_and(|overview| !overview.up_to_date);
@@ -2332,7 +2418,9 @@ impl Inner {
             futures::select_biased! {
                 _ = futures::FutureExt::fuse(blocks.recv()) => {},
                 _ = futures::FutureExt::fuse(self.opened.1.recv()) => {},
-                _ = futures::FutureExt::fuse(sleep(FALLBACK)) => {},
+                // Blocks come ten a second. None for this long, on a connection that stands: the
+                // connection was made anew without this code seeing it, and its node is asked again
+                _ = futures::FutureExt::fuse(sleep(FALLBACK)) => listening = false,
             }
         }
     }

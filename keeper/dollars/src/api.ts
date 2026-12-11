@@ -5,7 +5,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { config, history, symbol } from "./candles.ts";
 import type { Account, Book, Chain, Move, Withdrawal } from "./db.ts";
-import { stopped, type World } from "./flow.ts";
+import { stopped, waitOf, type Settings, type World } from "./flow.ts";
 import type { KeeperStatus, Request } from "./keeper.ts";
 
 /** What the door needs from the program around it */
@@ -86,7 +86,7 @@ export function accountView(book: Book, account: Account) {
   };
 }
 
-export function withdrawalView(book: Book, waiting: Request[], depth: number, id: string) {
+export function withdrawalView(book: Book, waiting: Request[], settings: Settings, id: string) {
   const known: Withdrawal | undefined = book.withdrawal(id);
   if (known) {
     return {
@@ -95,8 +95,8 @@ export function withdrawalView(book: Book, waiting: Request[], depth: number, id
     };
   }
   const request = waiting.find((request) => request.id === id);
-  // Not deep enough on Dahba yet: how far along it is
-  if (request) return { id, status: "confirming", amount: request.amount, blocks: request.blocks_since, of: depth };
+  // It can still drop out of Dahba's chain: how far along it is
+  if (request) return { id, status: "confirming", amount: request.amount, blocks: request.blocks_since, of: waitOf(request, settings) };
   return { id, status: "unknown" };
 }
 
@@ -111,10 +111,10 @@ interface Listener {
 export class Live {
   private readonly listeners = new Set<Listener>();
   private readonly beat: ReturnType<typeof setInterval>;
-  private readonly depth: number;
+  private readonly settings: Settings;
 
-  constructor(depth: number) {
-    this.depth = depth;
+  constructor(settings: Settings) {
+    this.settings = settings;
     // A line nothing is said on is cut by what is in between
     this.beat = setInterval(() => this.listeners.forEach((listener) => listener.response.write(": still here\n\n")), 25_000);
     this.beat.unref();
@@ -138,7 +138,7 @@ export class Live {
     };
     const account = listener.slot === undefined ? undefined : book.accountAt(listener.slot);
     if (account) say("account", accountView(book, account));
-    if (listener.withdrawal) say("withdrawal", withdrawalView(book, waiting, this.depth, listener.withdrawal));
+    if (listener.withdrawal) say("withdrawal", withdrawalView(book, waiting, this.settings, listener.withdrawal));
   }
 
   add(response: ServerResponse, book: Book, waiting: Request[], slot?: bigint, withdrawal?: string): void {
@@ -236,7 +236,8 @@ export function door(desk: Desk, live: Live): Server {
       market: status?.market ? { coins: status.market.coins, dollars: status.market.tokens } : null,
       least_deposit: world.settings.leastDeposit,
       gift: world.settings.gift,
-      wait_blocks: world.settings.requestDepth,
+      // How many blocks a payment out waits on Dahba, as a rule
+      wait_blocks: world.settings.fixedDepth,
       held: cover?.held ?? null,
       out: cover?.out ?? null,
       chains: desk.chains.map((chain) => ({ ...chain, note: `${chain.chain}:`, paused: stopped.has(chain.chain) })),
@@ -264,7 +265,7 @@ export function door(desk: Desk, live: Live): Server {
       case "GET /withdrawal": {
         const id = query.get("id") ?? "";
         if (!/^[0-9a-f]{64}$/.test(id)) throw new Said(400, "That is not a transaction.");
-        return withdrawalView(book, desk.waiting(), world.settings.requestDepth, id);
+        return withdrawalView(book, desk.waiting(), world.settings, id);
       }
       case "GET /payout-fee": {
         const to = (query.get("to") ?? "").trim();

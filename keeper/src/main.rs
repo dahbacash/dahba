@@ -68,8 +68,9 @@ use tokio::{net::TcpListener, sync::Mutex};
 /// The token counts in millionths, as a dollar coin does everywhere
 const DECIMALS: u8 = 6;
 const UNIT: u64 = 1_000_000;
-/// How often the chain is read while nobody asks
-const READS_EVERY: Duration = Duration::from_secs(5);
+/// How often the chain is read while nobody asks. A request to pay out is seen, and seen to be
+/// final, within this of when it is.
+const READS_EVERY: Duration = Duration::from_secs(1);
 /// How long one question about a hand-out waits for the chain before it says "on its way"
 const ANSWERS_WITHIN: Duration = Duration::from_secs(25);
 const LONGEST_QUESTION: usize = 2048;

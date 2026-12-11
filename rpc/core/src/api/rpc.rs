@@ -311,6 +311,17 @@ pub trait RpcApi: Sync + Send + AnySync {
         request: WalletPlaceRequest,
     ) -> RpcResult<WalletPlaceResponse>;
 
+    /// The block the network's key holds final, as this node has it (see
+    /// `kaspa_consensus_core::fixed_point`). A node knows the call from API revision 5.
+    async fn get_fixed_point(&self) -> RpcResult<GetFixedPointResponse> {
+        self.get_fixed_point_call(None, GetFixedPointRequest {}).await
+    }
+    async fn get_fixed_point_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetFixedPointRequest,
+    ) -> RpcResult<GetFixedPointResponse>;
+
     /// Requests information about a specific subnetwork.
     async fn get_subnetwork(&self, subnetwork_id: RpcSubnetworkId) -> RpcResult<GetSubnetworkResponse> {
         self.get_subnetwork_call(None, GetSubnetworkRequest::new(subnetwork_id)).await

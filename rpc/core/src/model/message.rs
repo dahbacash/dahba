@@ -4037,6 +4037,73 @@ impl Deserializer for WalletPlaceResponse {
     }
 }
 
+/// Asks for the block the network's key holds final (see `kaspa_consensus_core::fixed_point`)
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetFixedPointRequest {}
+
+impl Serializer for GetFixedPointRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetFixedPointRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        Ok(Self {})
+    }
+}
+
+/// The newest message of the network's key that the node was told, and where its block stands on
+/// the node's chain.
+///
+/// `serial`: which of the key's messages it is; 0 where the node was told none.
+///
+/// `block`: the block the message holds final. None where the node was told no message, and
+/// where the key's newest message ends the fixed points.
+///
+/// `on_chain`: the node's chain has the block on it. From then on the node follows no chain
+/// without it: what its chain holds at or under the block stays, whatever is mined. A reader
+/// that asks this first and reads the node's chain after it can take every chain block with a
+/// DAA score of `daa_score` or less as final.
+///
+/// `daa_score`, `blue_score`: the block's, and 0 where `on_chain` is not so.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetFixedPointResponse {
+    pub serial: u64,
+    pub block: Option<RpcHash>,
+    pub on_chain: bool,
+    pub daa_score: u64,
+    pub blue_score: u64,
+}
+
+impl Serializer for GetFixedPointResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        store!(u64, &self.serial, writer)?;
+        store!(Option<RpcHash>, &self.block, writer)?;
+        store!(bool, &self.on_chain, writer)?;
+        store!(u64, &self.daa_score, writer)?;
+        store!(u64, &self.blue_score, writer)?;
+        Ok(())
+    }
+}
+
+impl Deserializer for GetFixedPointResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let serial = load!(u64, reader)?;
+        let block = load!(Option<RpcHash>, reader)?;
+        let on_chain = load!(bool, reader)?;
+        let daa_score = load!(u64, reader)?;
+        let blue_score = load!(u64, reader)?;
+        Ok(Self { serial, block, on_chain, daa_score, blue_score })
+    }
+}
+
 /// Self-contained witness a client can verify locally against the block header's
 /// `seq_commit` (= `accepted_id_merkle_root`).
 ///

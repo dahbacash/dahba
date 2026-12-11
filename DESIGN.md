@@ -1539,14 +1539,21 @@ spend. But a payment of an hour ago is not safe from it.
 Until the network's own mining power is defense enough, one key says which
 chain is the chain (`consensus/core/src/fixed_point.rs`).
 
-- A node of the team's that holds the key signs, once a minute, the block of
-  its own chain that has a minute of blocks on top: "this block is final".
-  Nodes pass the message on to each other (protocol version 12, message
-  `FixedPoint`) and tell it to every peer as a connection opens.
+- A node of the team's that holds the key signs, every two seconds, the block
+  of its own chain that has ten seconds of blocks on top: "this block is
+  final". Nodes pass the message on to each other (protocol version 12,
+  message `FixedPoint`) and tell it to every peer as a connection opens. Ten
+  seconds is more than twice the deepest change the newest blocks were seen
+  to make on the main network once new blocks crossed a link whole (43
+  blocks in half an hour; it was a minute while they changed 40 seconds
+  deep).
 - A node that holds a fixed point follows no chain that the block is not on,
   whatever work is in that chain (the search for the sink in
   `consensus/src/pipeline/virtual_processor/processor.rs`). So nothing older
-  than about two minutes can be undone by anybody but the key.
+  than about twelve seconds can be undone by anybody but the key.
+- A node says which block it holds final (RPC call `GetFixedPoint`, API
+  revision 5): whoever pays on another chain for a payment here waits until
+  that block is at or over the payment's, and not for a count of blocks.
 - It is a rule about which chain a node follows, not about which blocks are
   valid: a block of a chain that is turned down is stored like any other.
 - **The key can end it and start it again.** A message that names no block

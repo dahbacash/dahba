@@ -125,11 +125,14 @@ const world: World = {
   settings: {
     leastDeposit: whole("LEAST_DEPOSIT", "10000"),
     gift: whole("GIFT", "200000000"),
-    // How deep a request to pay out has to be before dollars leave on the other chain, which
-    // nothing takes back. 300 blocks was half a minute, and a fixed point covers a block only a
-    // minute or two after it is made: until then more hashing power than the network's can
-    // take the request out of the chain again, after it was paid. 1,500 is two and a half
-    // minutes: a fixed point covers the request by then, for as long as fixed points are signed.
+    // Dollars leave on the other chain, which nothing takes back, once the request cannot drop out
+    // of Dahba's chain again: a fixed point of the network's key covers it (the keeper says so).
+    // That is some twelve seconds after it was made, 120 blocks: the signing node signs every
+    // two seconds the block that has ten seconds of blocks on top.
+    fixedDepth: Number(whole("FIXED_DEPTH", "120")),
+    // Where the key signs none there is only depth: 1,500 blocks, two and a half minutes. The
+    // newest blocks change among themselves some seconds deep; against more hashing power than
+    // the network's no depth is safe, and a deeper one costs such a miner the more.
     requestDepth: Number(whole("REQUEST_DEPTH", "1500")),
   },
   now: () => BigInt(Math.floor(Date.now() / 1000)),
@@ -140,7 +143,7 @@ const pushed = { solana: !!process.env.SOLANA_WS?.trim(), base: !!process.env.BA
 // With no hints from a chain, an address its wallet asked for is looked at for a quarter of an hour
 const unhinted = [0, 10, 20, 30, 45, 60, 90, 120, 180, 300, 600, 900].map((seconds) => seconds * 1000);
 const hintedToo = [0, 15, 45, 120, 300].map((seconds) => seconds * 1000);
-const live = new Live(world.settings.requestDepth);
+const live = new Live(world.settings);
 const runner = new Runner(world, live, {
   lookAtAllEvery: Number(whole("LOOK_AT_ALL_EVERY_SECONDS", "600")) * 1000,
   countEvery: 60_000,

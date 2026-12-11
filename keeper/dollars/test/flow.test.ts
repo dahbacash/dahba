@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { handOut, lookForDeposits, pass, payRequests, readMove, readMoves, readNote, readRequests, stopped } from "../src/flow.ts";
+import { handOut, lookForDeposits, pass, payRequests, readMove, readMoves, readNote, readRequests, stays, stopped, waitOf } from "../src/flow.ts";
 import type { Chain } from "../src/db.ts";
 import type { MarketMove, Request } from "../src/keeper.ts";
 import type { Side } from "../src/side.ts";
@@ -172,6 +172,29 @@ test("a request is paid once it is deep enough, less the fee, one at a time", as
   base.land(onBase.out_tx!);
   await payRequests(w, base);
   assert.deepEqual(base.paid, [{ to: "0xgina", amount: 10n * USD - 100_000n }]);
+});
+
+test("where the network's key signs fixed points, a request is paid once one covers it, however deep it is", async () => {
+  const solana = new FakeSide("solana");
+  const { world: w, book, keeper, lines } = world([solana]);
+  solana.treasuryDollars = 100n * USD;
+  const request = (id: string, blocks_since: number, standing: Request["standing"]): Request => ({ id, amount: (5n * USD).toString(), note: "solana:SoErin", daa_score: 500, blocks_since, standing });
+  // Deep, and not covered: more hashing power than the network's could still take it out
+  // Shallow, and covered: nothing takes it out
+  keeper.listed = [request("deep", 900, "young"), request("covered", 14, "final"), request("alone", 99, "unsigned"), request("alone deep", 100, "unsigned")];
+  assert.deepEqual(keeper.listed.map((one) => stays(one, w.settings)), [false, true, false, true]);
+  assert.deepEqual(keeper.listed.map((one) => waitOf(one, w.settings)), [12, 12, 100, 100]);
+  const waiting = await readRequests(w);
+  assert.deepEqual(waiting.map((left) => left.id), ["deep", "alone"]);
+  assert.deepEqual(book.withdrawals("listed").map((row) => row.dahba_tx), ["covered", "alone deep"]);
+  assert.ok(lines.some((line) => line.startsWith("WAITING: a request to pay out is deep in the chain and no fixed point covers it")), "a person is told that the fixed points are overdue");
+  // The fixed point comes: paid
+  keeper.listed = [request("deep", 905, "final")];
+  assert.deepEqual(await readRequests(w), []);
+  assert.equal(book.withdrawal("deep")!.status, "listed");
+  // A keeper of before it said so is read as before: by depth
+  const old = (blocks_since: number): Request => ({ id: "old", amount: "1", note: "solana:SoErin", daa_score: 1, blocks_since });
+  assert.deepEqual([stays(old(99), w.settings), stays(old(100), w.settings), waitOf(old(1), w.settings)], [false, true, 100]);
 });
 
 test("on a chain that takes the treasury's transactions in order, one is on its way at a time, and a lost one stops the chain", async () => {

@@ -12,6 +12,13 @@ export interface Request {
   note: string;
   daa_score: number;
   blocks_since: number;
+  /**
+   * Whether it can still drop out of Dahba's chain. "final": a fixed point of the network's key
+   * covers it, and nothing takes it out again. "young": none covers it yet. "unsigned": the key
+   * holds no block final, and how deep the request is is all there is to go by. A keeper of
+   * before it said so says nothing, and is read as "unsigned".
+   */
+  standing?: "final" | "young" | "unsigned";
 }
 
 export interface MarketMove {

@@ -1774,8 +1774,10 @@ function Pay({ data, own, coins, onClose }: { data: Overview; own: boolean; coin
       clearTimeout(timer);
       clearTimeout(ahead);
     };
-    // `key` stands for every field of the payment
-  }, [key, complete]);
+    // `key` stands for every field of the payment. A payment that could not be priced is priced
+    // again when the balance it is paid from changes: right after a payment the coins are on their
+    // way back as change, and "not enough funds" stops being so a moment later.
+  }, [key, complete, error ? spendable(from) : ""]);
 
   const send = async () => {
     if (!complete) return setMissed((count) => count + 1);
@@ -1812,8 +1814,9 @@ function Pay({ data, own, coins, onClose }: { data: Overview; own: boolean; coin
   const title = own ? "Move" : "Send";
 
   if (stage === "sent") {
-    // The node has it; it is done when a block has it, which is when the activity shows it
-    const landed = data.activity.some((row) => row.id === sentId);
+    // The node has it; it is done when the chain has taken it in. The node says so within a second
+    // (`landed`), and the activity shows it once the wallet has read that far, some seconds later.
+    const landed = (data.landed ?? []).includes(sentId) || data.activity.some((row) => row.id === sentId);
     return (
       <Dialog title={landed ? (own ? "Moved" : "Sent") : "On its way"} onClose={onClose}>
         <div className="form" style={{ minHeight: formHeight }}>

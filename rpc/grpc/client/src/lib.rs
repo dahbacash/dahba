@@ -284,6 +284,7 @@ impl RpcApi for GrpcClient {
     route!(get_wallet_chain_call, GetWalletChain);
     route!(get_wallet_skip_call, GetWalletSkip);
     route!(wallet_place_call, WalletPlace);
+    route!(get_fixed_point_call, GetFixedPoint);
 
     // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     // Notification API

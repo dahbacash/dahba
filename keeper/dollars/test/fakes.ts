@@ -156,7 +156,7 @@ export function world(sides: FakeSide[]) {
     book,
     keeper,
     sides: new Map(sides.map((side) => [side.chain, side])),
-    settings: { leastDeposit: USD, gift: 200_000_000n, requestDepth: 100 },
+    settings: { leastDeposit: USD, gift: 200_000_000n, requestDepth: 100, fixedDepth: 12 },
     now: () => clock++,
     log: (line) => lines.push(line),
   };

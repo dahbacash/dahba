@@ -7,7 +7,7 @@ import type { Move } from "../src/db.ts";
 import { FakeSide, world } from "./fakes.ts";
 
 const { world: w, book, keeper } = world([new FakeSide("solana"), new FakeSide("base", true)]);
-const live = new Live(w.settings.requestDepth);
+const live = new Live(w.settings);
 // The wallet's screens on a stand-in name addresses as the real networks do, with no colon
 keeper.address = async (text) => (text.startsWith("dahba") ? text : null);
 let price = 0.000125;

@@ -12,7 +12,7 @@ const { world: w, book, keeper } = world([solana]);
 let waiting: Request[] = [];
 const asked: bigint[] = [];
 const added: bigint[] = [];
-const live = new Live(w.settings.requestDepth);
+const live = new Live(w.settings);
 const desk: Desk = {
   world: w,
   status: () => ({ network: "testnet", read: true, daa_score: 1, address: "dahba:keeper", token: "token-id", terms: keeper.terms, coins: "0", held: "0", out: "0", market: { coins: "5", tokens: "7", fees_owed: "0", price: 0.000125 }, on_its_way: null, handed_out: 0, requests: 0 }),
@@ -82,6 +82,9 @@ test("what the door says about the dollars, a payout's price and a request", asy
   assert.deepEqual((await get(`/withdrawal?id=${id}`))[1], { id, status: "unknown" });
   waiting = [{ id, amount: "5000000", note: "solana:SoBob", daa_score: 10, blocks_since: 40 }];
   assert.deepEqual((await get(`/withdrawal?id=${id}`))[1], { id, status: "confirming", amount: "5000000", blocks: 40, of: 100 });
+  // Where fixed points are signed the wait is the one for a fixed point
+  waiting = [{ id, amount: "5000000", note: "solana:SoBob", daa_score: 10, blocks_since: 4, standing: "young" }];
+  assert.deepEqual((await get(`/withdrawal?id=${id}`))[1], { id, status: "confirming", amount: "5000000", blocks: 4, of: 12 });
   book.sawWithdrawal({ dahba_tx: id, amount: 5n * USD, note: "solana:SoBob", chain: "solana", to_address: "SoBob", fee: 0n, status: "listed", why: null, daa_score: 10n, seen_at: 5n });
   assert.equal((await get(`/withdrawal?id=${id}`))[1].status, "sending");
   assert.equal((await get("/withdrawal?id=nothing"))[0], 400);

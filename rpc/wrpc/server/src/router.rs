@@ -76,6 +76,7 @@ impl Router {
                 GetWalletChain,
                 GetWalletSkip,
                 WalletPlace,
+                GetFixedPoint,
                 ResolveFinalityConflict,
                 Shutdown,
                 SubmitBlock,

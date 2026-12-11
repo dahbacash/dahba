@@ -629,6 +629,17 @@ from!(item: &kaspa_rpc_core::WalletPlaceRequest, protowire::WalletPlaceRequestMe
 from!(item: RpcResult<&kaspa_rpc_core::WalletPlaceResponse>, protowire::WalletPlaceResponseMessage, {
     Self { version: item.version, place: item.place.clone(), error: None }
 });
+from!(&kaspa_rpc_core::GetFixedPointRequest, protowire::GetFixedPointRequestMessage);
+from!(item: RpcResult<&kaspa_rpc_core::GetFixedPointResponse>, protowire::GetFixedPointResponseMessage, {
+    Self {
+        serial: item.serial,
+        block: item.block.map(|block| block.to_string()),
+        on_chain: item.on_chain,
+        daa_score: item.daa_score,
+        blue_score: item.blue_score,
+        error: None,
+    }
+});
 
 from!(item: &kaspa_rpc_core::GetSeqCommitLaneProofRequest, protowire::GetSeqCommitLaneProofRequestMessage, {
     Self { block_hash: item.block_hash.as_bytes().to_vec(), lane_key: item.lane_key.as_bytes().to_vec() }
@@ -1215,6 +1226,16 @@ try_from!(item: &protowire::WalletPlaceRequestMessage, kaspa_rpc_core::WalletPla
 });
 try_from!(item: &protowire::WalletPlaceResponseMessage, RpcResult<kaspa_rpc_core::WalletPlaceResponse>, {
     Self { version: item.version, place: item.place.clone() }
+});
+try_from!(&protowire::GetFixedPointRequestMessage, kaspa_rpc_core::GetFixedPointRequest);
+try_from!(item: &protowire::GetFixedPointResponseMessage, RpcResult<kaspa_rpc_core::GetFixedPointResponse>, {
+    Self {
+        serial: item.serial,
+        block: item.block.as_ref().map(|block| RpcHash::from_str(block)).transpose()?,
+        on_chain: item.on_chain,
+        daa_score: item.daa_score,
+        blue_score: item.blue_score,
+    }
 });
 
 try_from!(item: &protowire::GetSeqCommitLaneProofRequestMessage, kaspa_rpc_core::GetSeqCommitLaneProofRequest, {

@@ -95,6 +95,7 @@ pub enum KaspadPayloadOps {
     GetWalletChain,
     GetWalletSkip,
     WalletPlace,
+    GetFixedPoint,
 
     // Subscription commands for starting/stopping notifications
     NotifyBlockAdded,

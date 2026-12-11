@@ -652,6 +652,27 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         Ok(GetWalletSkipResponse { removed, skip })
     }
 
+    async fn get_fixed_point_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        _request: GetFixedPointRequest,
+    ) -> RpcResult<GetFixedPointResponse> {
+        let Some(point) = self.config.fixed_point.newest() else { return Ok(GetFixedPointResponse::default()) };
+        let told = GetFixedPointResponse { serial: point.serial, ..Default::default() };
+        if point.is_off() {
+            return Ok(told);
+        }
+        let told = GetFixedPointResponse { block: Some(point.block), ..told };
+        let session = self.consensus_manager.consensus().unguarded_session();
+        // A block the node does not have yet, or has beside its chain, is one it does not hold to yet
+        let sink = session.async_get_sink().await;
+        if !session.async_is_chain_ancestor_of(point.block, sink).await.unwrap_or(false) {
+            return Ok(told);
+        }
+        let Ok(header) = session.async_get_header(point.block).await else { return Ok(told) };
+        Ok(GetFixedPointResponse { on_chain: true, daa_score: header.daa_score, blue_score: header.blue_score, ..told })
+    }
+
     async fn wallet_place_call(
         &self,
         _connection: Option<&DynRpcConnection>,

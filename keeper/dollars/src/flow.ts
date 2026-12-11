@@ -6,8 +6,8 @@
 // chain once or never, and the keeper hands out once for a name.
 //
 // Out: the token comes back to the keeper on Dahba with a note that says where the dollars go.
-// Once that is deep enough to stay it is written down here, and paid from the treasury, less
-// the fee of the chain it goes out on.
+// Once nothing takes that out of Dahba's chain again (a fixed point of the network's key covers
+// it) it is written down here, and paid from the treasury, less the fee of the chain it goes out on.
 //
 // Every transaction is written down whole before it is sent, and the same one is sent again
 // until its chain has it for good or can no longer take it. Every step can be run again.
@@ -22,8 +22,13 @@ export interface Settings {
   leastDeposit: bigint;
   /** Coins that go with an address's first deposit, in sompi */
   gift: bigint;
-  /** How many blocks of Dahba a request is under before it is paid */
+  /**
+   * How many blocks of Dahba a request is under before it is paid, where the network's key holds
+   * no block final. Where it does, a request is paid once a fixed point covers it.
+   */
   requestDepth: number;
+  /** How many blocks a request is under when a fixed point covers it, as a rule: what a wallet is shown its wait against */
+  fixedDepth: number;
 }
 
 export interface World {
@@ -131,11 +136,33 @@ export function readNote(note: string, sides: Map<Chain, Side>): { chain: Chain;
   return { chain: side.chain, to };
 }
 
-/** Writes down the requests that are deep enough to stay, and tells the keeper it has them. Answers the ones that still wait. */
+/** Whether the network's key signs fixed points, as far as the keeper said of this request */
+const signed = (request: Request): boolean => (request.standing ?? "unsigned") !== "unsigned";
+
+/**
+ * Whether a request stays on Dahba's chain whatever is mined: dollars paid on another chain are
+ * not taken back, so they are paid for nothing less. A fixed point of the network's key covers
+ * it; or the key signs none, and it is as deep as that takes.
+ */
+export function stays(request: Request, settings: Settings): boolean {
+  return signed(request) ? request.standing === "final" : request.blocks_since >= settings.requestDepth;
+}
+
+/** How many blocks a request waits, as its wallet is shown */
+export function waitOf(request: Request, settings: Settings): number {
+  return signed(request) ? settings.fixedDepth : settings.requestDepth;
+}
+
+/** Writes down the requests that stay on the chain for good, and tells the keeper it has them. Answers the ones that still wait. */
 export async function readRequests(world: World): Promise<Request[]> {
   const waiting: Request[] = [];
   for (const request of await world.keeper.requests()) {
-    if (request.blocks_since < world.settings.requestDepth) {
+    if (!stays(request, world.settings)) {
+      // A fixed point covers a block some seconds after it is made. One that is long overdue
+      // means the node that signs them is not signing: a person looks.
+      if (signed(request) && request.blocks_since > 10 * world.settings.fixedDepth) {
+        world.log("WAITING: a request to pay out is deep in the chain and no fixed point covers it. Is the node that signs them up?");
+      }
       waiting.push(request);
       continue;
     }

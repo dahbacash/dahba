@@ -1683,6 +1683,22 @@ mod mockery {
 
     test!(WalletPlaceResponse);
 
+    impl Mock for GetFixedPointRequest {
+        fn mock() -> Self {
+            GetFixedPointRequest {}
+        }
+    }
+
+    test!(GetFixedPointRequest);
+
+    impl Mock for GetFixedPointResponse {
+        fn mock() -> Self {
+            GetFixedPointResponse { serial: mock(), block: Some(mock()), on_chain: true, daa_score: mock(), blue_score: mock() }
+        }
+    }
+
+    test!(GetFixedPointResponse);
+
     struct Misalign;
 
     impl Mock for Misalign {

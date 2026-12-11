@@ -23,13 +23,14 @@ use kaspa_consensus_core::{
     tx::{Transaction, TransactionOutpoint},
 };
 use kaspa_hashes::Hash;
-use kaspa_rpc_core::api::rpc::RpcApi;
+use kaspa_rpc_core::{GetFixedPointResponse, api::rpc::RpcApi};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// How long a transaction the node took may be missing from the chain before it is handed to
@@ -171,7 +172,64 @@ pub struct Request {
     /// The chain's count of blocks at the payment, and how many came after as far as the keeper read
     pub daa_score: u64,
     pub blocks_since: u64,
+    /// Whether the payment can still drop out of the chain
+    pub standing: Standing,
 }
+
+/// Whether a payment on the chain can still drop out of it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Standing {
+    /// A fixed point of the network's key is at or over its block: nothing takes it out again
+    Final,
+    /// Fixed points are signed and none is over its block yet, or the node could not say
+    Young,
+    /// The key holds no block final (it ended the fixed points): how deep the payment is under
+    /// the newest block is all there is to go by
+    Unsigned,
+}
+
+/// What the node said of the network's fixed points before the keeper last read its chain (see
+/// `kaspa_consensus_core::fixed_point`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fixed {
+    /// It did not say: it was not asked yet, did not answer, is of before the call, was told no
+    /// fixed point, or does not have the block on its chain yet
+    #[default]
+    Unknown,
+    /// The key ended the fixed points
+    Off,
+    /// Its chain has the fixed point on it, at this count of blocks (DAA score). The node follows
+    /// no chain without that block, so the chain the keeper read after the node said so has the
+    /// same blocks at and under this count for good.
+    To(u64),
+}
+
+impl Fixed {
+    pub fn of(said: &GetFixedPointResponse) -> Self {
+        match said.block {
+            _ if said.serial == 0 => Self::Unknown,
+            None => Self::Off,
+            Some(_) if said.on_chain => Self::To(said.daa_score),
+            Some(_) => Self::Unknown,
+        }
+    }
+
+    /// The standing of a payment that a chain block with this count of blocks took in
+    pub fn standing(self, daa_score: u64) -> Standing {
+        match self {
+            Self::To(fixed) if daa_score <= fixed => Standing::Final,
+            Self::To(_) | Self::Unknown => Standing::Young,
+            Self::Off => Standing::Unsigned,
+        }
+    }
+}
+
+/// How often what the wallet read of the chain is written down, at most
+const SAVES_EVERY: Duration = Duration::from_secs(5);
+
+/// The node's API version and revision from which it says what it holds final (`get_fixed_point`)
+const SAYS_FIXED_SINCE: (u16, u16) = (1, 5);
 
 /// One move of the market, as it is told to whoever draws its chart. Amounts as text: they have
 /// more figures than every reader's numbers hold.
@@ -245,6 +303,12 @@ pub struct Keeper {
     dir: PathBuf,
     /// Whether the wallet has read the chain since the keeper started
     pub read: bool,
+    /// What the node held final when the chain was last read
+    pub fixed: Fixed,
+    /// Whether the node said that it knows the call that asks
+    node_says_fixed: bool,
+    /// When what the wallet read was last written down
+    saved: Option<Instant>,
 }
 
 impl Keeper {
@@ -269,7 +333,17 @@ impl Keeper {
         wallet.keep_noted();
         // and the moves of the market are what its chart is drawn from
         wallet.keep_steps();
-        Ok(Self { wallet, book, token, most, dir: dir.to_owned(), read: false })
+        Ok(Self {
+            wallet,
+            book,
+            token,
+            most,
+            dir: dir.to_owned(),
+            read: false,
+            fixed: Fixed::Unknown,
+            node_says_fixed: false,
+            saved: None,
+        })
     }
 
     fn save_book(&self) -> Result<(), Refusal> {
@@ -290,12 +364,40 @@ impl Keeper {
 
     /// Reads what the chain has that the wallet has not, and keeps it
     pub async fn read_chain(&mut self, rpc: &impl RpcApi) -> Result<(), Refusal> {
+        // Asked before the chain is read, and kept once it was: the node's chain does not leave
+        // the block it named, so what is read after the answer has it
+        let fixed = self.ask_fixed(rpc).await;
         let changed = self.wallet.sync(rpc).await.map_err(|why| Refusal::Node(why.to_string()))?;
-        if changed || !self.read {
+        self.fixed = fixed;
+        // What was read is on the chain to be read again: it is written down now and then, not
+        // at each of ten blocks a second
+        if !self.read || (changed && self.saved.is_none_or(|at| at.elapsed() >= SAVES_EVERY)) {
             self.save_state();
+            self.saved = Some(Instant::now());
         }
         self.read = true;
         Ok(())
+    }
+
+    /// What the node holds final now
+    async fn ask_fixed(&mut self, rpc: &impl RpcApi) -> Fixed {
+        if !self.node_says_fixed {
+            // A node of before the call hangs up at it: asked only where the node says it knows it
+            let knows =
+                rpc.get_server_info().await.is_ok_and(|node| (node.rpc_api_version, node.rpc_api_revision) >= SAYS_FIXED_SINCE);
+            if !knows {
+                return Fixed::Unknown;
+            }
+            self.node_says_fixed = true;
+        }
+        match rpc.get_fixed_point().await {
+            Ok(said) => Fixed::of(&said),
+            Err(_) => {
+                // The node may be another one now
+                self.node_says_fixed = false;
+                Fixed::Unknown
+            }
+        }
     }
 
     /// Whether the wallet has this output as its own to spend
@@ -473,8 +575,8 @@ impl Keeper {
     }
 
     /// The payments of the token that came back with a note and were not said to be dealt with,
-    /// oldest first. How deep each is under the chain's newest block is for whoever pays the
-    /// dollars out to judge: they wait until it is deep enough to stay.
+    /// oldest first, each with whether it can still drop out of the chain (`Standing`): whoever
+    /// pays the dollars out waits until it cannot.
     pub fn requests(&self) -> Vec<Request> {
         let read_to = self.wallet.state.daa_score;
         let mut requests: Vec<Request> = self
@@ -488,6 +590,7 @@ impl Keeper {
                 note: String::from_utf8_lossy(&noted.note).into_owned(),
                 daa_score: noted.daa_score,
                 blocks_since: read_to.saturating_sub(noted.daa_score),
+                standing: self.fixed.standing(noted.daa_score),
             })
             .collect();
         requests.sort_by(|a, b| (a.daa_score, &a.id).cmp(&(b.daa_score, &b.id)));
@@ -557,6 +660,28 @@ mod tests {
         assert_eq!(from_hex(&to_hex(&bytes)), Some(bytes.to_vec()));
         assert_eq!(from_hex("0"), None);
         assert_eq!(from_hex("zz"), None);
+    }
+
+    #[test]
+    fn a_request_is_final_once_a_fixed_point_is_at_or_over_its_block() {
+        let block = Some(Hash::from_bytes([7; 32]));
+        let said = |serial, block, on_chain, daa_score| GetFixedPointResponse { serial, block, on_chain, daa_score, blue_score: 0 };
+        // The node was told nothing, or does not have the block on its chain yet: it cannot say
+        assert_eq!(Fixed::of(&said(0, None, false, 0)), Fixed::Unknown);
+        assert_eq!(Fixed::of(&said(9, block, false, 0)), Fixed::Unknown);
+        // The key ended the fixed points
+        assert_eq!(Fixed::of(&said(9, None, false, 0)), Fixed::Off);
+        assert_eq!(Fixed::of(&said(9, block, true, 500)), Fixed::To(500));
+
+        assert_eq!(Fixed::To(500).standing(499), Standing::Final);
+        assert_eq!(Fixed::To(500).standing(500), Standing::Final);
+        assert_eq!(Fixed::To(500).standing(501), Standing::Young);
+        assert_eq!(Fixed::Unknown.standing(1), Standing::Young, "a node that cannot say is waited for");
+        assert_eq!(Fixed::Off.standing(1), Standing::Unsigned);
+        assert_eq!(
+            serde_json::to_string(&[Standing::Final, Standing::Young, Standing::Unsigned]).unwrap(),
+            r#"["final","young","unsigned"]"#
+        );
     }
 
     #[test]

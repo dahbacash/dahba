@@ -53,6 +53,8 @@ export type Overview = {
   read_part?: number | null;
   /** While the coins the wallet may have mined are still being looked for behind its payments: how much of the chain that has covered, from 0 to 1 */
   checking_part?: number | null;
+  /** The payments this app sent that the chain has taken in, a moment before the activity shows them */
+  landed?: string[];
   /** How many mined coins a browser wallet only counts: they are in the private balance and are not paid from this browser. Left out by the app on a computer, which holds every one. */
   counted_only?: number;
 };

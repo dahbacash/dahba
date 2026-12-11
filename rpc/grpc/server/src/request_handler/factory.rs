@@ -89,6 +89,7 @@ impl Factory {
                 GetWalletChain,
                 GetWalletSkip,
                 WalletPlace,
+                GetFixedPoint,
                 NotifyBlockAdded,
                 NotifyNewBlockTemplate,
                 NotifyFinalityConflict,

@@ -18,7 +18,8 @@ pub const RPC_API_VERSION: u16 = 1;
 /// 2: `GetWalletSkip`, asked for the same way.
 /// 3: `GetWalletSkip` in the short form, for a wallet that asks for it.
 /// 4: `WalletPlace`.
-pub const RPC_API_REVISION: u16 = 4;
+/// 5: `GetFixedPoint`.
+pub const RPC_API_REVISION: u16 = 5;
 
 #[derive(Describe, Clone, Copy, Debug, PartialEq, Eq, Hash, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,6 +159,8 @@ pub enum RpcApiOps {
     GetWalletSkip = 156,
     /// Keep a wallet's place, or hand out the one kept
     WalletPlace = 157,
+    /// Get the block the network's key holds final
+    GetFixedPoint = 158,
 }
 
 impl RpcApiOps {

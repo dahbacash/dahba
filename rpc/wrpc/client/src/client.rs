@@ -497,6 +497,14 @@ impl KaspaRpcClient {
         Ok(())
     }
 
+    /// Asks the node again for everything the listeners are subscribed to. A new connection knows
+    /// nothing of what the one before was asked, and the client does not ask again by itself:
+    /// whoever listens calls this once the client is connected again.
+    pub fn renew_subscriptions(&self) -> RpcResult<()> {
+        self.notifier().try_renew_subscriptions()?;
+        Ok(())
+    }
+
     pub fn notification_channel_receiver(&self) -> Receiver<Notification> {
         self.inner.notification_intake_channel.lock().unwrap().receiver.clone()
     }
@@ -669,6 +677,7 @@ impl RpcApi for KaspaRpcClient {
             GetWalletChain,
             GetWalletSkip,
             WalletPlace,
+            GetFixedPoint,
         ]
     );
 

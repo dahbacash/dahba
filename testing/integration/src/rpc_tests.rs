@@ -776,6 +776,15 @@ async fn sanity_test() {
                 })
             }
 
+            KaspadPayloadOps::GetFixedPoint => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    // A node that was told no fixed point says that it holds none
+                    let said = rpc_client.get_fixed_point().await.unwrap();
+                    assert_eq!(said, GetFixedPointResponse::default());
+                })
+            }
+
             KaspadPayloadOps::GetSeqCommitLaneProof => {
                 let rpc_client = client.clone();
                 tst!(op, {
