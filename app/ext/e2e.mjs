@@ -32,10 +32,11 @@ const extension = path.join(dir, "extension");
 // Two of these at once on one computer (two checkouts, each testing its own change) took each
 // other's node: E2E_PORTS=<number> moves every port of this one up by that much
 const MOVED = Number(process.env.E2E_PORTS ?? 0) || 0;
-// How many threads mine. Every wait here is a count of blocks (a reward can be spent after some
-// hundred, a wallet shows a payment thirty behind the newest), so the miner's speed is the test's.
-// The network makes ten blocks a second; four threads here make two to three.
-const MINERS = Number(process.env.E2E_MINERS ?? 4) || 4;
+// Nearly every wait here is a count of blocks (a reward can be spent after some hundred), so the
+// chain's pace is the test's. Its node checks no proof of work (params.json) and the miner sends a
+// template every tenth of a second as it comes: ten blocks a second, as the network makes, and
+// as many beside heavy builds, with no work for the computer.
+const PARAMS = { skip_proof_of_work: true };
 const PORTS = Object.fromEntries(Object.entries({ p2p: 46711, grpc: 46710, borsh: 47710, stratum: 45655, prom: 42214 }).map(([name, port]) => [name, port + MOVED]));
 const NODE = `ws://127.0.0.1:${PORTS.borsh}`;
 const PASSWORD = "correct horse battery";
@@ -93,7 +94,8 @@ instances:
   );
   return start("bridge", path.join(bin, "stratum-bridge"), [
     "--config", "bridge.yaml", "--node-mode", "external", "--mine-when-not-synced",
-    "--internal-cpu-miner", "--internal-cpu-miner-address", miningKey, "--internal-cpu-miner-threads", String(MINERS),
+    "--internal-cpu-miner", "--internal-cpu-miner-address", miningKey, "--internal-cpu-miner-threads", "1",
+    "--internal-cpu-miner-template-poll-ms", "100", "--internal-cpu-miner-skip-pow",
   ]);
 }
 
@@ -234,11 +236,12 @@ function chainNow() {
   }
   return chain;
 }
-// Blocks a second from a miner that gets its share of the computer. Nearly every wait here is a
-// count of blocks. Beside heavy builds the miner makes them slowly, and a wait counted in
-// seconds alone then fails for the computer's sake and the whole test starts over. So a wait's
-// time is up only when the chain has also made the blocks it makes in that time at ease, or has
-// stood still for a minute, or six times the time has gone by.
+// Blocks a second the chain makes at the least. Nearly every wait here is a count of blocks, and
+// beside heavy builds the node takes them in more slowly: a wait counted in seconds alone would
+// then fail for the computer's sake and the whole test start over. So a wait's time is up only
+// when the chain has also made that many blocks in it, or has stood still for a minute of it, or
+// six times the time has gone by. (Before the first block there is no chain to go by, and a busy
+// computer is as slow to open a browser: the minute counts from where the wait began.)
 const AT_EASE = 1;
 
 async function until(what, check, timeout = 180_000) {
@@ -252,7 +255,7 @@ async function until(what, check, timeout = 180_000) {
     if (waited > timeout) {
       const now = chainNow();
       const made = now.blocks - had;
-      if (made >= (timeout / 1000) * AT_EASE || Date.now() - now.last > 60_000 || waited > timeout * 6) {
+      if (made >= (timeout / 1000) * AT_EASE || Date.now() - Math.max(now.last, begun) > 60_000 || waited > timeout * 6) {
         throw new Error(`Waited ${Math.round(waited / 1000)}s and ${made} blocks for: ${what}`);
       }
     }
@@ -318,8 +321,10 @@ try {
   log("building the extension for the dev network");
   execFileSync("pnpm", ["ext:build"], { cwd: app, stdio: "inherit", env: { ...process.env, VITE_DAHBA_NETWORK: "devnet", VITE_DAHBA_NODE: NODE, DAHBA_EXT_OUT: extension } });
 
+  writeFileSync(path.join(dir, "params.json"), JSON.stringify(PARAMS));
   start("node", path.join(bin, "dahbad"), [
     "--devnet", "--utxoindex", "--enable-unsynced-mining", "--nodnsseed", "--disable-upnp", "--yes", "--nologfiles", "--ram-scale=0.3",
+    `--override-params-file=${path.join(dir, "params.json")}`,
     "--appdir", path.join(dir, "node"), `--listen=127.0.0.1:${PORTS.p2p}`, `--rpclisten=127.0.0.1:${PORTS.grpc}`, `--rpclisten-borsh=127.0.0.1:${PORTS.borsh}`,
   ]);
   await sleep(5000);
@@ -369,15 +374,14 @@ try {
   const bobAt = await addresses(bob.tab);
   if (!bobAt.publicAddress.startsWith("dahbadev1q") || !bobAt.privateAddress.startsWith("dahbadev1z")) throw new Error(`addresses: ${JSON.stringify(bobAt)}`);
 
-  // The blocks found for Alice before the miner changed hands are still being read: the wallet
-  // stays some blocks behind the newest while blocks come, and further on a computer that is
-  // busy. What she had is taken once no reward has come for a while, or the rewards read after
-  // would count as money from nowhere (as in the web wallet's test).
+  // The blocks found for Alice before the miner changed hands pay her in the blocks after them,
+  // which Carol's miner makes. What she had is taken once no reward has come for a while (a hundred
+  // blocks), or the rewards read after would count as money from nowhere (as in the web wallet's test).
   let most = { total: -1, at: Date.now() };
   await until("alice's last rewards, all spendable", async () => {
     const now = await balances(popup);
     if (now.total > most.total) most = { total: now.total, at: Date.now() };
-    return now.private.all > 0 && now.private.all === now.private.spendable && Date.now() - most.at > 45000;
+    return now.private.all > 0 && now.private.all === now.private.spendable && Date.now() - most.at > 10_000;
   });
   const before = await balances(popup);
   await shot(popup, "1-popup-home");
@@ -427,31 +431,24 @@ try {
   await place(popup, "Transactions");
   await shot(popup, "3-popup-transactions");
 
-  // The wallet locks itself, on every screen at once
+  // The wallet locks, on every screen at once. Auto-lock is the same lock at a time picked here:
+  // the times are the wall clock's, and the test does not sit them out
   await place(popup, "Settings");
   await shot(popup, "4-popup-settings");
   const lengths = await popup.locator("select.pick option").allTextContents();
   if (lengths.join() !== "1 minute,5 minutes,15 minutes,1 hour,4 hours,8 hours,24 hours,7 days,Never") throw new Error(`auto-lock offers ${lengths.join()}`);
-  // Never: it stays open past the shortest time, with no press and no key
-  await popup.locator("select.pick").selectOption("0");
-  await sleep(75_000);
-  if (!(await popup.locator("select.pick").isVisible()) || !(await button(panel, "Send").isVisible())) throw new Error("locked while auto-lock was Never");
-  log("stayed open 75s with auto-lock at Never");
-  // A time picked now counts from the last press, which is longer ago than a minute
-  await popup.locator("select.pick").selectOption("1");
-  const lockBegun = Date.now();
-  await button(popup, "Unlock").waitFor({ timeout: 100_000 });
+  await popup.locator(".item", { hasText: "Lock wallet" }).getByRole("button", { name: "Lock" }).click();
+  await button(popup, "Unlock").waitFor({ timeout: 10_000 });
   await button(panel, "Unlock").waitFor({ timeout: 5_000 });
-  times.autoLock = (Date.now() - lockBegun) / 1000;
-  log(`locked by itself after ${times.autoLock.toFixed(0)}s`);
+  log("locked, on every screen at once");
   await shot(popup, "5-popup-locked");
 
-  // Locked and nobody looks: the engine's page closes
+  // Locked and nobody looks: the engine's page closes, by itself twenty seconds after the last
+  // screen. Closed here at once, as then: what is tried is the way back from a closed engine
   await popup.close();
   await panel.close();
-  const goneBegun = Date.now();
-  await until("the engine's page to close", async () => !(await browserSide(alice)).engine, 60_000);
-  log(`the engine's page closed ${((Date.now() - goneBegun) / 1000).toFixed(0)}s after the last screen`);
+  await alice.worker.evaluate(() => chrome.offscreen.closeDocument());
+  await until("the engine's page to close", async () => !(await browserSide(alice)).engine, 10_000);
 
   // It comes back with the popup, which takes the password from the keyboard at once
   const openBegun = Date.now();

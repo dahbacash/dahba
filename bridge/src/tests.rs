@@ -1195,6 +1195,7 @@ mod integration {
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
+            skip_pow: false,
         };
 
         // Verify the config can be created (this tests the feature is available)
@@ -2023,6 +2024,7 @@ mod comprehensive_tests {
             threads: 4,
             throttle: Some(Duration::from_millis(10)),
             template_poll_interval: Duration::from_millis(250),
+            skip_pow: false,
         };
 
         assert!(config.enabled);
@@ -2047,6 +2049,7 @@ mod comprehensive_tests {
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
+            skip_pow: false,
         };
 
         // Empty address should be rejected (tested in spawn_internal_cpu_miner)
@@ -2058,6 +2061,7 @@ mod comprehensive_tests {
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
+            skip_pow: false,
         };
 
         assert!(!config_valid.mining_address.trim().is_empty());
@@ -2104,6 +2108,7 @@ mod comprehensive_tests {
             threads: 0, // Should be clamped to 1
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
+            skip_pow: false,
         };
 
         // The actual clamping happens in spawn_internal_cpu_miner: threads.max(1)
@@ -2127,6 +2132,7 @@ mod comprehensive_tests {
             threads: 4,
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
+            skip_pow: false,
         };
 
         assert!(!config_disabled.enabled);
@@ -2151,6 +2157,7 @@ mod comprehensive_tests {
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(250),
+            skip_pow: false,
         };
 
         // When disabled, spawn_internal_cpu_miner should return immediately with default metrics
@@ -2176,6 +2183,7 @@ mod comprehensive_tests {
             threads: 1,
             throttle: Some(Duration::from_millis(1)), // 1ms sleep per hash
             template_poll_interval: Duration::from_millis(250),
+            skip_pow: false,
         };
 
         assert!(config_with_throttle.throttle.is_some());
@@ -2188,6 +2196,7 @@ mod comprehensive_tests {
             threads: 1,
             throttle: None, // No sleep between hashes
             template_poll_interval: Duration::from_millis(250),
+            skip_pow: false,
         };
 
         assert!(config_no_throttle.throttle.is_none());
@@ -2209,6 +2218,7 @@ mod comprehensive_tests {
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(100), // Poll every 100ms
+            skip_pow: false,
         };
 
         assert_eq!(config_fast.template_poll_interval, Duration::from_millis(100));
@@ -2220,6 +2230,7 @@ mod comprehensive_tests {
             threads: 1,
             throttle: None,
             template_poll_interval: Duration::from_millis(1000), // Poll every 1 second
+            skip_pow: false,
         };
 
         assert_eq!(config_slow.template_poll_interval, Duration::from_millis(1000));
@@ -2284,6 +2295,7 @@ mod comprehensive_tests {
             threads: 2,
             throttle: Some(Duration::from_millis(1)),
             template_poll_interval: Duration::from_millis(500),
+            skip_pow: false,
         };
 
         // Verify config is valid
@@ -2443,6 +2455,7 @@ mod comprehensive_tests {
             threads: 1,
             throttle: Some(Duration::from_millis(10)),           // 10ms sleep per hash
             template_poll_interval: Duration::from_millis(1000), // Poll every second
+            skip_pow: false,
         };
 
         assert_eq!(config_low_cpu.threads, 1);
@@ -2455,6 +2468,7 @@ mod comprehensive_tests {
             threads: 8,                                         // Use all CPU cores
             throttle: None,                                     // No throttling
             template_poll_interval: Duration::from_millis(100), // Frequent template updates
+            skip_pow: false,
         };
 
         assert_eq!(config_max_cpu.threads, 8);
@@ -2467,6 +2481,7 @@ mod comprehensive_tests {
             threads: 4,
             throttle: Some(Duration::from_millis(1)),           // Light throttling
             template_poll_interval: Duration::from_millis(250), // Default polling
+            skip_pow: false,
         };
 
         assert_eq!(config_balanced.threads, 4);
@@ -2487,6 +2502,7 @@ mod comprehensive_tests {
             threads: 1,
             throttle: None,
             template_poll_interval: std::time::Duration::from_millis(250),
+            skip_pow: false,
         };
 
         // Test that InternalMinerMetrics is available

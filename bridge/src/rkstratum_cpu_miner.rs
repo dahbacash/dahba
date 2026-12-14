@@ -88,6 +88,8 @@ pub struct InternalCpuMinerConfig {
     pub threads: usize,
     pub throttle: Option<Duration>,
     pub template_poll_interval: Duration,
+    /// The node checks no proof of work (a test network): a template is a block as it comes
+    pub skip_pow: bool,
 }
 
 struct Work {
@@ -295,6 +297,7 @@ pub fn spawn_internal_cpu_miner(
 
     let threads = cfg.threads.max(1);
     let throttle = cfg.throttle;
+    let skip_pow = cfg.skip_pow;
     let found_counter = Arc::new(AtomicU64::new(0));
 
     for _ in 0..threads {
@@ -330,8 +333,7 @@ pub fn spawn_internal_cpu_miner(
                     }
 
                     metrics_threads.hashes_tried.fetch_add(1, Ordering::Relaxed);
-                    let (passed, _) = w.pow_state.check_pow(nonce);
-                    if passed {
+                    if skip_pow || w.pow_state.check_pow(nonce).0 {
                         let mut header = (*w.block.header).clone();
                         header.nonce = nonce;
                         let txs = w.block.transactions.iter().cloned().collect();

@@ -222,6 +222,14 @@ pub struct Cli {
     #[arg(long)]
     pub internal_cpu_miner_template_poll_ms: Option<u64>,
 
+    /// For a test network whose node checks no proof of work (its params file sets
+    /// `skip_proof_of_work`): each template goes out as it comes, one block a template and thread,
+    /// so the template poll sets the block rate and the computer does no work for it. A node that
+    /// checks the work refuses these blocks.
+    #[cfg(feature = "rkstratum_cpu_miner")]
+    #[arg(long, default_value_t = false)]
+    pub internal_cpu_miner_skip_pow: bool,
+
     /// For the miner that keeps a test network going: make a block only when a payment waits for
     /// one, and one whenever the chain has stood still for this many seconds. Without it the
     /// miner mines all the time.

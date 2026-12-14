@@ -8,7 +8,8 @@
  * - the seed phrase, a password, a key, a balance;
  * - the amount, the receiver or the transaction of a payment that touches the private balance.
  *   Such a payment is told as "a private payment went through" or "failed, and why", with how
- *   long it took. Nothing in a report says which transaction on the chain it was;
+ *   long it took, and in a browser how long it waited for its proofs and for blocks and how fast
+ *   the device makes a proof. Nothing in a report says which transaction on the chain it was;
  * - an internet address. The server that takes this in keeps the country and the provider's name
  *   and not the address (see its own description).
  *
@@ -222,10 +223,42 @@ async function logTail(hidden: boolean): Promise<string | undefined> {
 }
 
 /**
+ * How long the parts of the private payment that was just sent took in this browser, as its
+ * engine counted them: what it waited for after the press (its proofs, and blocks between its
+ * transactions), how long the key and one proof take to make here, and how fast each core is.
+ * Times alone.
+ */
+async function took(): Promise<string | undefined> {
+  if (!tail) return undefined;
+  try {
+    const times = await tail<{ proofs?: number; blocks?: number; key?: number | null; proof?: number | null; cores?: number[] } | null>("took");
+    if (!times) return undefined;
+    const whole = (time: unknown) => (typeof time === "number" && Number.isFinite(time) ? Math.round(time) : undefined);
+    const said: [string, number | string | undefined][] = [
+      ["proofs", whole(times.proofs)],
+      ["blocks", whole(times.blocks)],
+      ["key", whole(times.key)],
+      ["proof", whole(times.proof)],
+      ["cores", Array.isArray(times.cores) && times.cores.length ? times.cores.slice(0, 16).map(whole).join(" ") : undefined],
+    ];
+    const told = said
+      .filter(([, time]) => time !== undefined)
+      .map(([name, time]) => `${name} ${time}`)
+      .join(", ");
+    // Beside how the engine runs (`dataset.engine`): what a test of the page reads
+    document.documentElement.dataset.took = told;
+    return told;
+  } catch {
+    // An engine from before it counted
+    return undefined;
+  }
+}
+
+/**
  * The commands whose refusals are a person's own slip (a wrong password) or say words of a seed
  * phrase, and the ones that only get work done ahead, which an app from before them refuses: never told
  */
-const SILENT = new Set(["unlock", "seed_phrase", "new_seed_phrase", "log_tail", "touched", "screens_ready", "warm_up", "token_coins_ahead", "swap_ahead"]);
+const SILENT = new Set(["unlock", "seed_phrase", "new_seed_phrase", "log_tail", "touched", "screens_ready", "warm_up", "token_coins_ahead", "swap_ahead", "took"]);
 /** The commands that are done for a person, as against asked over and over: each is one row */
 const DONE = new Set(["send", "token_send", "swap", "combine", "create_wallet", "install_update", "set_test_network"]);
 
@@ -301,7 +334,13 @@ function done(command: string, args: Args, ms: number, ok: boolean, result: unkn
   }
   // The words of a phrase that was mistyped could be in what a wallet's making says: only that it failed
   const why = ok ? undefined : command === "create_wallet" ? plain(result).replace(/["'“‘].*$/, "…") : plain(result, row.private === true);
-  add("events", { ...row, ok, ms: Math.round(ms), error: why });
+  const at = Date.now();
+  // A private payment is mostly its proofs, which a browser makes far slower than a computer's
+  // own program does: how long this one waited for them is told beside it
+  const proofs = __WEB__ && row.private === true && (row.kind === "send" || row.kind === "move" || row.kind === "swap");
+  void (proofs ? took() : Promise.resolve(undefined)).then((times) =>
+    quietly(() => add("events", { ...row, at, detail: [row.detail, times].filter(Boolean).join("; ") || undefined, ok, ms: Math.round(ms), error: why })),
+  );
   // What failed is an error too, with the app's last warnings where it keeps them
   if (!ok) void logTail(row.private === true).then((log) => tellError(command, why ?? "", { log }));
 }

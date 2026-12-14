@@ -106,7 +106,13 @@ try {
   check("a payment between public addresses is told with its amount, receiver and transaction", open?.amount === "12.5" && open.receiver === PUBLIC && typeof open.tx === "string" && open.tx !== "" && open.ok === true && open.ms >= 0, JSON.stringify(open));
   const hidden = events.filter((row) => row.kind === "send" && row.private === true);
   check("the three payments that touch the private balance are told", hidden.length === 3 && hidden.every((row) => row.ok === true), JSON.stringify(hidden));
-  check("one of them is the payment from the public balance that took the rest from the private one", hidden.some((row) => row.detail === "takes from private too"), hidden.map((row) => row.detail).join(" | "));
+  check("one of them is the payment from the public balance that took the rest from the private one", hidden.some((row) => /^takes from private too(;|$)/.test(row.detail ?? "")), hidden.map((row) => row.detail).join(" | "));
+  // In a browser a private payment says how long its proofs took, which is most of what it waits for
+  check(
+    "a private payment says what it waited for and how fast proofs are made here, in times alone",
+    hidden.every((row) => /^(from private|to a private address|takes from private too); proofs \d+, blocks \d+, key \d+, proof \d+, cores \d+( \d+)*$/.test(row.detail ?? "")),
+    hidden.map((row) => row.detail).join(" | "),
+  );
   check("a private payment is told without amount and receiver", hidden.every((row) => !("amount" in row) && !("receiver" in row)), JSON.stringify(hidden));
   check("a private payment is told without its transaction", hidden.every((row) => !("tx" in row)) && events.filter((row) => row.kind === "move" || row.kind === "combine").every((row) => !("tx" in row)), JSON.stringify(hidden));
   const refused = rows("errors").find((row) => /Not enough funds/.test(row.message));

@@ -28,6 +28,11 @@ builder_paths "$PWD"
 RANDOM_FROM_BROWSER="$RANDOM_FROM_BROWSER $REMAP"
 export CFLAGS_wasm32_unknown_unknown="$PREFIX_MAP"
 
+# A work copy's first engines start from the newest ones another work copy built: only this copy's
+# own code is built then, not some 300 libraries from nothing (testing/worktree.sh)
+for folder in wasm32-unknown-unknown wasm-threads; do
+    [ -d "target/$folder" ] || zsh testing/worktree.sh --folder "$folder" || true
+done
 echo "The engine for every browser"
 RUSTFLAGS="$RANDOM_FROM_BROWSER" nice -n 10 wasm-pack build wallet/web --release --target web --no-pack \
     --out-dir ../../app/web/pkg --out-name dahba_web_wallet -- -j "$JOBS"

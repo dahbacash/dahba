@@ -99,6 +99,8 @@ instances:
   return start("bridge", path.join(bin, "stratum-bridge"), [
     "--config", "bridge.yaml", "--node-mode", "external", "--mine-when-not-synced",
     "--internal-cpu-miner", "--internal-cpu-miner-address", miningKey, "--internal-cpu-miner-threads", "1",
+    // Ten blocks a second with no work for the computer: the node checks none (params.json)
+    "--internal-cpu-miner-template-poll-ms", "100", "--internal-cpu-miner-skip-pow",
   ]);
 }
 
@@ -230,8 +232,10 @@ try {
   log("building the extension for the dev network");
   execFileSync("pnpm", ["ext:build"], { cwd: app, stdio: "inherit", env: { ...process.env, VITE_DAHBA_NETWORK: "devnet", VITE_DAHBA_NODE: NODE, VITE_DAHBA_SITES: "http://127.0.0.1/*", DAHBA_EXT_OUT: extension } });
 
+  writeFileSync(path.join(dir, "params.json"), JSON.stringify({ skip_proof_of_work: true }));
   start("node", path.join(bin, "dahbad"), [
     "--devnet", "--utxoindex", "--enable-unsynced-mining", "--nodnsseed", "--disable-upnp", "--yes", "--nologfiles", "--ram-scale=0.3",
+    `--override-params-file=${path.join(dir, "params.json")}`,
     "--appdir", path.join(dir, "node"), `--listen=127.0.0.1:${PORTS.p2p}`, `--rpclisten=127.0.0.1:${PORTS.grpc}`, `--rpclisten-borsh=127.0.0.1:${PORTS.borsh}`,
   ]);
   await sleep(5000);

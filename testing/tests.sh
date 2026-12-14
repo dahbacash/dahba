@@ -35,4 +35,8 @@ case ${1:-} in
   ""|--no-run|--no-fail-fast|--) WHAT=($ALL);;
   *) WHAT=();;
 esac
+# The crates kept in vendor/ are no part of the workspace: with all the tests, theirs run first
+if [[ ${#WHAT} -gt 0 && ${1:-} != --no-run ]]; then
+  zsh $HERE/turn.sh zsh $HERE/vendored.sh || exit 1
+fi
 exec zsh $HERE/turn.sh nice -n 10 cargo test --release $WHAT "$@"

@@ -41,7 +41,7 @@ pub use send::{
 };
 pub use state::{Activity, Added, Dormant, Kept, Kind, Line, Made, Owed, OwnedNote, Payment, State, Utxo};
 pub use steps::{Brought, Forecast, TokenFrom, TokenStep};
-pub use token_send::{CARRY, BuiltCoins, MAX_TOKEN_SPENDS, MarketMove, ProvenCoins, RESERVE_COINS, TokenPlan};
+pub use token_send::{CARRY, BuiltCoins, BuiltTokens, MAX_TOKEN_SPENDS, MarketMove, ProvenCoins, ProvenTokens, RESERVE_COINS, TokenPlan};
 pub use tokens::{Holding, MarketAt, MarketStep, Noted, TokenActivity, TokenBalance, TokenPool, Tokens};
 pub use vault::Vault;
 

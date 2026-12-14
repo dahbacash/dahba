@@ -12,7 +12,7 @@
 
 use async_lock::Mutex;
 use dahba_wallet::{
-    BookSays, Destination, FEE_WENT_UP, Forecast, FromBoth, Handed, Line, MAX_SPENDS, Market, MarketMove, NO_ANSWER, NoPlace, Pace, Plan, ProvenCoins,
+    BookSays, Destination, FEE_WENT_UP, Forecast, FromBoth, Handed, Line, MAX_SPENDS, Market, MarketMove, NO_ANSWER, NoPlace, Pace, Plan, ProvenCoins, ProvenTokens,
     Saved, Source, State, Terms, TokenFrom, TokenPlan, TokenStep, Unsealed, Vault, Wallet,
     between_saves, rest_after_combining, rest_after_refusals,
     format_amount, new_phrase, only_brought, parse_amount, sent_in_part,
@@ -39,7 +39,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use wasm_bindgen::prelude::*;
@@ -76,9 +79,18 @@ const NEWEST_WAIT: Duration = Duration::from_millis(1500);
 const MADE_WAIT: Duration = Duration::from_secs(8);
 /// The node tells of every block. Should that ever fail, the wallet still looks this often.
 const FALLBACK: Duration = Duration::from_secs(5);
-/// How many blocks behind the newest one the wallet reads while blocks arrive: three seconds'
-/// worth. See `dahba_wallet::Pace`.
+/// How many blocks behind the newest one the wallet reads while blocks arrive, on the main network
+/// and the test network: three seconds' worth. See `dahba_wallet::Pace`.
 const STAYS_BEHIND: u64 = 30;
+
+/// How far behind the newest block a wallet of `network` reads: `STAYS_BEHIND` where many miners
+/// make the blocks, none on a network of one's own, as the desktop app does
+/// (`MAIN_NETWORK_STAYS_BEHIND`). There one miner makes every block and none changes places: a
+/// wallet thirty behind only waited, at every step of a payment of several, for thirty more blocks
+/// before it read the one before it.
+fn stays_behind(network: NetworkType) -> u64 {
+    if matches!(network, NetworkType::Mainnet | NetworkType::Testnet) { STAYS_BEHIND } else { 0 }
+}
 /// For how long after a payment was last priced or sent the node is asked to tell what the
 /// chain takes in (see `dahba_wallet::Handed`): a form is priced before it is sent, so the node
 /// tells by the time the payment goes, and for as long as one that went is waited for
@@ -317,7 +329,8 @@ enum Spends {
 
 impl Session {
     fn new(mut wallet: Wallet, vault: Vault, check: Option<Wallet>, settled: Option<Saved>, made_here: bool) -> Self {
-        wallet.stay_behind(STAYS_BEHIND);
+        let behind = stays_behind(wallet.network());
+        wallet.stay_behind(behind);
         // With a second wallet reading behind it, this one passes over
         wallet.pass_over_rewards(check.is_some());
         // A stretch long enough to pass over is taken at once, with its payments, where the node
@@ -332,7 +345,7 @@ impl Session {
             saved: Instant::now(),
             save_cost: Default::default(),
             read_to: None,
-            pace: Pace::new(STAYS_BEHIND, CHAIN_IS_STILL_AFTER),
+            pace: Pace::new(behind, CHAIN_IS_STILL_AFTER),
             check: check.map(|wallet| Check { wallet, saved: Instant::now(), save_cost: Default::default() }),
             place: Kept { made_here, ..Kept::default() },
             settled,
@@ -511,6 +524,88 @@ struct CoinsAhead {
     proven: RefCell<Option<ProvenCoins>>,
     /// No more comes: it is proven, or it was given up
     ended: Cell<bool>,
+    /// How often the node turned down a trade that carried it
+    refused: Cell<u8>,
+}
+
+/// What a payment a person pressed waited for, in milliseconds
+#[derive(Clone, Copy, Default)]
+struct Waited {
+    /// For proofs, and for the key they are made with: made at the press, or on their way since
+    /// before it
+    proofs: u64,
+    /// For the block of one transaction, before the next could go
+    blocks: u64,
+}
+
+/// How long the parts of a private payment take in this browser: what a slow one is looked into
+/// by (`Inner::took`). Times alone. Nothing of what was paid, how much, or to whom.
+#[derive(Serialize)]
+struct Took {
+    /// What the last payment waited for after the press: proofs, and blocks between its transactions
+    proofs: u64,
+    blocks: u64,
+    /// How long the key took to build, once it is built
+    key: Option<u64>,
+    /// How long the last proof of one bundle took to make, whenever that was
+    proof: Option<u64>,
+    /// How long each of the engine's cores took over the same piece of work, all at once
+    cores: Vec<u32>,
+}
+
+/// How long the key took to build, a proof of one bundle took to make, and each core took over
+/// `core_work`: in milliseconds, 0 for not yet. Written on the cores that do the work.
+static KEY_TOOK: AtomicU64 = AtomicU64::new(0);
+static PROOF_TOOK: AtomicU64 = AtomicU64::new(0);
+static CORES_TOOK: [AtomicU32; CORES_AT_MOST] = [const { AtomicU32::new(0) }; CORES_AT_MOST];
+/// No engine runs on more cores than this (`app/web/worker.ts`)
+const CORES_AT_MOST: usize = 16;
+
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Times a piece of work on a core that does it, into `took`. At least 1: 0 is "not yet".
+fn timed<T>(took: &AtomicU64, work: impl FnOnce() -> T) -> T {
+    let began = Date::now();
+    let done = work();
+    took.store(((Date::now() - began) as u64).max(1), Ordering::Relaxed);
+    done
+}
+
+/// The same piece of work on every core of the engine at once, timed on each: which of them are
+/// slow ones while all are busy. A phone has fast cores and slow ones, and a proof is cut into
+/// as many pieces as there are cores. About a twentieth of a second on a fast core.
+fn time_cores() {
+    rayon::broadcast(|core| {
+        let began = Date::now();
+        // Eight sums that do not wait on each other, as the multiplications of a proof do not
+        let mut sums = [0x9e37_79b9_7f4a_7c15u64, 3, 5, 7, 11, 13, 17, 19];
+        for round in 0..CORE_WORK_ROUNDS {
+            for sum in &mut sums {
+                *sum = sum.wrapping_mul(*sum | 1).rotate_left(23) ^ round;
+            }
+        }
+        std::hint::black_box(sums);
+        if let Some(took) = CORES_TOOK.get(core.index()) {
+            took.store(((Date::now() - began) as u32).max(1), Ordering::Relaxed);
+        }
+    });
+}
+
+const CORE_WORK_ROUNDS: u64 = 12_000_000;
+
+/// The bundle that takes a payment's tokens out of their private side, proven as soon as the
+/// payment is known (see `Inner::prove_tokens_bundle_ahead`)
+struct TokensAhead {
+    /// The payment it was built on. Every payment that takes the same notes out in the same way
+    /// takes it: a sale on the market as it is at the press, when it was proven a moment before.
+    plan: TokenPlan,
+    proven: RefCell<Option<ProvenTokens>>,
+    /// No more comes: it is proven, or it was given up
+    ended: Cell<bool>,
+    /// How often the node turned down a transaction that carried it
+    refused: Cell<u8>,
 }
 
 /// How many transactions one question about what the node holds is of, at most
@@ -945,10 +1040,13 @@ struct Inner {
     /// The same for the first transaction of a token's payment that takes a proof
     token_ahead: RefCell<Option<Rc<TokenAhead>>>,
     coins_ahead: RefCell<Option<Rc<CoinsAhead>>>,
+    tokens_ahead: RefCell<Option<Rc<TokensAhead>>>,
     /// Closed once the proving key is built on the other cores; none before that is asked for (see `key`)
     key_built: RefCell<Option<async_channel::Receiver<()>>>,
     /// A payment is being sent: nothing is proven ahead meanwhile, least of all that payment again
     sending: Cell<bool>,
+    /// What the payment being sent, or the last one, waited for
+    waited: Cell<Waited>,
     /// Until when the background combining rests, and how many of its transactions in a row the
     /// node turned down (see `rest_after_combining` and `rest_after_refusals`)
     combine_rests: Cell<(Option<Instant>, u32)>,
@@ -1031,8 +1129,10 @@ impl Backend {
             ahead: RefCell::new(None),
             token_ahead: RefCell::new(None),
             coins_ahead: RefCell::new(None),
+            tokens_ahead: RefCell::new(None),
             key_built: RefCell::new(None),
             sending: Cell::new(false),
+            waited: Cell::new(Waited::default()),
             combine_rests: Cell::new((None, 0)),
             opened: async_channel::unbounded(),
             blocks: Cell::new(0),
@@ -1194,8 +1294,12 @@ impl Inner {
                 let amount = a.amount.ok_or_else(missing)?;
                 let intent = self.payment_of(token, a.from.as_deref(), a.to.as_deref(), &amount, a.note.as_deref(), a.memo.as_deref()).await?;
                 let transactions = self.forecast(&intent).await?.transactions;
-                to_js(&self.carry_out(&intent, transactions, None).await?.0.to_string())
+                self.sends();
+                let sent = self.carry_out(&intent, transactions, None).await;
+                self.sending.set(false);
+                to_js(&sent?.0.to_string())
             }
+            "took" => to_js(&self.took()),
             "launch_quote" => {
                 let (name, ticker) = (a.name.ok_or_else(missing)?, a.ticker.ok_or_else(missing)?);
                 let terms = launch_terms(a.creator_fee.as_deref(), a.market_cap.as_deref(), a.extra.as_deref())?;
@@ -1355,6 +1459,13 @@ impl Inner {
     async fn open(&self, wallet: Wallet, vault: Vault, check: Option<Wallet>, settled: Option<Saved>, made_here: bool) {
         *self.session.lock().await = Some(Session::new(wallet, vault, check, settled, made_here));
         let _ = self.opened.0.try_send(());
+        // The key private payments are proven with takes seconds to build, more on a phone: it
+        // is started as soon as there is a wallet that could pay, on the other cores, and no
+        // payment that comes later than that waits for it. An engine with one core builds it at
+        // the first private payment: building it here would have every answer wait for it.
+        if self.threads {
+            let _ = self.key_building();
+        }
     }
 
     /// Makes a seed phrase, and notes where the chain is as it is shown for the first time. A
@@ -1660,7 +1771,10 @@ impl Inner {
             .get_or_insert_with(|| {
                 let (building, built) = async_channel::bounded::<()>(1);
                 rayon::spawn(move || {
-                    dahba_wallet::warm_up();
+                    timed(&KEY_TOOK, dahba_wallet::warm_up);
+                    // Right after seconds of work on every core, when the system has them at the
+                    // speed a proof finds them at, and before anything else is started on them
+                    time_cores();
                     drop(building);
                 });
                 built
@@ -1715,11 +1829,37 @@ impl Inner {
             wallet.reserve(plan);
             unsealed
         };
+        let waits = Instant::now();
         let made = self.seal(unsealed).await;
+        self.waited_for_proofs(waits);
         if made.is_err() {
             self.release(std::slice::from_ref(plan)).await;
         }
         made
+    }
+
+    /// Counts the time since `since` as waited for proofs by the payment being sent, where one is
+    fn waited_for_proofs(&self, since: Instant) {
+        if self.sending.get() {
+            let mut waited = self.waited.get();
+            waited.proofs = waited.proofs.saturating_add(millis(since.elapsed()));
+            self.waited.set(waited);
+        }
+    }
+
+    /// Marks a payment a person pressed as being sent, until `sending` is set back: nothing is
+    /// proven ahead meanwhile, and what it waits for is counted from nothing
+    fn sends(&self) {
+        self.sending.set(true);
+        self.waited.set(Waited::default());
+    }
+
+    /// How long the parts of a private payment take here (`Took`)
+    fn took(&self) -> Took {
+        let waited = self.waited.get();
+        let once = |took: &AtomicU64| Some(took.load(Ordering::Relaxed)).filter(|took| *took > 0);
+        let cores = CORES_TOOK.iter().map(|took| took.load(Ordering::Relaxed)).take_while(|took| *took > 0).collect();
+        Took { proofs: waited.proofs, blocks: waited.blocks, key: once(&KEY_TOOK), proof: once(&PROOF_TOOK), cores }
     }
 
     /// Frees the funds of plans whose transactions did not go out after all
@@ -1746,6 +1886,7 @@ impl Inner {
     /// the one proven ahead where there is one, else built and proven now
     async fn make(&self, ahead: Option<&Ahead>, index: usize, plan: &Plan) -> CommandResult<Transaction> {
         if let Some(ahead) = ahead {
+            let waits = Instant::now();
             let proven = loop {
                 if let Some(transaction) = ahead.sealed.borrow().get(index) {
                     break Some(transaction.clone());
@@ -1755,6 +1896,7 @@ impl Inner {
                 }
                 sleep(Duration::from_millis(15)).await;
             };
+            self.waited_for_proofs(waits);
             if let Some(transaction) = proven {
                 match self.session.lock().await.as_mut() {
                     Some(session) => session.wallet.reserve(plan),
@@ -1815,6 +1957,7 @@ impl Inner {
             ahead.wanted.set(false);
         }
         self.coins_ahead.borrow_mut().take();
+        self.tokens_ahead.borrow_mut().take();
     }
 
     /// Proves the payment a form is of while the form is still being read, so that the press only
@@ -1874,7 +2017,7 @@ impl Inner {
     /// where the node still stops it part of the way the refusal says how much went and how much
     /// did not.
     async fn send(&self, from: String, to: Option<String>, memo: Option<String>, amount: String, fee: String) -> CommandResult<String> {
-        self.sending.set(true);
+        self.sends();
         let sent = self.send_now(from, to, memo, amount, fee).await;
         self.sending.set(false);
         sent
@@ -2022,9 +2165,19 @@ impl Inner {
     }
 
     /// Proves a token's transaction ahead of the press (`token_prove_ahead`), where it takes a
-    /// proof and is not proven already
+    /// proof and is not proven already. Where each of its proofs can be made apart from the
+    /// transaction, that is how they are made: by what their bundles are made of, so that they
+    /// are the proofs of the payment as it is at the press too. A trade's market moves between
+    /// its price and the press, and its fee may: its proof does not have to be made again for that.
     async fn prove_token_plan_ahead(&self, plan: TokenPlan) {
-        if !plan.is_proven() || self.token_ahead.borrow().as_ref().is_some_and(|ahead| ahead.plan.same_as(&plan)) {
+        if !plan.is_proven() {
+            return;
+        }
+        if plan.proves_in_parts() {
+            futures::join!(self.prove_tokens_bundle_ahead(plan.clone()), self.prove_coins_bundle_ahead(plan));
+            return;
+        }
+        if self.token_ahead.borrow().as_ref().is_some_and(|ahead| ahead.plan.same_as(&plan)) {
             return;
         }
         let ahead = Rc::new(TokenAhead { plan, sealed: RefCell::new(None), wanted: Cell::new(true), ended: Cell::new(false) });
@@ -2033,7 +2186,7 @@ impl Inner {
         }
         let coins = self.coins_for(&ahead.plan).await;
         let unsealed = match self.session.lock().await.as_ref() {
-            Some(session) => session.wallet.prepare_token_with(&ahead.plan, coins.as_ref()).ok(),
+            Some(session) => session.wallet.prepare_token_with(&ahead.plan, coins.as_ref(), None).ok(),
             None => None,
         };
         if let Some(unsealed) = unsealed
@@ -2069,12 +2222,12 @@ impl Inner {
             None => None,
         };
         let Some(built) = built else { return };
-        let ahead = Rc::new(CoinsAhead { plan, proven: RefCell::new(None), ended: Cell::new(false) });
+        let ahead = Rc::new(CoinsAhead { plan, proven: RefCell::new(None), ended: Cell::new(false), refused: Cell::new(0) });
         *self.coins_ahead.borrow_mut() = Some(ahead.clone());
         self.key().await;
         let (sender, proven) = async_channel::bounded(1);
         rayon::spawn(move || {
-            let _ = sender.try_send(built.prove());
+            let _ = sender.try_send(timed(&PROOF_TOOK, || built.prove()));
         });
         if let Ok(Ok(coins)) = proven.recv().await {
             *ahead.proven.borrow_mut() = Some(coins);
@@ -2087,6 +2240,53 @@ impl Inner {
     async fn coins_for(&self, plan: &TokenPlan) -> Option<ProvenCoins> {
         let ahead = self.coins_ahead.borrow().clone()?;
         if !ahead.plan.same_coins_as(plan) {
+            return None;
+        }
+        loop {
+            let proven = ahead.proven.borrow().clone();
+            if proven.is_some() || ahead.ended.get() {
+                return proven;
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    /// Proves the bundle that takes `plan`'s tokens out of their private side ahead of the press,
+    /// where it has one that is not proven already. It is proven by what it is made of, the notes
+    /// and how much of them leaves, and nothing of where the tokens go: a sale out of the private
+    /// side carries it into the market as that is at the press.
+    async fn prove_tokens_bundle_ahead(&self, plan: TokenPlan) {
+        let proven_already = || self.tokens_ahead.borrow().as_ref().is_some_and(|ahead| ahead.plan.same_tokens_as(&plan));
+        if proven_already() {
+            return;
+        }
+        let built = match self.session.lock().await.as_ref() {
+            Some(session) => session.wallet.prepare_tokens(&plan).ok().flatten(),
+            None => None,
+        };
+        let Some(built) = built else { return };
+        // Asked twice in the same moment, it is proven once
+        if proven_already() {
+            return;
+        }
+        let ahead = Rc::new(TokensAhead { plan, proven: RefCell::new(None), ended: Cell::new(false), refused: Cell::new(0) });
+        *self.tokens_ahead.borrow_mut() = Some(ahead.clone());
+        self.key().await;
+        let (sender, proven) = async_channel::bounded(1);
+        rayon::spawn(move || {
+            let _ = sender.try_send(timed(&PROOF_TOOK, || built.prove()));
+        });
+        if let Ok(Ok(tokens)) = proven.recv().await {
+            *ahead.proven.borrow_mut() = Some(tokens);
+        }
+        ahead.ended.set(true);
+    }
+
+    /// The tokens bundle that was proven ahead, where it is this plan's, once it is proven. As
+    /// with `coins_for`, one that is on its way is waited for.
+    async fn tokens_for(&self, plan: &TokenPlan) -> Option<ProvenTokens> {
+        let ahead = self.tokens_ahead.borrow().clone()?;
+        if !ahead.plan.same_tokens_as(plan) {
             return None;
         }
         loop {
@@ -2117,16 +2317,25 @@ impl Inner {
     }
 
     /// Builds a token's transaction and hands it to the node. One that was proven ahead goes as
-    /// it is; where the node does not take that (it is of a moment ago), it is built and proven now,
-    /// with the coins bundle that was proven ahead where there is one, and whole where the node
-    /// does not take that either.
+    /// it is; where the node does not take that (it is of a moment ago), it is built now with the
+    /// bundles that were proven ahead where there are any, which leaves the signatures to make,
+    /// and whole where the node does not take that either.
+    ///
+    /// A trade the node turns down was built on a market another trade took first. Proving it
+    /// again changes nothing of that: whoever asked works it out on the market as it is then
+    /// (`carry_out`), and what was proven goes into that one as it is. Turned down twice, it is let
+    /// go and the next is proven anew: a proof the node does not take never stands in the way
+    /// for good.
     async fn send_token_plan(&self, plan: &TokenPlan) -> CommandResult<TransactionId> {
-        if let Some(transaction) = self.proven_ahead(plan).await {
+        let waits = Instant::now();
+        let whole = self.proven_ahead(plan).await;
+        self.waited_for_proofs(waits);
+        if let Some(transaction) = whole {
             match self.session.lock().await.as_mut() {
                 Some(session) => session.wallet.reserve_token(plan),
                 None => return Err(LOCKED.into()),
             }
-            if let Ok(id) = self.rpc.submit_transaction((&transaction).into(), false).await {
+            if let Ok(id) = self.hand(&transaction).await {
                 self.coins_ahead.borrow_mut().take_if(|ahead| ahead.plan.same_coins_as(plan));
                 return Ok(id);
             }
@@ -2134,27 +2343,57 @@ impl Inner {
                 session.wallet.release_token(plan);
             }
         }
-        if let Some(coins) = self.coins_for(plan).await {
-            // Used once: the coins it spends are gone with this payment
-            self.coins_ahead.borrow_mut().take();
-            if let Ok(id) = self.build_and_hand(plan, Some(&coins)).await {
-                return Ok(id);
+        let waits = Instant::now();
+        let (coins, tokens) = (self.coins_for(plan).await, self.tokens_for(plan).await);
+        self.waited_for_proofs(waits);
+        if coins.is_none() && tokens.is_none() {
+            return self.build_and_hand(plan, None, None).await;
+        }
+        let sent = self.build_and_hand(plan, coins.as_ref(), tokens.as_ref()).await;
+        let of_coins = self.coins_ahead.borrow().clone().filter(|ahead| ahead.plan.same_coins_as(plan));
+        let of_tokens = self.tokens_ahead.borrow().clone().filter(|ahead| ahead.plan.same_tokens_as(plan));
+        if sent.is_err() && plan.market.is_some() {
+            let turned_down = |refused: &Cell<u8>| {
+                refused.set(refused.get().saturating_add(1));
+                refused.get()
+            };
+            let often = of_coins.iter().map(|ahead| turned_down(&ahead.refused)).chain(of_tokens.iter().map(|ahead| turned_down(&ahead.refused))).max();
+            if often.is_some_and(|often| often < 2) {
+                return sent;
             }
         }
-        self.build_and_hand(plan, None).await
+        // Used once: what it spends is gone with this payment
+        if of_coins.is_some() {
+            self.coins_ahead.borrow_mut().take_if(|ahead| ahead.plan.same_coins_as(plan));
+        }
+        if of_tokens.is_some() {
+            self.tokens_ahead.borrow_mut().take_if(|ahead| ahead.plan.same_tokens_as(plan));
+        }
+        match sent {
+            Err(_) if plan.market.is_none() => self.build_and_hand(plan, None, None).await,
+            sent => sent,
+        }
+    }
+
+    /// Hands a transaction to the node
+    async fn hand(&self, transaction: &Transaction) -> CommandResult<TransactionId> {
+        self.rpc.submit_transaction(transaction.into(), false).await.map_err(text)
     }
 
     /// Builds, proves and signs a token's transaction and hands it to the node
-    async fn build_and_hand(&self, plan: &TokenPlan, coins: Option<&ProvenCoins>) -> CommandResult<TransactionId> {
+    async fn build_and_hand(&self, plan: &TokenPlan, coins: Option<&ProvenCoins>, tokens: Option<&ProvenTokens>) -> CommandResult<TransactionId> {
         let unsealed = {
             let mut session = self.session.lock().await;
             let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
-            let unsealed = wallet.prepare_token_with(plan, coins).map_err(text)?;
+            let unsealed = wallet.prepare_token_with(plan, coins, tokens).map_err(text)?;
             wallet.reserve_token(plan);
             unsealed
         };
-        let sent = match self.seal(unsealed).await {
-            Ok(transaction) => self.rpc.submit_transaction((&transaction).into(), false).await.map_err(text),
+        let waits = Instant::now();
+        let sealed = self.seal(unsealed).await;
+        self.waited_for_proofs(waits);
+        let sent = match sealed {
+            Ok(transaction) => self.hand(&transaction).await,
             Err(err) => Err(err),
         };
         if sent.is_err()
@@ -2306,6 +2545,11 @@ impl Inner {
         let sent = Instant::now();
         loop {
             if has_landed(&self.session.lock().await.as_ref().ok_or(LOCKED)?.wallet) {
+                if self.sending.get() {
+                    let mut waited = self.waited.get();
+                    waited.blocks = waited.blocks.saturating_add(millis(sent.elapsed()));
+                    self.waited.set(waited);
+                }
                 return Ok(());
             }
             if sent.elapsed() > STEP_PATIENCE {
@@ -2400,7 +2644,7 @@ impl Inner {
     /// Swaps coins for a token (a buy, `amount` in coins) or a token for coins (a sale, `amount`
     /// in tokens), with everything that takes first
     async fn swap(&self, token: Hash, side: &str, amount: &str, least: Option<&str>) -> CommandResult<Traded> {
-        self.sending.set(true);
+        self.sends();
         let swapped = self.swap_now(token, side, amount, least).await;
         self.sending.set(false);
         swapped
@@ -2419,40 +2663,22 @@ impl Inner {
         Ok(Traded { id: id.to_string(), tokens: plan.descriptor.format(trade.tokens), coins: format_amount(trade.coins) })
     }
 
-    /// Proves what a swap takes while its window is read, as `token_prove_ahead` does for a
-    /// payment of a token: the press then only has to send it. With no amount typed yet, what a
-    /// sale out of private dollars takes first: they are made public, and where the private coins
-    /// pay for that, their bundle is the same whatever is sold, so it is proven on the smallest
-    /// such sale. With an amount, the first transaction that takes a proof, the coins a buy brings
-    /// out of the private balance included. As with every proof ahead, nothing is held back for it.
+    /// Proves what a swap takes while its price is read, as `token_prove_ahead` does for a payment
+    /// of a token: the press then only has to send it. That is the first transaction that takes a
+    /// proof, the coins a buy brings out of the private balance included; a swap out of the
+    /// private balance is one transaction, and its proof is all it waits for. Before an amount is
+    /// typed there is nothing to prove: each proof is of how much leaves the private balance.
+    /// As with every proof ahead, nothing is held back for it.
     async fn swap_ahead(&self, token: Hash, side: &str, amount: &str) {
-        if !self.threads || self.sending.get() {
+        if !self.threads || self.sending.get() || amount.trim().is_empty() {
             return;
         }
-        let typed = !amount.trim().is_empty();
-        let intent = match typed {
-            true => self.trade_of(token, side, amount).await.ok(),
-            false if side == "sell" => self.smallest_sale_made_public(token).await,
-            false => None,
-        };
-        let Some(intent) = intent else { return };
+        let Ok(intent) = self.trade_of(token, side, amount).await else { return };
         match self.next_step(&intent, false).await {
-            Ok(TokenStep::Coins(plan)) if typed => self.prove_coins_step_ahead(plan).await,
-            Ok(TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan)) if typed => {
-                self.prove_token_plan_ahead(plan).await;
-            }
-            Ok(TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan)) => self.prove_coins_bundle_ahead(plan).await,
-            Ok(TokenStep::Coins(_)) | Err(_) => {}
+            Ok(TokenStep::Coins(plan)) => self.prove_coins_step_ahead(plan).await,
+            Ok(TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan)) => self.prove_token_plan_ahead(plan).await,
+            Err(_) => {}
         }
-    }
-
-    /// The smallest sale of a token that makes some of it public first: one unit more than the
-    /// public side holds. None where the private side holds none of it to make public.
-    async fn smallest_sale_made_public(&self, token: Hash) -> Option<Intent> {
-        let session = self.session.lock().await;
-        let balance = session.as_ref()?.wallet.token_balances().into_iter().find(|balance| balance.id == token)?;
-        let amount = balance.public_spendable.saturating_add(1);
-        (balance.private_spendable > 0).then_some(Intent::Trade { token, buy: false, amount })
     }
 
     /// Proves the coins a trade waits for out of the private balance, the payment that brings them

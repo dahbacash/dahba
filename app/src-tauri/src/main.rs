@@ -3151,7 +3151,7 @@ impl App {
         let unsealed = {
             let mut session = self.session.lock().await;
             let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
-            let unsealed = wallet.prepare_token_with(plan, coins.as_ref()).map_err(text)?;
+            let unsealed = wallet.prepare_token_with(plan, coins.as_ref(), None).map_err(text)?;
             wallet.reserve_token(plan);
             unsealed
         };
@@ -3275,7 +3275,7 @@ impl App {
         }
         let coins = self.coins_for(&ahead.plan).await;
         let unsealed = match self.session.lock().await.as_ref() {
-            Some(session) => session.wallet.prepare_token_with(&ahead.plan, coins.as_ref()).ok(),
+            Some(session) => session.wallet.prepare_token_with(&ahead.plan, coins.as_ref(), None).ok(),
             None => None,
         };
         let sealed = match unsealed {
@@ -5985,6 +5985,10 @@ mod tests {
     use super::*;
     use std::{collections::HashSet, sync::atomic::AtomicU32};
 
+    /// A node in this process takes most of the files the process may open (`fd_budget`): a second
+    /// one at the same time cannot start. The tests that start one take turns
+    static ONE_NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A computer that went off under a mining with no end goes on with it when it is the computer
     /// that opens the app, and an app somebody opens by hand does not mine, then or later
     #[test]
@@ -6376,6 +6380,7 @@ mod tests {
     /// page would be told something else than the wallet gets.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_the_page_is_told_a_mining_earns_is_what_the_wallet_is_paid() {
+        let _turn = ONE_NODE.lock().await;
         let dir = std::env::temp_dir().join(format!("dahba-earning-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6477,6 +6482,7 @@ mod tests {
     /// Creates proofs, so run it with `--release`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn first_launch_to_private_payment() {
+        let _turn = ONE_NODE.lock().await;
         let dir = std::env::temp_dir().join(format!("dahba-app-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6704,6 +6710,7 @@ mod tests {
     /// spend it: its tree, taken from the node at the block it began at, proves the spend.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wallet_made_new_begins_where_the_chain_is() {
+        let _turn = ONE_NODE.lock().await;
         let dir = std::env::temp_dir().join(format!("dahba-app-test-made-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6962,6 +6969,7 @@ mod tests {
     /// start goes on from what was saved. A typed phrase reads everything, as before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wallet_made_in_the_app_begins_where_the_chain_is() {
+        let _turn = ONE_NODE.lock().await;
         let dir = std::env::temp_dir().join(format!("dahba-app-test-made-here-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7037,6 +7045,7 @@ mod tests {
     /// wallet reads the chain anew, and it goes with the wallet it was of.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_app_opened_again_goes_back_to_what_it_wrote_down() {
+        let _turn = ONE_NODE.lock().await;
         let dir = std::env::temp_dir().join(format!("dahba-app-test-settled-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7116,6 +7125,7 @@ mod tests {
     /// come now are counted as they come, and what it saves is smaller.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wallet_that_kept_every_mined_coin_keeps_so_many_from_now_on() {
+        let _turn = ONE_NODE.lock().await;
         let dir = std::env::temp_dir().join(format!("dahba-app-test-keeps-so-many-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7191,6 +7201,7 @@ mod tests {
     /// block, and reads every block itself again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wallet_far_behind_passes_over_and_counts_its_rewards_behind() {
+        let _turn = ONE_NODE.lock().await;
         let dir = std::env::temp_dir().join(format!("dahba-app-test-far-behind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7306,6 +7317,7 @@ mod tests {
     /// behind it, and ends with what a wallet holds that read every block.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_wallet_that_mined_and_is_far_behind_passes_over_too() {
+        let _turn = ONE_NODE.lock().await;
         let dir = std::env::temp_dir().join(format!("dahba-app-test-mined-far-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7398,6 +7410,7 @@ mod tests {
     /// A payment made while the wallet combines mined coins in the background must land beside it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn payment_beside_background_combining() {
+        let _turn = ONE_NODE.lock().await;
         let dir = std::env::temp_dir().join(format!("dahba-app-test-beside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

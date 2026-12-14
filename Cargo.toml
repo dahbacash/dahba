@@ -78,6 +78,9 @@ members = [
     "signer",
     "app/src-tauri",
 ]
+# Crates of others kept here with a change of ours (see [patch.crates-io]): each is built as the
+# crate it stands in for, and is no part of this workspace
+exclude = ["vendor"]
 
 [workspace.package]
 rust-version = "1.92.0"
@@ -396,6 +399,12 @@ workflow-wasm = { version = "0.18.0" }
 # workflow-wasm = { git = "https://github.com/workflow-rs/workflow-rs.git", branch = "master" }
 # https://github.com/aspectron/nw-sys
 # nw-sys = { path = "../nw-sys" }
+
+# The fields and curves the privacy proofs are computed in, with a multiplication made for
+# browsers: there a proof is several times as slow as in the desktop app, and nearly all of it is
+# this one multiplication. What was changed, why, and how it is checked: vendor/pasta_curves/DAHBA.md
+[patch.crates-io]
+pasta_curves = { path = "vendor/pasta_curves" }
 
 [profile.release]
 lto = "thin"

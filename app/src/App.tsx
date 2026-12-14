@@ -3210,16 +3210,11 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
     setQuoted(key);
   };
 
-  // What a swap takes is proven while the window is read, as a payment's is: the key proofs are
-  // made with is built at once, and a moment after the window opens or turns, what a sale out of
-  // private dollars takes first, which is the same whatever is sold. An app from before this has
-  // no such call.
+  // The key proofs are made with is built by the time the window opens, where the wallet did
+  // not build it when it was unlocked. An app from before this has no such call.
   useEffect(() => {
-    if (stage !== "edit") return;
-    void api.warmUp().catch(() => undefined);
-    const ahead = setTimeout(() => void api.swapAhead({ token: token.id, side, amount: "" }).catch(() => undefined), 150);
-    return () => clearTimeout(ahead);
-  }, [token.id, side, stage]);
+    if (stage === "edit") void api.warmUp().catch(() => undefined);
+  }, [stage]);
 
   // Price the swap a moment after the typing stops
   useEffect(() => {

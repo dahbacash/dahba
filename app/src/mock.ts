@@ -313,6 +313,10 @@ mockIPC(
       case "warm_up":
       case "prove_ahead":
         return null;
+      // How long a private payment's parts took, as a browser's engine counts them: the stand-in
+      // makes no proofs, and says what one would
+      case "took":
+        return { proofs: 1200, blocks: 0, key: 2500, proof: 1900, cores: [25, 26, 60, 61] };
       // `?lost` is a node that holds none of what was sent
       case "waits":
         return query.has("lost") ? [] : (args as { ids: string[] }).ids;

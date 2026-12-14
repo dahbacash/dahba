@@ -77,9 +77,13 @@ const ask = async (pathname: string, body?: unknown) => {
 
 log("files in", dir);
 
-// 1. Dahba: a node alone, the keeper's phrase, a miner that pays the keeper
+// 1. Dahba: a node alone, the keeper's phrase, a miner that pays the keeper. The node checks no
+// proof of work (params.json) and the miner sends a template every tenth of a second as it comes:
+// ten blocks a second, as the network makes, with no work for the computer
+writeFileSync(path.join(dir, "params.json"), JSON.stringify({ skip_proof_of_work: true }));
 start("node", path.join(bin, "dahbad"), [
   "--devnet", "--utxoindex", "--enable-unsynced-mining", "--nodnsseed", "--disable-upnp", "--yes", "--nologfiles", "--ram-scale=0.3",
+  `--override-params-file=${path.join(dir, "params.json")}`,
   "--appdir", path.join(dir, "node"), `--listen=127.0.0.1:${PORTS.p2p}`, `--rpclisten=127.0.0.1:${PORTS.grpc}`, `--rpclisten-borsh=127.0.0.1:${PORTS.borsh}`,
   // The one node signs its blocks as final, with the key every network made for a test has (LOCAL_FIXED_POINT_SECRET):
   // a payout to another chain waits for a block that is signed so, and no node that does not sign ever says one is
@@ -112,6 +116,7 @@ await sleep(4000);
 start("bridge", path.join(bin, "stratum-bridge"), [
   "--config", "bridge.yaml", "--node-mode", "external", "--mine-when-not-synced",
   "--internal-cpu-miner", "--internal-cpu-miner-address", await holder("keeper.phrase", "", "mining-key"), "--internal-cpu-miner-threads", "1",
+  "--internal-cpu-miner-template-poll-ms", "100", "--internal-cpu-miner-skip-pow",
 ]);
 log("the keeper is", keeperAddress, "and the miner pays it");
 
@@ -177,6 +182,9 @@ start("dollars", process.execPath, [path.resolve(import.meta.dirname, "../src/ma
   SOLANA_RPC: solanaRpc, SOLANA_USDC: mint.toBase58(), SOLANA_WS: "",
   BASE_RPC: baseRpc, BASE_WS: `ws://127.0.0.1:${PORTS.anvil}`, BASE_DEPTH: "3",
   REQUEST_DEPTH: "30",
+  // Every wallet of every test asks from this one computer, and a network that stays up is asked
+  // by run after run: the door's ten new addresses an hour for each asker are used up in two
+  NEW_ADDRESSES_AN_HOUR_EACH: "1000",
 });
 const info = await until("the door to know the keeper", async () => {
   const info = await ask("/info");

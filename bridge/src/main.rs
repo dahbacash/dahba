@@ -335,13 +335,15 @@ async fn main() -> Result<(), anyhow::Error> {
                 threads,
                 throttle,
                 template_poll_interval,
+                skip_pow: cli.internal_cpu_miner_skip_pow,
             };
 
             tracing::info!(
-                "[InternalMiner] enabled: threads={}, throttle_ms={:?}, template_poll_ms={}",
+                "[InternalMiner] enabled: threads={}, throttle_ms={:?}, template_poll_ms={}, skip_pow={}",
                 cfg.threads,
                 cli.internal_cpu_miner_throttle_ms,
-                cfg.template_poll_interval.as_millis()
+                cfg.template_poll_interval.as_millis(),
+                cfg.skip_pow
             );
             if let Some(secs) = cli.internal_cpu_miner_block_when_needed_secs {
                 tracing::info!("[InternalMiner] a block when a payment waits, and one every {secs} s otherwise");
