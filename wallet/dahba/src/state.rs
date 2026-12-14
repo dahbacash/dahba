@@ -28,7 +28,7 @@ use std::{
 
 use crate::{
     keys::{HashBasedKey, KeyPath, Keys},
-    tokens::{Moved, Owners, Tokens},
+    tokens::{Moved, Owners, TokenActivity, Tokens},
     tree::{NoteTree, Parents},
 };
 
@@ -51,58 +51,69 @@ pub struct Utxo {
     pub path: KeyPath,
 }
 
-/// The mined coins a wallet only counts: for each, the nullifier that spending it reveals, its
-/// place in the tree and its amount.
-///
-/// Every block pays its miner a coin of its own, ten a second on the whole network, and a wallet
-/// that keeps each as a note with its path keeps some 350 bytes for it and twice that in memory.
-/// A browser holds a few hundred thousand of those and then no more.
-/// So past a number of notes (`Rewards::awake_at_most`, which the app sets) a reward of the
-/// wallet's is no note: it is counted here. It is part of the balance, it leaves the balance
-/// when the chain shows its nullifier, and it cannot be paid from this wallet as it is, which
-/// keeps no path for it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Dormant {
-    pieces: HashMap<[u8; 32], (u64, u64)>,
-    total: u64,
+pub use crate::counted::Dormant;
+
+/// What a counted coin's note is made from again, when the wallet makes it a note it can pay
+/// with (`Wallet::wake_question`): the coinbase transaction and the output that pay it, and
+/// which of the wallet's addresses they pay
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Made {
+    pub transaction_id: Hash,
+    pub output: u32,
+    pub diversifier: [u8; 11],
 }
 
-impl Dormant {
-    pub fn len(&self) -> usize {
-        self.pieces.len()
-    }
+/// The block rewards a wallet has yet to find: those of a long stretch of chain it passed over
+/// (`Wallet::read_rewards_from_book`). The stretch's payments it has, and its tree is the
+/// chain's; the rewards it takes from the node's book from the newest down, while it is open.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owed {
+    /// The stretch: after this block
+    pub low: Hash,
+    /// up to this one
+    pub high: Hash,
+    /// The chunks of the book from this one up are read. `None`: none yet.
+    pub read_from: Option<u64>,
+    /// How many addresses the book has for the stretch, once the node has said, and how many
+    /// of them the wallet has held against its key
+    pub addresses: Option<u64>,
+    pub held: u64,
+    /// The private payments the wallet has applied since `low`, and for every nullifier they
+    /// showed which of them it was: a reward found now that one of them spent is not counted,
+    /// and that payment's line of the history is set right
+    pub payments: Vec<OwedPayment>,
+    pub spent: HashMap<[u8; 32], u32>,
+}
 
-    pub fn is_empty(&self) -> bool {
-        self.pieces.is_empty()
-    }
+/// A private payment the wallet applied while it owed itself rewards ([`Owed`]): what tells its
+/// line of the history, once a reward is found that it spent
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedPayment {
+    pub transaction_id: TransactionId,
+    pub time: u64,
+    pub daa_score: u64,
+    /// What the coin's pool lost to it
+    pub left_pool: i64,
+    /// How many of its notes are the wallet's
+    pub own_notes: u32,
+    /// It has no public output
+    pub plain: bool,
+}
 
-    /// What they are worth together
-    pub fn total(&self) -> u64 {
-        self.total
-    }
-
-    /// What the one with this nullifier is worth, if it is here
-    pub fn value_of(&self, nullifier: &[u8; 32]) -> Option<u64> {
-        self.pieces.get(nullifier).map(|(_, value)| *value)
-    }
-
-    pub fn nullifiers(&self) -> impl Iterator<Item = &[u8; 32]> {
-        self.pieces.keys()
-    }
-
-    fn add(&mut self, nullifier: [u8; 32], position: u64, value: u64) {
-        if self.pieces.insert(nullifier, (position, value)).is_none() {
-            self.total = self.total.saturating_add(value);
+impl Owed {
+    /// How much of the stretch's rewards is found: nothing at 0, all at 1
+    pub fn part(&self) -> f64 {
+        match self.addresses {
+            Some(addresses) if addresses > 0 => (self.held as f64 / addresses as f64).min(1.0),
+            Some(_) => 1.0,
+            None => 0.0,
         }
     }
-
-    /// Takes out the one that was spent, and returns what it was worth
-    fn spend(&mut self, nullifier: &[u8; 32]) -> Option<u64> {
-        let (_, value) = self.pieces.remove(nullifier)?;
-        self.total = self.total.saturating_sub(value);
-        Some(value)
-    }
 }
+
+/// How many counted coins the wallet keeps what makes them notes again for: the ones worth the
+/// most. The others it asks the node's book for, a chunk for each.
+const MADE_KEPT: usize = 50_000;
 
 /// A shielded note this wallet can spend, in plain serializable parts
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -175,10 +186,12 @@ pub enum Kind {
     MovedToPublic,
     Mined,
     Combined,
+    /// A trade in a token's market: tokens for coins, or coins for tokens
+    Swapped,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 9] = [
         Kind::Sent,
         Kind::SentPrivately,
         Kind::Received,
@@ -187,6 +200,7 @@ impl Kind {
         Kind::MovedToPublic,
         Kind::Mined,
         Kind::Combined,
+        Kind::Swapped,
     ];
 
     /// The name the screens ask for it by
@@ -200,6 +214,7 @@ impl Kind {
             Kind::MovedToPublic => "moved_to_public",
             Kind::Mined => "mined",
             Kind::Combined => "combined",
+            Kind::Swapped => "swapped",
         }
     }
 
@@ -218,15 +233,18 @@ impl Kind {
             Kind::MovedToPublic => "Moved to public",
             Kind::Mined => "Mined",
             Kind::Combined => "Combined",
+            Kind::Swapped => "Swapped",
         }
     }
 
-    /// Which way the coins went: "in", "out", or "move" between the wallet's own balances
+    /// Which way the coins went: "in", "out", "move" between the wallet's own balances, or
+    /// "swap" for one thing in and another out
     pub fn direction(self) -> &'static str {
         match self {
             Kind::Received | Kind::ReceivedPrivately | Kind::Mined => "in",
             Kind::Sent | Kind::SentPrivately | Kind::Combined => "out",
             Kind::MovedToPrivate | Kind::MovedToPublic => "move",
+            Kind::Swapped => "swap",
         }
     }
 }
@@ -244,6 +262,12 @@ pub struct Line {
     pub amount: u64,
     /// Whether that is an amount of the private balance
     pub private: bool,
+    /// The token the line is about, where it is about one: `amount` is then of that token, in its
+    /// smallest unit
+    pub token: Option<Hash>,
+    /// For a trade ([`Kind::Swapped`]): how the transaction changed the wallet's coins, in sompi.
+    /// Negative for a buy, which paid coins for the tokens; positive for a sale.
+    pub coins: Option<i64>,
 }
 
 impl Line {
@@ -267,8 +291,35 @@ impl Line {
             _ if public > 0 => (Kind::Received, public, false),
             _ => (Kind::Sent, public, false),
         };
-        Self { transaction_id, time, daa_score, kind, amount: amount.unsigned_abs(), private: is_private }
+        Self { transaction_id, time, daa_score, kind, amount: amount.unsigned_abs(), private: is_private, token: None, coins: None }
     }
+
+    /// What one transaction did with a token. `coins`: how the same transaction changed the
+    /// wallet's coins, where it did. Tokens one way and coins the other is a trade; coins the
+    /// same way are the fee and what sits under a holding, and are not said.
+    fn of_token(line: &TokenActivity, coins: Option<i64>) -> Self {
+        let mut made = Self::new(line.transaction_id, line.time, line.daa_score, line.public, line.private, false, false);
+        made.token = Some(line.token);
+        let net = line.public.saturating_add(line.private);
+        if let Some(coins) = coins.filter(|coins| (net > 0 && *coins < 0) || (net < 0 && *coins > 0)) {
+            made.kind = Kind::Swapped;
+            made.amount = net.unsigned_abs();
+            made.private = false;
+            made.coins = Some(coins);
+        }
+        made
+    }
+}
+
+/// The amounts of a line as they are shown, in whole coins or whole tokens
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    /// What the line is about. For a trade: what came to the wallet.
+    pub amount: String,
+    /// The ticker of the token that is an amount of; `None` for the coin
+    pub asset: Option<String>,
+    /// For a trade: what was paid for it, and the ticker of the token that is of (`None`: the coin)
+    pub paid: Option<(String, Option<String>)>,
 }
 
 impl From<&Activity> for Line {
@@ -352,6 +403,139 @@ pub struct State {
     pub tokens: Added<Tokens>,
     /// The mined coins the wallet only counts (see [`Dormant`]). It came after `tokens`.
     pub dormant: Added<Dormant>,
+    /// The block rewards the wallet has yet to find (see [`Owed`]). It came after `dormant`.
+    pub owed: Added<Option<Owed>>,
+    /// For the counted coins found in a node's book: what makes them notes again (see [`Made`]),
+    /// by nullifier. It came after `owed`.
+    pub made: Added<HashMap<[u8; 32], Made>>,
+}
+
+/// A state as the bytes a wallet saves, with the coins it only counts held beside them and not
+/// in them: what a wallet puts aside to go back to (`crate::earlier`), and what an app writes
+/// down of it. The coins share the memory of the wallet's own (see `crate::counted`), so a
+/// wallet that counts millions keeps its earlier states for little more than they differ by.
+/// Written out ([`Kept::bytes`]), it is the state as any wallet saves it.
+#[derive(Debug)]
+pub struct Kept {
+    /// What is saved ahead of the counted coins, and after them
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    counted: Dormant,
+}
+
+/// The counted coins of a state that has none, as they are saved
+const NONE_COUNTED: [u8; 16] = [0; 16];
+
+impl Kept {
+    pub(crate) fn of(state: &State) -> Option<Self> {
+        /// The fields of a state ahead of `dormant`, in their order
+        #[derive(Serialize)]
+        struct Head<'a> {
+            cursor: &'a Option<Hash>,
+            daa_score: &'a u64,
+            utxos: &'a HashMap<TransactionOutpoint, Utxo>,
+            notes: &'a HashMap<[u8; 32], OwnedNote>,
+            tree: &'a NoteTree,
+            activity: &'a Vec<Activity>,
+            receive_index: &'a u32,
+            partial: &'a bool,
+            paid_receive_index: &'a Option<u32>,
+            private_index: &'a u32,
+            blue_score: &'a u64,
+            hash_based_keys: &'a HashMap<KeyPath, HashBasedKey>,
+            payments: &'a Added<Vec<Payment>>,
+            tokens: &'a Added<Tokens>,
+        }
+        /// And the ones after it
+        #[derive(Serialize)]
+        struct Tail<'a> {
+            owed: &'a Added<Option<Owed>>,
+            made: &'a Added<HashMap<[u8; 32], Made>>,
+        }
+        // Every field by its name: a field added to the state does not compile here until it
+        // is in one of the two
+        let State {
+            cursor,
+            daa_score,
+            utxos,
+            notes,
+            tree,
+            activity,
+            receive_index,
+            partial,
+            paid_receive_index,
+            private_index,
+            blue_score,
+            hash_based_keys,
+            payments,
+            tokens,
+            dormant,
+            owed,
+            made,
+        } = state;
+        let head = Head {
+            cursor,
+            daa_score,
+            utxos,
+            notes,
+            tree,
+            activity,
+            receive_index,
+            partial,
+            paid_receive_index,
+            private_index,
+            blue_score,
+            hash_based_keys,
+            payments,
+            tokens,
+        };
+        Some(Self { head: bincode::serialize(&head).ok()?, tail: bincode::serialize(&Tail { owed, made }).ok()?, counted: dormant.aside() })
+    }
+
+    /// How many bytes it is, written out
+    pub fn len(&self) -> usize {
+        self.head.len() + NONE_COUNTED.len() + self.counted.len() * crate::counted::COIN_BYTES + self.tail.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Writes it out after what `into` holds: the state as a wallet saves it
+    pub fn write(&self, into: &mut Vec<u8>) -> bool {
+        into.reserve(self.len());
+        into.extend_from_slice(&self.head);
+        if bincode::serialize_into(&mut *into, &self.counted).is_err() {
+            return false;
+        }
+        into.extend_from_slice(&self.tail);
+        true
+    }
+
+    /// The state as a wallet saves it
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.write(&mut bytes);
+        bytes
+    }
+
+    /// The state it is
+    pub(crate) fn state(&self) -> Option<State> {
+        use std::io::Read;
+        let saved = self.head.as_slice().chain(NONE_COUNTED.as_slice()).chain(self.tail.as_slice());
+        let mut state: State = bincode::deserialize_from(saved).ok()?;
+        state.dormant.0 = self.counted.aside();
+        Some(state)
+    }
+
+    /// From a state as a wallet saved it. Its counted coins use the memory of `beside`'s
+    /// wherever the two hold the same: what an app wrote down of a wallet is, but for the
+    /// coins found and spent since, what the wallet holds.
+    pub fn read(saved: &[u8], beside: &State) -> Option<Self> {
+        let mut state: State = bincode::deserialize(saved).ok()?;
+        state.dormant.share_with(&beside.dormant);
+        Self::of(&state)
+    }
 }
 
 impl State {
@@ -369,10 +553,61 @@ impl State {
         })
     }
 
-    /// The newest `limit` lines of the history that are of one of `kinds` (of any kind, if none is
-    /// named), and whether the history holds more of them
+    /// The wallet's whole history, newest first: what [`State::lines`] lists, and what the wallet
+    /// did with tokens. A transaction that moved a token is one line, of that token: the coins it
+    /// moved as well are its fee and what sits under a holding, or for a trade the coins of the
+    /// trade, which the line says ([`Line::coins`]).
+    pub fn lines_with_tokens(&self) -> impl Iterator<Item = Line> + '_ {
+        let of_tokens: HashSet<TransactionId> = self.tokens.activity.iter().map(|line| line.transaction_id).collect();
+        // How each of those transactions changed the wallet's coins, where it did
+        let coins: HashMap<TransactionId, i64> = self
+            .payments
+            .iter()
+            .filter(|payment| of_tokens.contains(&payment.transaction_id))
+            .map(|payment| (payment.transaction_id, payment.public.saturating_add(payment.private)))
+            .collect();
+        let mut tokens = self.tokens.activity.iter().rev().peekable();
+        // A reward moves no token
+        let mut others = self.lines().filter(move |line| line.kind == Kind::Mined || !of_tokens.contains(&line.transaction_id)).peekable();
+        std::iter::from_fn(move || {
+            let token_is_newer = match (tokens.peek(), others.peek()) {
+                (Some(token), Some(other)) => token.daa_score >= other.daa_score,
+                (token, _) => token.is_some(),
+            };
+            if token_is_newer {
+                tokens.next().map(|line| Line::of_token(line, coins.get(&line.transaction_id).copied()))
+            } else {
+                others.next()
+            }
+        })
+    }
+
+    /// A line's amounts as text, each with what it is of: a token by the ticker the wallet knows
+    /// it by. A buy came to tokens and paid coins; a sale came to coins and paid tokens.
+    pub fn shown(&self, line: &Line) -> Shown {
+        let Some(id) = line.token else { return Shown { amount: crate::format_amount(line.amount), asset: None, paid: None } };
+        let (ticker, tokens) = match self.tokens.known.get(&id) {
+            Some(descriptor) => (descriptor.ticker.clone(), descriptor.format(line.amount)),
+            // A token the wallet no longer knows anything of: by the start of its id, in its smallest unit
+            None => (id.to_string().chars().take(6).collect(), line.amount.to_string()),
+        };
+        match line.coins {
+            Some(coins) if coins > 0 => {
+                Shown { amount: crate::format_amount(coins.unsigned_abs()), asset: None, paid: Some((tokens, Some(ticker))) }
+            }
+            Some(coins) => Shown { amount: tokens, asset: Some(ticker), paid: Some((crate::format_amount(coins.unsigned_abs()), None)) },
+            None => Shown { amount: tokens, asset: Some(ticker), paid: None },
+        }
+    }
+
+    /// The newest `limit` lines of the whole history that are of one of `kinds` (of any kind, if
+    /// none is named), and whether the history holds more of them
     pub fn history(&self, kinds: &[Kind], limit: usize) -> (Vec<Line>, bool) {
-        let mut wanted = self.lines().filter(|line| kinds.is_empty() || kinds.contains(&line.kind));
+        Self::newest(self.lines_with_tokens(), kinds, limit)
+    }
+
+    fn newest(lines: impl Iterator<Item = Line>, kinds: &[Kind], limit: usize) -> (Vec<Line>, bool) {
+        let mut wanted = lines.filter(|line| kinds.is_empty() || kinds.contains(&line.kind));
         let lines: Vec<Line> = wanted.by_ref().take(limit).collect();
         let more = wanted.next().is_some();
         (lines, more)
@@ -388,11 +623,133 @@ impl State {
         self.history(&kinds, limit)
     }
 
-    /// The newest `limit` payments: the lines that are neither mining rewards nor the wallet's own
-    /// combinings, which a wallet that mines makes without end
+    /// The newest `limit` payments of coins: the lines that are neither mining rewards nor the
+    /// wallet's own combinings, which a wallet that mines makes without end. What a transaction
+    /// did with a token is not in them: a payment of a token is here by the coins it moved.
     pub fn recent_payments(&self, limit: usize) -> Vec<Line> {
         let kinds: Vec<Kind> = Kind::ALL.into_iter().filter(|kind| !matches!(kind, Kind::Mined | Kind::Combined)).collect();
-        self.history(&kinds, limit).0
+        Self::newest(self.lines(), &kinds, limit).0
+    }
+
+    /// Counts the rewards found in a node's book (`crate::book`) for a stretch of chain the
+    /// wallet passes over, before the stretch's payments are applied: one of them that a
+    /// payment of the stretch spends leaves again with that payment. In the tree's order. Each
+    /// is in the history as it is when its block is read.
+    pub(crate) fn count_rewards(&mut self, found: &[crate::book::Found]) {
+        self.count_unspent(found, None);
+    }
+
+    /// Counts rewards found in a node's book for a stretch the wallet passed over before
+    /// ([`Owed`]): the ones no payment it has applied since has spent. Returns whether
+    /// anything changed.
+    pub(crate) fn count_owed(&mut self, found: &[crate::book::Found]) -> bool {
+        let Some(owed) = self.owed.0.take() else { return false };
+        let changed = self.count_unspent(found, Some(&owed));
+        self.owed.0 = Some(owed);
+        if changed {
+            self.order_rewards();
+        }
+        changed
+    }
+
+    /// `spent`: for rewards of a stretch whose payments were applied before, the nullifiers
+    /// those payments showed
+    fn count_unspent(&mut self, found: &[crate::book::Found], spent: Option<&Owed>) -> bool {
+        let (mut changed, mut paid) = (false, false);
+        // Found a second time (the wallet went back to a state of before): in the history already
+        let lines: HashSet<TransactionId> = match spent {
+            Some(_) => self.activity.iter().filter(|line| line.is_coinbase).map(|line| line.transaction_id).collect(),
+            None => HashSet::new(),
+        };
+        for found in found {
+            if self.notes.contains_key(&found.nullifier) || self.dormant.value_of(&found.nullifier).is_some() {
+                continue;
+            }
+            let spent_by = spent.and_then(|owed| owed.payments.get(*owed.spent.get(&found.nullifier)? as usize));
+            if let Some(payment) = spent_by {
+                // The first time it is found: a line that says it was mined is yet to come
+                if !lines.contains(&found.transaction_id) {
+                    self.spent_before(payment, found.value);
+                    paid = true;
+                }
+            } else {
+                changed = true;
+                self.dormant.add(found.nullifier, found.position, found.value);
+                let made = Made { transaction_id: found.transaction_id, output: found.output, diversifier: found.diversifier };
+                self.made.insert(found.nullifier, made);
+            }
+            if lines.contains(&found.transaction_id) {
+                continue;
+            }
+            changed = true;
+            let private = i64::try_from(found.value).unwrap_or(i64::MAX);
+            match self.activity.last_mut().filter(|line| line.is_coinbase && line.transaction_id == found.transaction_id) {
+                // A coinbase transaction that pays the wallet twice is one line
+                Some(line) => line.private = line.private.saturating_add(private),
+                None => self.activity.push(Activity {
+                    transaction_id: found.transaction_id,
+                    time: found.time,
+                    daa_score: found.daa_score,
+                    is_coinbase: true,
+                    public: 0,
+                    private,
+                }),
+            }
+        }
+        if changed {
+            self.keep_made();
+        }
+        if paid {
+            self.trim_history(true);
+        }
+        changed
+    }
+
+    /// Sets right the line of a payment that the wallet applied before it knew a coin the
+    /// payment spent, a reward of its own found since: the payment took that much more from the
+    /// private balance than the line says. A payment that left the wallet nothing it knew then
+    /// has no line yet.
+    fn spent_before(&mut self, payment: &OwedPayment, value: u64) {
+        let at = match self.payments.iter().rposition(|line| line.transaction_id == payment.transaction_id) {
+            Some(at) => at,
+            None => {
+                // In the chain's order, after the lines of its block that are there
+                let at = self.payments.partition_point(|line| line.daa_score <= payment.daa_score);
+                let OwedPayment { transaction_id, time, daa_score, .. } = *payment;
+                self.payments.insert(at, Payment { transaction_id, time, daa_score, public: 0, private: 0, combining: false });
+                at
+            }
+        };
+        let line = &mut self.payments[at];
+        line.private = line.private.saturating_sub_unsigned(value);
+        // As `apply_transaction` tells a combining
+        let fee_only = payment.left_pool > 0 && payment.left_pool == line.private.saturating_neg();
+        line.combining = line.public == 0 && line.private < 0 && fee_only && payment.own_notes == 1 && payment.plain;
+        if line.public == 0 && line.private == 0 {
+            self.payments.remove(at);
+        }
+    }
+
+    /// Keeps what makes counted coins notes again for the coins that are still counted, and of
+    /// those for the ones worth the most
+    pub(crate) fn keep_made(&mut self) {
+        let dormant = &self.dormant;
+        self.made.retain(|nullifier, _| dormant.value_of(nullifier).is_some());
+        if self.made.len() > MADE_KEPT {
+            let mut worth: Vec<(u64, [u8; 32])> = self.made.keys().map(|nullifier| (dormant.value_of(nullifier).unwrap_or(0), *nullifier)).collect();
+            worth.sort_unstable_by(|a, b| b.cmp(a));
+            for (_, nullifier) in worth.into_iter().skip(MADE_KEPT) {
+                self.made.remove(&nullifier);
+            }
+        }
+    }
+
+    /// Puts the rewards of the history in the chain's order, after a stretch whose rewards
+    /// came from the book ahead of its blocks, and drops the oldest past what is kept
+    pub(crate) fn order_rewards(&mut self) {
+        // The sort keeps lines of one block in their order
+        self.activity.sort_by_key(|line| line.daa_score);
+        self.trim_history(false);
     }
 
     /// Turns the notes past the `most` that are worth the most into coins the wallet only counts
@@ -493,6 +850,9 @@ pub(crate) struct Rewards {
     /// The nullifiers of the private payments that were applied with these rewards, where the
     /// wallet asked for them (`Wallet::keep_spends`)
     pub(crate) spent: Option<Mutex<Vec<[u8; 32]>>>,
+    /// The private payments that were applied with these rewards, each with the nullifiers it
+    /// showed, where the wallet owes itself rewards ([`Owed`])
+    pub(crate) owed: Option<Mutex<Vec<(OwedPayment, Vec<[u8; 32]>)>>>,
 }
 
 /// A private payment as the wallet reads it: what it spends, the leaves it adds to the tree, and
@@ -861,6 +1221,8 @@ impl State {
         self.tokens.record(moved, transaction_id, time, daa_score);
         // What the coin's pool lost to this transaction: the fee of one that is private on both sides
         let mut left_pool = None;
+        // The nullifiers it shows, for a wallet that owes itself rewards
+        let mut shown = None;
         // How many of its notes are the wallet's
         let mut own_notes = 0usize;
         let read = match (ahead, coin_bundle) {
@@ -873,6 +1235,7 @@ impl State {
             if let Some(spent) = &rewards.spent {
                 spent.lock().expect("nothing fails with it held").extend(paid.nullifiers.iter().copied());
             }
+            shown = rewards.owed.is_some().then(|| paid.nullifiers.clone());
             for nullifier in &paid.nullifiers {
                 if let Some(note) = self.notes.remove(nullifier) {
                     self.tree.forget(note.position);
@@ -903,6 +1266,11 @@ impl State {
             }
         }
 
+        if let (Some(owed), Some(shown), Some(left_pool)) = (&rewards.owed, shown, left_pool) {
+            let plain = transaction.outputs.is_empty();
+            let payment = OwedPayment { transaction_id, time, daa_score, left_pool, own_notes: own_notes as u32, plain };
+            owed.lock().expect("nothing fails with it held").push((payment, shown));
+        }
         if is_coinbase && (public != 0 || private != 0) {
             self.activity.push(Activity { transaction_id, time, daa_score, is_coinbase, public, private });
         } else if public != 0 || private != 0 {
@@ -1156,6 +1524,32 @@ mod tests {
         assert_eq!(*back.dormant, *counting.dormant);
         // 48 bytes for one, where a note with its path is some 350
         assert_eq!(bincode::serialize(&*counting.dormant).unwrap().len() / 26, 48);
+        // Put aside, its counted coins are held beside its bytes and not in them. Written out
+        // it is the state as it is saved, byte for byte, and read again it is the same state.
+        let mut full = counting.clone();
+        let counted = *full.dormant.nullifiers().next().unwrap();
+        full.owed.0 = Some(Owed { low: Hash::from_u64_word(1), high: Hash::from_u64_word(2), held: 3, ..Default::default() });
+        full.made.insert(counted, Made { transaction_id: Hash::from_u64_word(9), output: 1, diversifier: [4; 11] });
+        full.payments.push(Payment { transaction_id: Hash::from_u64_word(8), time: 1, daa_score: 2, public: 3, private: -4, combining: false });
+        let (kept, saved) = (Kept::of(&full).unwrap(), bincode::serialize(&full).unwrap());
+        assert_eq!((kept.len(), kept.bytes()), (saved.len(), saved.clone()));
+        let same = |state: &State| {
+            (state.cursor, state.blue_score, state.notes.len(), state.activity.len(), state.payments.0.clone(), state.owed.0.clone(), state.made.0.clone())
+                == (full.cursor, full.blue_score, full.notes.len(), full.activity.len(), full.payments.0.clone(), full.owed.0.clone(), full.made.0.clone())
+                && state.tree == full.tree
+                && *state.dormant == *full.dormant
+        };
+        assert!(same(&kept.state().unwrap()));
+        // What the wallet does with its coins after leaves what was put aside as it was
+        let mut later = full.clone();
+        assert_eq!(later.dormant.spend(&counted), Some(500_000_000));
+        later.dormant.add([9; 32], 1_000_000, 7);
+        assert!(same(&kept.state().unwrap()) && kept.bytes() == saved);
+        // Read back from what an app wrote down, beside the wallet as it is by then
+        let read = Kept::read(&saved, &later).unwrap();
+        assert!(same(&read.state().unwrap()) && read.len() == saved.len());
+        assert_eq!(bincode::deserialize::<State>(&read.bytes()).unwrap().dormant.0, full.dormant.0);
+        assert!(Kept::read(&saved[..40], &later).is_none());
         // What a wallet of before saved has none, and is read as ever
         let before = &bincode::serialize(&every).unwrap();
         let before: State = bincode::deserialize(&before[..before.len() - 16]).unwrap();
@@ -1316,6 +1710,58 @@ mod tests {
         for kind in Kind::ALL {
             assert_eq!(Kind::named(kind.name()), Some(kind));
         }
+    }
+
+    #[test]
+    fn what_was_done_with_a_token_is_a_line_of_the_token() {
+        let token = Hash::from_u64_word(77);
+        let of_token = |daa_score: u64, public: i64, private: i64| crate::tokens::TokenActivity {
+            transaction_id: Hash::from_u64_word(daa_score),
+            time: daa_score * 100,
+            daa_score,
+            token,
+            public,
+            private,
+            launch: false,
+        };
+        let mut state = mined(30, |block| match block {
+            // A payment of coins, the coins a payment of the token took with it, the coins a buy
+            // paid and the coins a sale brought
+            4 => Some(payment(block, -1010, 0, false)),
+            8 => Some(payment(block, -1_0002, 0, false)),
+            12 => Some(payment(block, -5_000_030, 0, false)),
+            16 => Some(payment(block, 2_499_970, 0, false)),
+            _ => None,
+        });
+        // A deposit that came with no coins of the wallet's, a payment, a buy, a sale, a move
+        state.tokens.activity = vec![of_token(6, 300, 0), of_token(8, -150, 0), of_token(12, 40, 0), of_token(16, -20, 0), of_token(20, -70, 70)];
+        let said: Vec<_> = state
+            .lines_with_tokens()
+            .filter(|line| line.kind != Kind::Mined)
+            .map(|line| (line.daa_score, line.kind, line.amount, line.token.is_some(), line.coins))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (20, Kind::MovedToPrivate, 70, true, None),
+                (16, Kind::Swapped, 20, true, Some(2_499_970)),
+                (12, Kind::Swapped, 40, true, Some(-5_000_030)),
+                // The coins that went with it are not a line of their own
+                (8, Kind::Sent, 150, true, None),
+                (6, Kind::Received, 300, true, None),
+                (4, Kind::Sent, 1010, false, None),
+            ]
+        );
+        // Newest first among the rewards too, and asked for by kind
+        let scores: Vec<u64> = state.lines_with_tokens().map(|line| line.daa_score).collect();
+        assert!(scores.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert_eq!(scores.len(), 30 + 6);
+        let (swaps, more) = state.history_named(&["swapped".to_string()], 1);
+        assert_eq!((swaps[0].daa_score, more), (16, true));
+        assert_eq!(state.history(&[Kind::Sent], 50).0.len(), 2);
+        // The payments the screens see a landing in are the ones of coins, as they were
+        let recent: Vec<_> = state.recent_payments(200).iter().map(|line| (line.daa_score, line.token)).collect();
+        assert_eq!(recent, [(16, None), (12, None), (8, None), (4, None)]);
     }
 
     #[test]

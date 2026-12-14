@@ -617,7 +617,12 @@ from!(item: RpcResult<&kaspa_rpc_core::GetWalletChainResponse>, protowire::GetWa
     Self { removed: item.removed, blocks: item.blocks.clone(), block_count: item.block_count, error: None }
 });
 from!(item: &kaspa_rpc_core::GetWalletSkipRequest, protowire::GetWalletSkipRequestMessage, {
-    Self { start_hash: item.start_hash.to_string(), min_confirmation_count: item.min_confirmation_count, short: item.short }
+    Self {
+        start_hash: item.start_hash.to_string(),
+        min_confirmation_count: item.min_confirmation_count,
+        short: item.short,
+        book: item.book.clone(),
+    }
 });
 from!(item: RpcResult<&kaspa_rpc_core::GetWalletSkipResponse>, protowire::GetWalletSkipResponseMessage, {
     Self { removed: item.removed, skip: item.skip.clone(), error: None }
@@ -1220,7 +1225,12 @@ try_from!(item: &protowire::GetWalletChainResponseMessage, RpcResult<kaspa_rpc_c
     Self { removed: item.removed, blocks: item.blocks.clone(), block_count: item.block_count }
 });
 try_from!(item: &protowire::GetWalletSkipRequestMessage, kaspa_rpc_core::GetWalletSkipRequest, {
-    Self { start_hash: RpcHash::from_str(&item.start_hash)?, min_confirmation_count: item.min_confirmation_count, short: item.short }
+    Self {
+        start_hash: RpcHash::from_str(&item.start_hash)?,
+        min_confirmation_count: item.min_confirmation_count,
+        short: item.short,
+        book: item.book.clone(),
+    }
 });
 try_from!(item: &protowire::GetWalletSkipResponseMessage, RpcResult<kaspa_rpc_core::GetWalletSkipResponse>, {
     Self { removed: item.removed, skip: item.skip.clone() }

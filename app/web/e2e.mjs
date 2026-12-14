@@ -172,6 +172,10 @@ async function balances({ page }) {
 
 // On a computer that is busy with other work the miner finds its blocks slowly: E2E_PATIENCE=3 waits three times as long
 const PATIENCE = Number(process.env.E2E_PATIENCE ?? 1) || 1;
+// E2E_NO_PLACES=1: a node that keeps no places. A seed phrase typed in anew then has nothing to
+// read on from: it passes over the whole chain for its payments and takes the coins it mined
+// from the node's book of block rewards, which is what a phrase does that no wallet left a place for.
+const KEEPS_PLACES = !process.env.E2E_NO_PLACES;
 
 async function until(what, check, timeout = 180_000) {
   const begun = Date.now();
@@ -192,10 +196,11 @@ async function addresses(who) {
   const { page } = who;
   await place(who, "Home");
   await button(page, "Receive").click();
-  const kinds = page.locator(".dialog .segments button");
-  await kinds.nth(0).click();
+  // One address at a time: the public one, and at the Private switch the private one
+  const privately = page.locator(".dialog .private-line:not(.spare) .switch");
+  await privately.setChecked(false);
   const publicAddress = (await page.locator(".dialog .address").textContent()).trim();
-  await kinds.nth(1).click();
+  await privately.setChecked(true);
   const privateAddress = (await page.locator(".dialog .address").textContent()).trim();
   await page.locator(".dialog .close").click();
   return { publicAddress, privateAddress };
@@ -212,24 +217,29 @@ async function miningKey(who) {
 }
 
 /** Fills in the Send or the Move window and presses its button. Returns the seconds until it said it was done. */
-async function pay(who, { to, from, amount }) {
+async function pay(who, { to, from, amount, both = false }) {
   const { page } = who;
   await place(who, "Home");
   await button(page, to ? "Send" : "Move").click();
   const dialog = page.locator(".dialog");
   if (to) await dialog.getByPlaceholder("Address").fill(to);
   await dialog.getByPlaceholder("0").fill(String(amount));
-  // Send: the "From" pair. Move: the pair of directions, which starts with public to private.
-  await dialog.locator(".segments button").nth(from === "public" ? 0 : 1).click();
+  // Send: the Private switch. Move: the pair of directions, which starts with public to private.
+  if (to) await dialog.locator(".privacy .switch").setChecked(from === "private");
+  else await dialog.locator(".segments button").nth(from === "public" ? 0 : 1).click();
   // The window prices itself; the fee line fills in
   await until("a price for the payment", async () => (await dialog.locator(".lines .row").first().locator("span").nth(1).textContent()).trim() !== "", 30_000);
+  // `both`: more than the balance it leaves from holds, so the other one sends the rest over first
+  if (both) await until("the payment to say it is two transactions", async () => (await dialog.locator("form .note").textContent()).trim() === "2 transactions", 30_000);
   // E2E_READS=<milliseconds>: the form stands that long before the press, as it does under a
   // person who reads it. The payment is proven meanwhile, and the press then only sends it.
   const reads = Number(process.env.E2E_READS ?? 0) || 0;
   if (reads) await page.waitForTimeout(reads);
   const begun = Date.now();
   await dialog.locator("form .btn.primary").click();
-  await button(page, "Done").waitFor({ timeout: 900_000 });
+  // The window says "Sending" or "Moving" from the press, while the payment is made behind it:
+  // what it says next is the node having it, or the form back with why not
+  await page.locator(".dialog .done h1", { hasNotText: /^(Sending|Moving)$/ }).waitFor({ timeout: 900_000 });
   log(`  ${to ? "sent" : "moved"} ${amount} from ${from}: with the node ${((Date.now() - begun) / 1000).toFixed(1)}s after the press${reads ? `, the form read for ${reads / 1000}s first` : ""}`);
   // The node has it: the window says "On its way" until a block has it, then Sent or Moved
   await page.locator(".dialog h1", { hasText: to ? "Sent" : "Moved" }).waitFor({ timeout: 120_000 });
@@ -273,14 +283,16 @@ try {
   start("node", path.join(bin, "dahbad"), [
     "--devnet", "--utxoindex", "--enable-unsynced-mining", "--nodnsseed", "--disable-upnp", "--yes", "--nologfiles", "--ram-scale=0.3",
     "--appdir", path.join(dir, "node"), `--listen=127.0.0.1:${PORTS.p2p}`, `--rpclisten=127.0.0.1:${PORTS.grpc}`, `--rpclisten-borsh=127.0.0.1:${PORTS.borsh}`,
-    "--walletplaces",
+    // The node's log says what wallets ask of its book of block rewards
+    "--loglevel=info,kaspa_consensus::consensus::wallet_tree=debug",
+    ...(KEEPS_PLACES ? ["--walletplaces"] : []),
   ]);
   await sleep(5000);
   // Beside the node, as on the servers: the program that leaves the chain's places, which the
   // wallets made after the first blocks begin at (Carol's and Bob's). Without it they pass over
   // the chain of before, which is what the extension's test runs.
   const places = path.join(dir, "node", "dahba-devnet", "wallet-places", "chain");
-  const placer = path.join(bin, "dahba-placer");
+  const placer = KEEPS_PLACES ? path.join(bin, "dahba-placer") : "";
   // PLACER_STALE: a node with no peers does not call itself level with its network, and this one is alone
   if (existsSync(placer)) start("placer", "env", [`PLACER_NODE=${NODE}`, "PLACER_NETWORK=devnet", `PLACER_DIR=${places}`, "PLACER_STALE=1", placer]);
 
@@ -377,6 +389,49 @@ try {
   // coin each, were it switched on)
   if (!(spent >= 150 && spent < (single ? 151 : 160))) throw new Error(`alice had ${before.total}, has ${after.total}`);
   log("alice", after);
+
+  // A payment for more than the balance it leaves from holds: the wallet shows one balance, and
+  // the other side sends over what is missing first. Publicly, with private coins helping ...
+  const bobHad = await balances(bob);
+  const openly = Math.floor(after.public.spendable) + 20;
+  if (!(after.private.spendable > 25)) throw new Error(`alice's private balance is too small to help: ${after.private.spendable}`);
+  times.bothPublic = await pay(alice, { to: bobAt.publicAddress, from: "public", amount: openly, both: true });
+  await until("bob's payment out of both balances", async () => (await balances(bob)).public.all === bobHad.public.all + openly);
+  log(`sent ${openly} publicly out of both balances in ${times.bothPublic.toFixed(1)}s`);
+  await until("alice's change", async () => {
+    const now = await balances(alice);
+    return now.private.all === now.private.spendable && now.public.all === now.public.spendable && now.public.all > 0.5;
+  });
+  const emptied = await balances(alice);
+  // (Where her wallet combines its pieces by itself it pays for that too, about half a coin each time)
+  const combining = single ? 0 : 5;
+  const cost = after.total - emptied.total - openly;
+  if (!(cost > 0 && cost < 1 + combining)) throw new Error(`alice had ${after.total}, sent ${openly}, has ${emptied.total}`);
+  log("alice, after the payment out of both balances", emptied);
+  // ... and privately, the other way around: Bob's private balance holds 50 of the 60 he sends,
+  // and his public coins bring the rest
+  const aliceAt = await addresses(alice);
+  const bobHas = await balances(bob);
+  if (!(bobHas.private.spendable === 50 && bobHas.public.spendable > 20)) throw new Error(`bob before his payment: ${JSON.stringify(bobHas)}`);
+  times.bothPrivate = await pay(bob, { to: aliceAt.privateAddress, from: "private", amount: 60, both: true });
+  // The 60 come whole. Alice's wallet may combine its pieces meanwhile, which takes its fee off what she has.
+  await until("alice's private payment out of both of bob's balances", async () => {
+    const came = (await balances(alice)).private.all - emptied.private.all;
+    return came < 60 + 1e-4 && came > 60 - 1e-4 - combining;
+  }).catch(async (error) => {
+    // What each of them holds when it did not come, to the last digit
+    log("alice has", await balances(alice), "bob has", await balances(bob));
+    throw error;
+  });
+  log(`sent 60 privately out of both balances in ${times.bothPrivate.toFixed(1)}s`);
+  await until("bob's change", async () => {
+    const now = await balances(bob);
+    return now.private.all === now.private.spendable && now.public.all === now.public.spendable;
+  });
+  const bobLeft = await balances(bob);
+  const bobPaid = bobHas.total - bobLeft.total - 60;
+  if (!(bobPaid > 0 && bobPaid < 1 && bobLeft.private.all < 2)) throw new Error(`bob had ${JSON.stringify(bobHas)}, sent 60, has ${JSON.stringify(bobLeft)}`);
+  log("bob, after his payment out of both balances", bobLeft);
   await place(alice, "Transactions");
   await shot(alice, "5-transactions");
   await place(alice, "Settings");
@@ -389,8 +444,43 @@ try {
   await restore(again, phrase);
   await until("the restored wallet to read the chain", async () => (await balances(again)).total === (await balances(alice)).total && (await again.page.locator(".status").textContent()).trim() !== "Syncing", 600_000);
   times.restore = (Date.now() - restoreBegun) / 1000;
+  // The coins she mined are ready to pay with there too: the node gave the tree around each
+  await until("the restored wallet's mined coins to be ready to pay with", async () => (await balances(again)).private.spendable === (await balances(alice)).private.spendable, 120_000);
+  times.restoreReady = (Date.now() - restoreBegun) / 1000;
+  times.places = KEEPS_PLACES;
+  // With no place to read on from, the coins came out of the node's book: their addresses, and
+  // the tree around each. Reading every block would have found them too, and takes hours on a long chain.
+  // The coins came out of the node's book: their addresses, and the tree around each. Reading
+  // every block would have found them too, and takes hours on a long chain. (The chain here is
+  // too short for the wallet to look for a place.)
+  const said = (what) => readFileSync(path.join(dir, "node.log"), "utf8").split(`Block rewards for wallets: ${what}`).length - 1;
+  times.book = { addresses: said("asked for addresses"), lines: said("asked for lines"), nodes: said("asked for nodes"), notTold: said("not told") };
+  if (!times.book.addresses || !times.book.nodes) throw new Error(`the restored wallet did not take its mined coins from the node's book: ${JSON.stringify(times.book)}`);
   // How long the chain it read was: the node says how many blocks it took in, a few to a line
   times.blocks = [...readFileSync(path.join(dir, "node.log"), "utf8").matchAll(/Accepted (\d+) blocks?/g)].reduce((sum, [, count]) => sum + Number(count), 0);
+  // E2E_RESTORES=<n>: the phrase is restored that many more times, each in a browser of its own,
+  // and what its screen showed when is printed. A look at where a slow restore spends its time.
+  for (let k = 0; k < (Number(process.env.E2E_RESTORES ?? 0) || 0); k++) {
+    const one = await person(browser, `alice-restored-${k}`, DESKTOP);
+    const want = await balances(alice);
+    const begun = Date.now();
+    const since = () => (Date.now() - begun) / 1000;
+    await restore(one, phrase);
+    const home = since();
+    const seen = [];
+    let [last, done] = ["", null];
+    while (since() < 40) {
+      const now = await balances(one);
+      const status = (await one.page.locator(".status").textContent()).trim();
+      const line = `${status} | total ${now.total === want.total ? "there" : now.total} | to pay with ${now.private.spendable === want.private.spendable ? "there" : now.private.spendable}`;
+      if (line !== last) seen.push(`${since().toFixed(2)}s ${(last = line)}`);
+      if (now.total === want.total && now.private.spendable === want.private.spendable && status !== "Syncing") done ??= since();
+      if (done !== null && since() - done > 1.5) break;
+      await sleep(100);
+    }
+    log(`restore ${k}: Home after ${home.toFixed(2)}s, all there after ${done === null ? "more than 40" : done.toFixed(2)}s`, seen);
+    await one.context.close();
+  }
   await shot(again, "7-restored");
   const restored = await balances(again);
   log("restored", restored, `in ${times.restore.toFixed(1)}s`);
@@ -438,6 +528,63 @@ try {
   await button(again.page, "Unlock").click();
   await button(again.page, "Send").waitFor({ timeout: 60_000 });
   log("a forgotten password: the seed phrase under a new one brought the coins back");
+
+  // Two tabs of one wallet: one engine runs, in the tab that is looked at (web/tabs.ts)
+  {
+    const { page: first, context } = again;
+    const tabSays = (page) => page.evaluate(() => document.documentElement.dataset.tab).catch(() => "");
+    const elsewhere = (page) => page.getByText("Dahba is open in another tab").waitFor({ timeout: 60_000 });
+    const runs = async (page, timeout = 60_000) => {
+      await until("the tab to run the wallet", async () => (await tabSays(page)) === "here", timeout);
+      await button(page, "Send").waitFor({ timeout: 60_000 });
+    };
+    const engines = () => [first, second].filter((page) => page.workers().some((worker) => /\/worker-/.test(worker.url()))).length;
+    const before = await balances(again);
+    const second = await context.newPage();
+    second.on("console", (message) => message.type() === "error" && again.errors.push(`second tab: ${message.text()}`));
+    second.on("pageerror", (error) => again.errors.push(`second tab: ${error}`));
+    await second.goto(first.url());
+    // The second tab has the wallet, open, with no password asked; the first says where it is
+    await runs(second);
+    await elsewhere(first);
+    await until("the second tab to show the same balances", async () => (await balances({ page: second })).total === before.total);
+    await until("the first tab's engine to have stopped", async () => engines() === 1, 30_000);
+    await shot(again, "7d-open-in-another-tab");
+    // "Use here" brings it back
+    await button(first, "Use here").click();
+    await runs(first);
+    await elsewhere(second);
+    await until("the first tab to show the balances again", async () => (await balances(again)).private.spendable === before.private.spendable && (await first.locator(".status").textContent()).trim() !== "Syncing");
+    // A payment under way is finished before the wallet moves: it is sent from the first tab,
+    // and the second is come back to before the first has said it is done
+    await button(first, "Send").click();
+    const dialog = first.locator(".dialog");
+    await dialog.getByPlaceholder("Address").fill(bobAt.privateAddress);
+    await dialog.getByPlaceholder("0").fill("5");
+    await dialog.locator(".privacy .switch").setChecked(true);
+    await until("a price for the payment", async () => (await dialog.locator(".lines .row").first().locator("span").nth(1).textContent()).trim() !== "", 30_000);
+    const bobHad = (await balances(bob)).private.all;
+    await dialog.locator("form .btn.primary").click();
+    await button(second, "Use here").click();
+    await runs(second, 900_000);
+    await elsewhere(first);
+    await until("the payment made in the first tab to arrive", async () => (await balances(bob)).private.all === bobHad + 5);
+    await until("the second tab to show what is left", async () => (await balances({ page: second })).total < before.total - 5 + 0.001 && (await balances({ page: second })).total > before.total - 6);
+    await until("one engine", async () => engines() === 1, 30_000);
+    // A tab opened behind the one in front (a link opened in the background) leaves it alone
+    const behind = await context.newPage();
+    await behind.addInitScript(() => Object.defineProperty(Document.prototype, "visibilityState", { get: () => "hidden" }));
+    await behind.goto(first.url());
+    await elsewhere(behind);
+    await sleep(1500);
+    if ((await tabSays(second)) !== "here") throw new Error("a tab opened behind took the wallet from the one in front");
+    await behind.close();
+    // The tab that has it is closed: the other takes it when it is come back to, and it is open
+    await second.close();
+    await first.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await runs(first);
+    log("two tabs: one engine at a time, the wallet goes to the tab that is looked at, a payment under way is finished first");
+  }
 
   // A host that sends none of the page's headers, which is also what a browser that will not
   // isolate a page amounts to (an app's built-in one, on some phones): the page runs on one core,

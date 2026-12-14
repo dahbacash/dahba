@@ -1,0 +1,35 @@
+[package]
+name = "dahba-reader"
+description = "Reads the markets of launched tokens off the chain for those without a wallet: the tokens, their trades, the bars of their charts, pushed as they change"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors = ["Dahba developers"]
+include.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "dahba-reader"
+path = "src/main.rs"
+
+[dependencies]
+bincode.workspace = true
+dahba-wallet.workspace = true
+http-body-util.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util.workspace = true
+kaspa-consensus-core.workspace = true
+kaspa-hashes.workspace = true
+kaspa-rpc-core.workspace = true
+kaspa-txscript.workspace = true
+kaspa-wrpc-client.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+
+[lints]
+workspace = true

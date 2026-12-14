@@ -12,6 +12,8 @@ NODE="${DAHBA_NODE:-wss://node.dahba.cash}"
 TEST_NODE="${DAHBA_TEST_NODE:-wss://testnet-node.dahba.cash}"
 # The desk dollars come in and go out at, as src/desks.ts names it
 DESK="https://dex.dahba.cash"
+# Where it reports to while "Share diagnostics" is on, as src/desks.ts names it
+DIAGNOSTICS="https://diagnostics.dahba.cash"
 OUT="$(mkdir -p "${1:-../target/downloads}" && cd "${1:-../target/downloads}" && pwd)"
 for engine in web/pkg web/pkg-threads; do
     if [ ! -f "$engine/dahba_web_wallet_bg.wasm" ]; then
@@ -22,8 +24,8 @@ done
 VITE_DAHBA_NETWORK=mainnet VITE_DAHBA_NODE="$NODE" VITE_DAHBA_TEST_NODE="$TEST_NODE" pnpm ext:build
 VERSION="$(node -p 'require("./dist-ext/manifest.json").version')"
 # What went into the file is what was asked for
-if ! grep -q "connect-src 'self' $NODE $TEST_NODE $DESK;" dist-ext/manifest.json; then
-    echo "the built manifest does not name $NODE, $TEST_NODE and $DESK" >&2
+if ! grep -q "connect-src 'self' $NODE $TEST_NODE $DESK $DIAGNOSTICS;" dist-ext/manifest.json; then
+    echo "the built manifest does not name $NODE, $TEST_NODE, $DESK and $DIAGNOSTICS" >&2
     exit 1
 fi
 # Nothing of the computer it was built on is in it

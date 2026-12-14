@@ -33,6 +33,11 @@ pub type WalletTreeAddition = (Hash, u64, bool, Vec<TreeNode>);
 ///   block (number zero, an empty tree).
 /// - Which of them hold something a wallet may read.
 ///
+/// - Where a wallet asked for them (`kaspa_consensus_core::wallet_book`): the block rewards of
+///   each chain block that pays any, by its number, up to a block of their own
+///   ([`Self::rewards_tip`]). A node brought up to date has the tree of blocks whose rewards
+///   it has yet to read; they follow behind until they are level.
+///
 /// It follows the chain when it is asked to (`Consensus::get_wallet_skip`): one writer at a time,
 /// under [`Self::lock`], and each step in one write, so that what is read is always the tree of
 /// one chain. Nothing of consensus reads it.
@@ -40,6 +45,9 @@ pub type WalletTreeAddition = (Hash, u64, bool, Vec<TreeNode>);
 pub struct DbWalletTreeStore {
     db: Arc<DB>,
     lock: Arc<Mutex<()>>,
+    /// How many addresses a whole chunk of the book of rewards names, for the chunks counted
+    /// since the node was started
+    counted: Arc<Mutex<std::collections::HashMap<u64, u32>>>,
 }
 
 fn node_key(level: u8, index: u64) -> Vec<u8> {
@@ -67,6 +75,10 @@ fn hash_key(hash: Hash) -> Vec<u8> {
 
 fn tip_key() -> Vec<u8> {
     vec![DatabaseStorePrefixes::WalletTreeTip as u8]
+}
+
+fn rewards_tip_key() -> Vec<u8> {
+    vec![DatabaseStorePrefixes::WalletTreeRewardsTip as u8]
 }
 
 fn block_bytes(block: &WalletTreeBlock) -> Vec<u8> {
@@ -100,7 +112,50 @@ fn decode(node: &TreeNode) -> StoreResult<MerkleHashOrchard> {
 
 impl DbWalletTreeStore {
     pub fn new(db: Arc<DB>) -> Self {
-        Self { db, lock: Default::default() }
+        Self { db, lock: Default::default(), counted: Default::default() }
+    }
+
+    /// How many addresses the chunk of the book names, if it was counted
+    pub fn counted(&self, chunk: u64) -> Option<u32> {
+        self.counted.lock().get(&chunk).copied()
+    }
+
+    pub fn count(&self, chunk: u64, addresses: u32) {
+        self.counted.lock().insert(chunk, addresses);
+    }
+
+    /// Forgets the counts of the chunks that hold a block numbered `number` or more
+    fn count_again_from(&self, number: u64) {
+        self.counted.lock().retain(|chunk, _| chunk.saturating_add(1).saturating_mul(kaspa_consensus_core::wallet_book::CHUNK) <= number);
+    }
+
+    /// What a wallet that asks for the addresses of this chunk of the book is told, where the
+    /// chunk was whole when it was made and that was kept: its addresses in the short form,
+    /// and its lines where they are few enough to go along. A whole chunk no longer changes,
+    /// and making this of one reads the rewards of all its blocks.
+    pub fn chunk_told(&self, chunk: u64) -> StoreResult<Option<(Vec<u8>, Vec<u8>)>> {
+        let Some(bytes) = self.get(&numbered_key(DatabaseStorePrefixes::WalletTreeRewardChunks, chunk))? else { return Ok(None) };
+        let told = bytes.split_at_checked(4).and_then(|(len, rest)| {
+            let (addresses, lines) = rest.split_at_checked(u32::from_le_bytes(len.try_into().ok()?) as usize)?;
+            Some((addresses.to_vec(), lines.to_vec()))
+        });
+        Ok(Some(told.ok_or_else(|| broken("what is told of a chunk of rewards"))?))
+    }
+
+    /// Keeps what is told of a whole chunk (see [`Self::chunk_told`])
+    pub fn keep_chunk_told(&self, chunk: u64, addresses: &[u8], lines: &[u8]) -> StoreResult<()> {
+        let len = u32::try_from(addresses.len()).map_err(|_| broken("a chunk with too many addresses"))?;
+        self.db.put(numbered_key(DatabaseStorePrefixes::WalletTreeRewardChunks, chunk), [len.to_le_bytes().as_slice(), addresses, lines].concat())?;
+        Ok(())
+    }
+
+    /// In a write: what is told of the chunks from the one that holds the block `number` on is
+    /// no longer kept
+    fn chunks_told_go(batch: &mut WriteBatch, number: u64) {
+        batch.delete_range(
+            numbered_key(DatabaseStorePrefixes::WalletTreeRewardChunks, number / kaspa_consensus_core::wallet_book::CHUNK),
+            vec![DatabaseStorePrefixes::WalletTreeRewardChunks as u8 + 1],
+        );
     }
 
     /// Held by whoever brings the index up to date or reads several things of it that have to be
@@ -176,6 +231,7 @@ impl DbWalletTreeStore {
     /// Begins the index at the chain's first block: number zero, an empty tree. Whatever an
     /// index held before is removed.
     pub fn begin(&self, first: Hash, blue_score: u64) -> StoreResult<()> {
+        self.count_again_from(0);
         let mut batch = WriteBatch::default();
         for prefix in [
             DatabaseStorePrefixes::WalletTreeNodes,
@@ -184,6 +240,13 @@ impl DbWalletTreeStore {
             DatabaseStorePrefixes::WalletTreeHolding,
         ] {
             batch.delete_range(vec![prefix as u8], vec![prefix as u8 + 1]);
+        }
+        // The rewards kept beside it go with it, and are kept again from the first block where
+        // they were kept before
+        batch.delete_range(vec![DatabaseStorePrefixes::WalletTreeRewards as u8], vec![DatabaseStorePrefixes::WalletTreeRewards as u8 + 1]);
+        Self::chunks_told_go(&mut batch, 0);
+        if self.rewards_tip()?.is_some() {
+            batch.put(rewards_tip_key(), 0u64.to_le_bytes());
         }
         let block = WalletTreeBlock { hash: first, size: 0, blue_score, holds: false };
         batch.put(numbered_key(DatabaseStorePrefixes::WalletTreeBlocks, 0), block_bytes(&block));
@@ -253,6 +316,7 @@ impl DbWalletTreeStore {
         if number >= tip {
             return Ok(());
         }
+        self.count_again_from(number);
         let old = self.block(tip)?.ok_or_else(|| broken("its newest block"))?.size;
         let new = self.block(number)?.ok_or_else(|| broken("a block to go back to"))?.size;
         let mut batch = WriteBatch::default();
@@ -266,8 +330,13 @@ impl DbWalletTreeStore {
             let block = self.block(gone)?.ok_or_else(|| broken("a block to take out"))?;
             batch.delete(numbered_key(DatabaseStorePrefixes::WalletTreeBlocks, gone));
             batch.delete(numbered_key(DatabaseStorePrefixes::WalletTreeHolding, gone));
+            batch.delete(numbered_key(DatabaseStorePrefixes::WalletTreeRewards, gone));
             batch.delete(hash_key(block.hash));
         }
+        if self.rewards_tip()?.is_some_and(|kept| kept > number) {
+            batch.put(rewards_tip_key(), number.to_le_bytes());
+        }
+        Self::chunks_told_go(&mut batch, number + 1);
         batch.put(tip_key(), number.to_le_bytes());
         self.db.write(batch)?;
         Ok(())
@@ -276,6 +345,102 @@ impl DbWalletTreeStore {
     /// The right edge of a tree of `size` leaves, as a wallet takes it
     pub fn edge(&self, size: u64) -> StoreResult<Vec<TreeNode>> {
         self.nodes(&edge_of(size))
+    }
+
+    /// What is kept under `prefix` from the key `from` on, in the database's order, while `takes`
+    /// says so of a key (without the prefix's first byte)
+    fn run(&self, prefix: &[u8], from: &[u8], mut takes: impl FnMut(&[u8], &[u8]) -> StoreResult<bool>) -> StoreResult<()> {
+        let mut options = ReadOptions::default();
+        options.set_iterate_range(rocksdb::PrefixRange(prefix));
+        for item in self.db.iterator_opt(IteratorMode::From(from, Direction::Forward), options) {
+            let (key, value) = item?;
+            if !takes(&key[1..], &value)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The chain blocks numbered `first` up to `last`, in order: as many as the index has
+    pub fn blocks(&self, first: u64, last: u64) -> StoreResult<Vec<WalletTreeBlock>> {
+        let mut blocks = Vec::new();
+        let from = numbered_key(DatabaseStorePrefixes::WalletTreeBlocks, first);
+        self.run(&[DatabaseStorePrefixes::WalletTreeBlocks as u8], &from, |key, value| {
+            let number = u64::from_be_bytes(key.try_into().map_err(|_| broken("a key"))?);
+            if number > last {
+                return Ok(false);
+            }
+            blocks.push(block_of(value).ok_or_else(|| broken("a block's record"))?);
+            Ok(true)
+        })?;
+        Ok(blocks)
+    }
+
+    /// The whole nodes of a level from the one at `first` on, `count` at most, one after the
+    /// other: as many as the index has
+    pub fn nodes_from(&self, level: u8, first: u64, count: u64) -> StoreResult<Vec<u8>> {
+        let mut nodes = Vec::new();
+        let end = first.saturating_add(count);
+        self.run(&[DatabaseStorePrefixes::WalletTreeNodes as u8, level], &node_key(level, first), |key, value| {
+            let index = u64::from_be_bytes(key.get(1..9).and_then(|bytes| bytes.try_into().ok()).ok_or_else(|| broken("a key"))?);
+            if index >= end || value.len() != 32 {
+                return Ok(false);
+            }
+            nodes.extend_from_slice(value);
+            Ok(true)
+        })?;
+        Ok(nodes)
+    }
+
+    /// The number of the newest chain block whose rewards are kept (`kaspa_consensus_core::
+    /// wallet_book`). `None` where none are kept: no wallet asked this node for them yet.
+    pub fn rewards_tip(&self) -> StoreResult<Option<u64>> {
+        match self.get(&rewards_tip_key())? {
+            Some(bytes) => Ok(Some(u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| broken("its rewards' tip"))?))),
+            None => Ok(None),
+        }
+    }
+
+    /// Begins keeping rewards, from the chain's first block on
+    pub fn begin_rewards(&self) -> StoreResult<()> {
+        let mut batch = WriteBatch::default();
+        batch.delete_range(vec![DatabaseStorePrefixes::WalletTreeRewards as u8], vec![DatabaseStorePrefixes::WalletTreeRewards as u8 + 1]);
+        Self::chunks_told_go(&mut batch, 0);
+        batch.put(rewards_tip_key(), 0u64.to_le_bytes());
+        self.db.write(batch)?;
+        Ok(())
+    }
+
+    /// Keeps the rewards of the chain blocks after the newest one whose rewards are kept, up to
+    /// the block `last`, in one write: by number, a record for each block that pays any
+    pub fn add_rewards(&self, last: u64, rewards: &[(u64, Vec<u8>)]) -> StoreResult<()> {
+        let kept = self.rewards_tip()?.ok_or_else(|| broken("its rewards are not begun"))?;
+        if last < kept || rewards.iter().any(|(number, _)| *number <= kept || *number > last) {
+            return Err(broken("rewards out of their order"));
+        }
+        let mut batch = WriteBatch::default();
+        for (number, record) in rewards {
+            batch.put(numbered_key(DatabaseStorePrefixes::WalletTreeRewards, *number), record);
+        }
+        batch.put(rewards_tip_key(), last.to_le_bytes());
+        self.db.write(batch)?;
+        Ok(())
+    }
+
+    /// The rewards kept of the chain blocks numbered `first` up to `last`: by number, for each
+    /// block that pays any
+    pub fn rewards(&self, first: u64, last: u64) -> StoreResult<Vec<(u64, Vec<u8>)>> {
+        let mut rewards = Vec::new();
+        let from = numbered_key(DatabaseStorePrefixes::WalletTreeRewards, first);
+        self.run(&[DatabaseStorePrefixes::WalletTreeRewards as u8], &from, |key, value| {
+            let number = u64::from_be_bytes(key.try_into().map_err(|_| broken("a key"))?);
+            if number > last {
+                return Ok(false);
+            }
+            rewards.push((number, value.to_vec()));
+            Ok(true)
+        })?;
+        Ok(rewards)
     }
 }
 

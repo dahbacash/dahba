@@ -1,7 +1,7 @@
 //! Payments: from the public or the private balance, to a public or a private address.
 
 use dahba_shielded::{
-    PoolBundleToSeal,
+    BundleToSeal, PoolBundleToSeal,
     address::decode_address,
     empty_anchor,
     orchard::{
@@ -49,6 +49,40 @@ pub const MAX_SPENDS: usize = 11;
 
 /// How many transactions one payment may be sent as. Past that the pieces are better combined first.
 pub const MAX_TRANSACTIONS: usize = 50;
+
+/// What the wallet's other side brings over beyond what a payment lacks, where it has that much: a
+/// coin, so that a fee that went up while it came is still paid
+const SPARE: u64 = kaspa_consensus_core::constants::SOMPI_PER_KASPA;
+
+/// A payment out of the side picked and, where that side is short, what the wallet's other side
+/// sends over to it first ([`Wallet::plan_from_both`])
+#[derive(Clone, Debug)]
+pub struct FromBoth {
+    /// The payments of the wallet to itself that bring the rest over. Empty where the side picked
+    /// holds all of it.
+    pub brings: Vec<Plan>,
+    /// The payment itself. Empty while something is to be brought: it is worked out once that has
+    /// come.
+    pub pays: Vec<Plan>,
+    /// The most the payment itself costs once what is brought has come. Nothing where nothing is
+    /// brought: the fees of `pays` say it.
+    pub fee_then: u64,
+    /// How many transactions the payment itself is once what is brought has come: more than one
+    /// where the private funds for it are in more pieces than one transaction spends
+    pub pays_then: usize,
+}
+
+impl FromBoth {
+    /// How many transactions all of it is
+    pub fn transactions(&self) -> usize {
+        self.brings.len().saturating_add(if self.brings.is_empty() { self.pays.len() } else { self.pays_then })
+    }
+
+    /// The fees of all of it
+    pub fn fee(&self) -> u64 {
+        self.brings.iter().chain(&self.pays).fold(self.fee_then, |fee, plan| fee.saturating_add(plan.fee))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -461,8 +495,22 @@ impl Wallet {
             Err(too_many @ Error::TooManyPieces { .. }) => too_many,
             plan => return plan.map(|plan| vec![plan]),
         };
-        // Largest pieces first, a full transaction's worth at a time
-        let mut notes: Vec<_> = self.spendable_notes().cloned().collect();
+        let notes: Vec<_> = self.spendable_notes().cloned().collect();
+        self.in_parts(notes, source, destination, amount, feerate, too_many)
+    }
+
+    /// A payment out of these private pieces as several transactions that add up to the amount:
+    /// the largest pieces first, a full transaction's worth at a time. `too_many` is what is said
+    /// where even the most transactions a payment may be do not carry it.
+    fn in_parts(
+        &self,
+        mut notes: Vec<OwnedNote>,
+        source: Source,
+        destination: Destination,
+        amount: u64,
+        feerate: f64,
+        too_many: Error,
+    ) -> Result<Vec<Plan>, Error> {
         notes.sort_by_key(|note| (std::cmp::Reverse(note.value), note.position));
         let (mut plans, mut remaining) = (vec![], amount);
         for notes in notes.chunks(MAX_SPENDS) {
@@ -497,13 +545,105 @@ impl Wallet {
         }
         if remaining > 0 {
             let fees = plans.iter().fold(0u64, |fees, plan| fees.saturating_add(plan.fee));
-            let available = self.spendable_notes().fold(0u64, |total, note| total.saturating_add(note.value));
+            let available = notes.iter().fold(0u64, |total, note| total.saturating_add(note.value));
             return Err(Error::InsufficientFunds {
                 needed: format_amount(amount.saturating_add(fees)),
                 available: format_amount(available),
             });
         }
         Ok(plans)
+    }
+
+    /// Works out a payment as [`Self::plan_all`] does and, where the side picked does not hold it,
+    /// what the wallet's other side sends over first: as much as the payment lacks, and a coin more
+    /// where it has that. The payment still leaves from the side picked, with what came: in one
+    /// transaction, or in several where its private funds are in many pieces. It is worked out
+    /// anew once that is spendable.
+    pub fn plan_from_both(&self, source: Source, destination: Destination, amount: u64, feerate: f64) -> Result<FromBoth, Error> {
+        let short = match self.plan_all(source, destination.clone(), amount, feerate) {
+            Err(short @ Error::InsufficientFunds { .. }) => short,
+            pays => return Ok(FromBoth { brings: vec![], pays: pays?, fee_then: 0, pays_then: 0 }),
+        };
+        // The payment as it will be, for the most it can cost. Its fee is asked with change beside
+        // it: a payment costs no more without, and `plan` asks a private one's that way even when
+        // nothing is left over.
+        let mut then = Plan { source, destination: destination.clone(), amount, fee: 0, change: SPARE, utxos: vec![], notes: vec![] };
+        // What the payment comes to with its fee, for saying that the two sides together lack it
+        let mut needs = amount;
+        // The private piece that comes, before it is known how much it is
+        let coming = |value| OwnedNote { recipient: vec![], value, rho: [0; 32], rseed: [0; 32], position: u64::MAX, nullifier: [0xff; 32] };
+        match source {
+            // Everything the public side can spend, and the pieces that come, in one transaction.
+            // Private funds in many pieces come over as several, and each is one more to spend:
+            // asked again with as many as it turned out to be.
+            Source::Public => {
+                let script = pay_to_address_script(&self.public_address());
+                let path = *self.scripts.get(&script).ok_or(Error::Build("the wallet does not watch its own address".into()))?;
+                // What comes is no more than this, and a fee is no lower for a larger piece spent
+                let most = amount.saturating_add(SPARE.saturating_mul(2));
+                let piece = Utxo { amount: most, script_public_key: script, daa_score: 0, is_coinbase: false, path };
+                let own: Vec<_> = self
+                    .state
+                    .utxos
+                    .iter()
+                    .filter(|(outpoint, utxo)| self.is_mature(utxo) && !self.is_reserved(Reserved::Utxo(**outpoint)))
+                    .map(|(outpoint, utxo)| (*outpoint, utxo.clone()))
+                    .collect();
+                let have = own.iter().fold(0u64, |total, (_, utxo)| total.saturating_add(utxo.amount));
+                let mut pieces = 1u32;
+                for _ in 0..4 {
+                    then.utxos = own.clone();
+                    then.utxos.extend((0..pieces).map(|index| (TransactionOutpoint::new(TransactionId::from_bytes([0xff; 32]), u32::MAX - index), piece.clone())));
+                    let fee_then = (self.fee_mass(&then)? as f64 * feerate).ceil() as u64;
+                    let needed = amount.checked_add(fee_then).ok_or(Error::TooLarge)?;
+                    needs = needed;
+                    let Some(lacks) = needed.checked_sub(have).filter(|lacks| *lacks > 0) else { return Err(short) };
+                    let mut brings = None;
+                    for spare in [SPARE, 0] {
+                        match self.plan_all(Source::Private, self.own_destination(Source::Private), lacks.saturating_add(spare), feerate) {
+                            Err(Error::InsufficientFunds { .. }) => continue,
+                            planned => {
+                                brings = Some(planned?);
+                                break;
+                            }
+                        }
+                    }
+                    let Some(brings) = brings else { break };
+                    if brings.len() <= pieces as usize {
+                        return Ok(FromBoth { brings, pays: vec![], fee_then, pays_then: 1 });
+                    }
+                    pieces = u32::try_from(brings.len()).map_err(|_| Error::TooLarge)?;
+                }
+            }
+            // Every private piece and the one that comes: a full transaction's worth at a time, and
+            // no transaction costs more than a full one
+            Source::Private => {
+                let mut notes: Vec<_> = self.spendable_notes().cloned().collect();
+                let have = notes.iter().fold(0u64, |total, note| total.saturating_add(note.value));
+                let pieces = notes.len().saturating_add(1);
+                then.notes = (0..pieces.min(MAX_SPENDS)).map(|_| coming(0)).collect();
+                let full = (self.fee_mass(&then)? as f64 * feerate).ceil() as u64;
+                let fee_then = full.saturating_mul(pieces.div_ceil(MAX_SPENDS).min(MAX_TRANSACTIONS) as u64);
+                let needed = amount.checked_add(fee_then).ok_or(Error::TooLarge)?;
+                needs = needed;
+                // (It holds it after all, in pieces too small to pay for their own spending)
+                let Some(lacks) = needed.checked_sub(have).filter(|lacks| *lacks > 0) else { return Err(short) };
+                // How many transactions the payment is once that came
+                notes.push(coming(lacks));
+                let too_many = Error::TooManyPieces { pieces, most: String::new() };
+                let pays_then = self.in_parts(notes, source, destination, amount, feerate, too_many)?.len();
+                for spare in [SPARE, 0] {
+                    match self.plan_all(Source::Public, self.own_destination(Source::Public), lacks.saturating_add(spare), feerate) {
+                        Err(Error::InsufficientFunds { .. }) => continue,
+                        brings => return Ok(FromBoth { brings: brings?, pays: vec![], fee_then, pays_then }),
+                    }
+                }
+            }
+        }
+        // Not in the two together
+        let balance = self.balance();
+        let available = balance.public_spendable.saturating_add(balance.private_spendable);
+        Err(Error::InsufficientFunds { needed: format_amount(needs), available: format_amount(available) })
     }
 
     /// Builds the plan's transaction and hands it to the node. The funds it uses are set aside until
@@ -523,7 +663,8 @@ pub struct Unsealed {
     /// The private side of a payment of coins, and the key that authorizes spending the wallet's notes
     pub(crate) bundle: Option<(UnauthorizedBundle<i64>, Vec<SpendAuthorizingKey>)>,
     /// The private side of a payment of a token: a bundle, with that key, for each pool it moves
-    pub(crate) pools: Vec<(Hash, UnauthorizedBundle<i64>, Vec<SpendAuthorizingKey>)>,
+    /// One of them may come proven already: see [`crate::token_send::ProvenCoins`].
+    pub(crate) pools: Vec<(Hash, BundleToSeal, Vec<SpendAuthorizingKey>)>,
     /// The entries of everything it spends in public and, for each input, the secret keys that sign
     /// for it. An input that spends a token has none: its script is written already, and the coins
     /// spent beside it sign for the whole transaction.
@@ -539,12 +680,18 @@ pub(crate) struct InputKeys {
 }
 
 impl Unsealed {
+    /// Whether it has a private side: sealing it then takes the proving key
+    pub fn has_private_side(&self) -> bool {
+        self.bundle.is_some() || !self.pools.is_empty()
+    }
+
     /// Proves and signs. `threads` is how many processor cores the proof may use, for a wallet that
     /// works in the background; `None` uses all of them, which takes about a third of a second for
     /// every piece of private funds spent.
     pub fn seal(self, threads: Option<usize>) -> Result<Transaction, Error> {
+        let private = self.has_private_side();
         let Self { mut transaction, bundle, pools, signing } = self;
-        if bundle.is_some() || !pools.is_empty() {
+        if private {
             let prove = || match bundle {
                 Some((bundle, spend_keys)) => {
                     seal_transaction(&mut transaction, bundle, crate::proving_key(), &spend_keys).map_err(build_error)
@@ -634,6 +781,168 @@ mod tests {
         }
         wallet.state.tree.set_anchor();
         wallet
+    }
+
+    /// One more piece of private funds, anchored
+    fn add_piece(wallet: &mut Wallet, value: u64) {
+        let mut leaf = [0; 32];
+        leaf[..8].copy_from_slice(&(wallet.state.notes.len() as u64).wrapping_add(1_000).to_le_bytes());
+        leaf[8] = 1;
+        let position = wallet.state.tree.append(&leaf, true).unwrap();
+        let mut nullifier = [2; 32];
+        nullifier[..8].copy_from_slice(&position.to_le_bytes());
+        wallet.state.notes.insert(nullifier, OwnedNote { recipient: vec![], value, rho: [0; 32], rseed: [0; 32], position, nullifier });
+        wallet.state.tree.set_anchor();
+    }
+
+    /// One more piece of public funds, at the wallet's address or at the one its change goes to
+    fn add_coin(wallet: &mut Wallet, amount: u64, change: bool, word: u64) {
+        let address = if change { wallet.change_address() } else { wallet.public_address() };
+        let script_public_key = pay_to_address_script(&address);
+        let path = wallet.scripts[&script_public_key];
+        let utxo = Utxo { amount, script_public_key, daa_score: 0, is_coinbase: false, path };
+        wallet.state.utxos.insert(TransactionOutpoint::new(Hash::from_u64_word(word), 0), utxo);
+    }
+
+    /// A payment for more than the side picked holds is paid all the same: the wallet's other side
+    /// sends the rest over first, and the payment then leaves from the side picked as one
+    /// transaction. Whichever side is picked, wherever it goes, with a coin to spare or with none.
+    #[test]
+    fn what_the_side_picked_lacks_is_brought_over_from_the_other() {
+        const COIN: u64 = 100_000_000;
+        let mut wallet = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
+        // 150 coins private in three pieces, 70 public in two
+        for value in [100 * COIN, 30 * COIN, 20 * COIN] {
+            add_piece(&mut wallet, value);
+        }
+        add_coin(&mut wallet, 50 * COIN, false, 1);
+        add_coin(&mut wallet, 20 * COIN, true, 2);
+        let balance = wallet.balance();
+        assert_eq!((balance.public_spendable, balance.private_spendable), (70 * COIN, 150 * COIN));
+        let elsewhere = Wallet::new(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+            NetworkType::Simnet,
+            State::default(),
+        )
+        .unwrap();
+        let destinations = [Destination::Public(elsewhere.public_address()), Destination::Private(elsewhere.keys.private_address())];
+
+        for (source, other, held) in [(Source::Private, Source::Public, 150 * COIN), (Source::Public, Source::Private, 70 * COIN)] {
+            for destination in &destinations {
+                // What the side picked holds, it pays alone
+                let alone = wallet.plan_from_both(source, destination.clone(), 40 * COIN, 1.0).unwrap();
+                assert!(alone.brings.is_empty() && alone.fee_then == 0);
+                assert_eq!((alone.pays.len(), alone.transactions(), alone.fee()), (1, 1, alone.pays[0].fee));
+
+                // More than it holds: with a coin to spare, and nearly all the wallet has
+                for (amount, spare) in [(200 * COIN, SPARE), (220 * COIN - COIN / 100, 0)] {
+                    let both = wallet
+                        .plan_from_both(source, destination.clone(), amount, 1.0)
+                        .unwrap_or_else(|err| panic!("{amount} from {source:?}: {err}"));
+                    assert!(both.pays.is_empty() && both.fee_then > 0);
+                    assert_eq!((both.brings.len(), both.transactions()), (1, 2));
+                    let bring = &both.brings[0];
+                    assert_eq!(bring.source, other);
+                    assert!(match (&bring.destination, source) {
+                        (Destination::Private(address), Source::Private) => *address == wallet.keys.private_address(),
+                        (Destination::Public(address), Source::Public) => *address == wallet.public_address(),
+                        _ => false,
+                    });
+                    assert_eq!(bring.amount, amount + both.fee_then - held + spare, "what it lacks, and the spare coin");
+                    assert_eq!(both.fee(), bring.fee + both.fee_then);
+
+                    // Once that came, the payment leaves from the side picked, for no more than was said
+                    let mut after = Wallet::new(PHRASE, NetworkType::Simnet, wallet.state.clone()).unwrap();
+                    match source {
+                        Source::Private => {
+                            after.state.utxos.clear();
+                            add_piece(&mut after, bring.amount);
+                        }
+                        Source::Public => {
+                            after.state.notes.clear();
+                            add_coin(&mut after, bring.amount, false, 3);
+                        }
+                    }
+                    let pays = after.plan_all(source, destination.clone(), amount, 1.0).unwrap_or_else(|err| panic!("then: {err}"));
+                    assert_eq!(pays.len(), 1);
+                    assert_eq!((pays[0].source, pays[0].amount), (source, amount));
+                    assert!(pays[0].fee <= both.fee_then, "{} against {}", pays[0].fee, both.fee_then);
+                }
+
+                // More than the two hold says what they hold together
+                let short = wallet.plan_from_both(source, destination.clone(), 220 * COIN, 1.0).unwrap_err();
+                assert!(matches!(&short, Error::InsufficientFunds { available, .. } if available == "220"), "{short}");
+            }
+        }
+    }
+
+    /// Private funds in more pieces than one transaction spends: what the public side sends over
+    /// makes one more, and the payment then leaves as the several transactions that were said,
+    /// for no more than was said
+    #[test]
+    fn a_private_payment_in_many_pieces_takes_what_it_lacks_from_public() {
+        const COIN: u64 = 100_000_000;
+        let mut wallet = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
+        // 150 coins private in thirty pieces, 70 public in two
+        for _ in 0..30 {
+            add_piece(&mut wallet, 5 * COIN);
+        }
+        add_coin(&mut wallet, 50 * COIN, false, 1);
+        add_coin(&mut wallet, 20 * COIN, true, 2);
+        let balance = wallet.balance();
+        assert_eq!((balance.public_spendable, balance.private_spendable), (70 * COIN, 150 * COIN));
+        let elsewhere = Wallet::new(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+            NetworkType::Simnet,
+            State::default(),
+        )
+        .unwrap();
+        for destination in [Destination::Public(elsewhere.public_address()), Destination::Private(elsewhere.keys.private_address())] {
+            // What the private side holds, it pays alone, in parts
+            let alone = wallet.plan_from_both(Source::Private, destination.clone(), 140 * COIN, 1.0).unwrap();
+            assert!(alone.brings.is_empty() && alone.pays.len() > 1);
+
+            for (amount, spare) in [(151 * COIN, SPARE), (200 * COIN, SPARE), (220 * COIN - COIN / 20, 0)] {
+                let both = wallet.plan_from_both(Source::Private, destination.clone(), amount, 1.0).unwrap_or_else(|err| panic!("{amount}: {err}"));
+                assert_eq!(both.brings.len(), 1);
+                let bring = &both.brings[0];
+                assert_eq!(bring.source, Source::Public);
+                assert_eq!(bring.amount, amount + both.fee_then - 150 * COIN + spare, "what it lacks, and the spare coin");
+                assert!(both.pays_then > 1 && both.transactions() == 1 + both.pays_then, "{both:?}");
+
+                let mut after = Wallet::new(PHRASE, NetworkType::Simnet, wallet.state.clone()).unwrap();
+                after.state.utxos.clear();
+                add_piece(&mut after, bring.amount);
+                let pays = after.plan_all(Source::Private, destination.clone(), amount, 1.0).unwrap_or_else(|err| panic!("then, {amount}: {err}"));
+                assert_eq!(pays.len(), both.pays_then, "as many transactions as were said, for {amount}");
+                assert_eq!(pays.iter().map(|plan| plan.amount).sum::<u64>(), amount);
+                let fees = pays.iter().map(|plan| plan.fee).sum::<u64>();
+                assert!(fees <= both.fee_then, "{fees} against {}", both.fee_then);
+            }
+
+            let short = wallet.plan_from_both(Source::Private, destination.clone(), 220 * COIN, 1.0).unwrap_err();
+            assert!(matches!(&short, Error::InsufficientFunds { available, .. } if available == "220"), "{short}");
+
+            // The public way: the private pieces come over as several payments, each one more piece
+            // for the payment to spend, and its fee was said with all of them
+            for (amount, spare) in [(100 * COIN, SPARE), (200 * COIN, SPARE), (220 * COIN - COIN / 20, 0)] {
+                let both = wallet.plan_from_both(Source::Public, destination.clone(), amount, 1.0).unwrap_or_else(|err| panic!("{amount} publicly: {err}"));
+                assert_eq!((both.pays_then, both.transactions()), (1, both.brings.len() + 1));
+                assert!(both.brings.iter().all(|bring| bring.source == Source::Private));
+                let brought = both.brings.iter().map(|bring| bring.amount).sum::<u64>();
+                assert_eq!(brought, amount + both.fee_then - 70 * COIN + spare, "what it lacks, and the spare coin");
+                assert_eq!(both.brings.len() > 1, amount > 100 * COIN, "{} payments bring {brought}", both.brings.len());
+
+                let mut after = Wallet::new(PHRASE, NetworkType::Simnet, wallet.state.clone()).unwrap();
+                after.state.notes.clear();
+                for (word, bring) in (3..).zip(&both.brings) {
+                    add_coin(&mut after, bring.amount, false, word);
+                }
+                let pays = after.plan_all(Source::Public, destination.clone(), amount, 1.0).unwrap_or_else(|err| panic!("then, {amount} publicly: {err}"));
+                assert_eq!((pays.len(), pays[0].amount), (1, amount));
+                assert!(pays[0].fee <= both.fee_then, "{} against {}", pays[0].fee, both.fee_then);
+            }
+        }
     }
 
     #[test]

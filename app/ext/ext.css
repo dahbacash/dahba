@@ -50,6 +50,18 @@ html[data-surface="popup"] #root {
 
   .sidebar:has(.tools) .status {
     right: 82px;
+    max-width: calc(100vw - 137px - 82px);
+  }
+}
+
+/* A side panel drawn to its narrowest: the mark stands for the name, so the words keep their room */
+@media (max-width: 339px) {
+  .sidebar:has(.tools) .brand .wordmark {
+    display: none;
+  }
+
+  .sidebar:has(.tools) .status {
+    max-width: calc(100vw - 50px - 82px);
   }
 }
 

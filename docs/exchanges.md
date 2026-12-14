@@ -12,6 +12,10 @@ node before it was written down; the test is `signer_through_a_node` in
 | Name, ticker | Dahba, DAH |
 | Decimals | 8. One coin is 100,000,000 of the smallest unit. Every amount in the node's answers and in this guide's tools is in the smallest unit. |
 | Blocks | Proof of work, about ten a second, in a block DAG (the node is a fork of Kaspa's `rusty-kaspa`) |
+| Mining algorithm | Dahba's own: Kaspa's kHeavyHash with BLAKE3 as its last step. Graphics cards. See [`mining.md`](mining.md). |
+| Supply | 21,000,000,000 at most, all of it mined. The schedule is in [`DESIGN.md`](../DESIGN.md#supply). |
+| Supply as a figure | `https://explorer.dahba.cash/api/supply/circulating`, `/total`, `/max`: one number each, in coins |
+| First block (Mainnet) | `546ff66bb750b4b39fafe216a061f5ba98f136fac595d708436a18974000d11e` |
 | Public address | `dahba1q…`, 67 characters, lowercase letters and digits |
 | Private address | `dahba1z…`. What is paid to one is seen by its owner alone. |
 | Transaction id | 64 hex characters |
@@ -19,6 +23,7 @@ node before it was written down; the test is `signer_through_a_node` in
 | Explorer | `https://explorer.dahba.cash/tx/<transaction id>` |
 | Test network | Addresses start with `dahbatest1`. Free test coins: https://dahba.cash/faucet |
 | Code | https://github.com/dahbacash/dahba |
+| Website, white paper | https://dahba.cash, https://dahba.cash/whitepaper |
 
 ## What is the same as Kaspa, and what is not
 
@@ -45,6 +50,9 @@ Not the same:
 - **Ports**, and the name of the program: `dahbad`.
 - **Block rewards are private coins.** A miner is paid to a private address. Nothing an
   exchange has to handle, unless you mine.
+- **A deposit may have no sender.** A customer can pay your public address out of a private
+  balance. The coin at your address is the same as any other; the transaction has no public
+  inputs, so there is no address to send it back to. Never use "the address it came from".
 
 ## 1. Run a node
 
@@ -104,7 +112,7 @@ Settings, from the environment:
 dahba-signer new-phrase /secure/dahba.phrase
 ```
 
-Writes 24 words to a new file that only its owner can read, and prints address 0. It never
+Writes 12 words to a new file that only its owner can read, and prints address 0. It never
 writes over a file. **Copy the phrase to your backups before any coin is paid to it.** Whoever
 has the phrase has the coins, and nothing else brings them back.
 
@@ -304,6 +312,22 @@ an address of the cold phrase.
    Dahba app switched to Testnet (Settings).
 4. `coins ws://127.0.0.1:27210 addresses.json`, then `sign` and `submit` a payment back to
    the app.
+
+## 8. The explorer's API
+
+For a status page, a price site or a check from outside your own node. Read only, JSON, no key.
+
+| | |
+|---|---|
+| `https://explorer.dahba.cash/api/summary` | network, newest block, difficulty, hash rate, supply, the reward now and its next step |
+| `https://explorer.dahba.cash/api/tx/<transaction id>` | a transaction, its block and whether the chain accepted it |
+| `https://explorer.dahba.cash/api/address/<address>` | a public address: what it holds and its transactions |
+| `https://explorer.dahba.cash/api/blocks`, `/api/txs` | the newest blocks and transactions |
+| `https://explorer.dahba.cash/api/supply/circulating`, `/total`, `/max` | the supply, one number each, in coins |
+| `https://explorer.dahba.cash/info/coinsupply` | the three supply figures in one answer |
+
+Do not credit deposits from it. Your own node is what you trust; the explorer is somebody
+else's.
 
 ## Questions
 

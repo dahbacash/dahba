@@ -12,7 +12,8 @@ async function start() {
   }
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
-      <App />
+      {/* `?engine=slow` is the stand-in for a browser wallet, which draws where it was while its engine starts */}
+      <App startsWhereItWas={import.meta.env.DEV && new URLSearchParams(location.search).get("engine") === "slow"} />
     </StrictMode>,
   );
 }

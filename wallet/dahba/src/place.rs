@@ -29,7 +29,15 @@ use zeroize::Zeroizing;
 /// holds, a field added at its end too: a wallet of before would read a newer place without the
 /// new field and leave it behind again without it, for the newer wallet to take over.
 /// `the_layout_of_a_place_is_the_layout_of_the_state` fails when the state changed and this did not.
-const LAYOUT: u8 = 1;
+///
+/// 2: with the block rewards a wallet still owes itself (`state::Owed`) and what it kept of the
+/// mined coins it only counts (`state::Made`). From here on a wallet that counts coins, or has
+/// rewards yet to read from the node's book, leaves a place as well: whoever opens it reads
+/// on where that wallet was.
+const LAYOUT: u8 = 2;
+/// The layout of before, whose places a wallet still opens where the node keeps none of this
+/// one: all it lacks is at the end of the state and is none in it. It leaves none of them.
+const LAYOUT_BEFORE: u8 = 1;
 const NONCE_LEN: usize = 24;
 /// What sealing adds to the filled-up contents: the nonce before them, the tag after
 const SEAL_ADDS: usize = NONCE_LEN + 16;
@@ -68,33 +76,49 @@ pub struct Place {
     pub sealed: Vec<u8>,
 }
 
+/// Whether a state saved in this many bytes is one a node keeps, sealed
+fn fits_a_place(saved: usize) -> bool {
+    saved.checked_add(4).is_some_and(|len| filled_len(len) + SEAL_ADDS <= PLACE_SIZE_LIMIT)
+}
+
 fn filled_len(len: usize) -> usize {
     let step = if len >= LARGE_FROM { LARGE_STEP } else { STEP };
     len.div_ceil(step).max(1) * step
 }
 
 impl Keys {
-    fn place_key(&self, what: &[u8]) -> Zeroizing<[u8; 32]> {
+    fn place_key(&self, what: &[u8], layout: u8) -> Zeroizing<[u8; 32]> {
         let network = match self.network {
             NetworkType::Mainnet => 0,
             NetworkType::Testnet => 1,
             NetworkType::Devnet => 2,
             NetworkType::Simnet => 3,
         };
-        Zeroizing::new(*blake3::Hasher::new_keyed(&self.place_root).update(what).update(&[network, LAYOUT]).finalize().as_bytes())
+        Zeroizing::new(*blake3::Hasher::new_keyed(&self.place_root).update(what).update(&[network, layout]).finalize().as_bytes())
     }
 
     fn place_secret(&self) -> Hash {
-        Hash::from_bytes(*self.place_key(b"write"))
+        self.place_secret_of(LAYOUT)
     }
 
-    fn place_cipher(&self) -> XChaCha20Poly1305 {
-        XChaCha20Poly1305::new(self.place_key(b"seal").as_slice().into())
+    fn place_secret_of(&self, layout: u8) -> Hash {
+        Hash::from_bytes(*self.place_key(b"write", layout))
+    }
+
+    fn place_cipher(&self, layout: u8) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new(self.place_key(b"seal", layout).as_slice().into())
     }
 
     /// Seals what a wallet saves, for the place called `name`. `None` for more than a node keeps.
     fn seal_place(&self, name: &Hash, saved: &[u8]) -> Option<Vec<u8>> {
+        self.seal_place_of(LAYOUT, name, saved)
+    }
+
+    fn seal_place_of(&self, layout: u8, name: &Hash, saved: &[u8]) -> Option<Vec<u8>> {
         let len = u32::try_from(saved.len()).ok()?;
+        if !fits_a_place(saved.len()) {
+            return None;
+        }
         let mut contents = Zeroizing::new(Vec::with_capacity(filled_len(4 + saved.len())));
         contents.extend_from_slice(&len.to_le_bytes());
         contents.extend_from_slice(saved);
@@ -106,16 +130,16 @@ impl Keys {
         let mut nonce = [0; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce);
         let sealed = self
-            .place_cipher()
+            .place_cipher(layout)
             .encrypt(XNonce::from_slice(&nonce), Payload { msg: contents.as_slice(), aad: &name.as_bytes() })
             .expect("encryption");
         Some([nonce.as_slice(), &sealed].concat())
     }
 
-    /// What was sealed for the place called `name`, if this phrase sealed it
-    fn open_place(&self, name: &Hash, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    /// What was sealed for the place called `name`, of this layout, if this phrase sealed it
+    fn open_place(&self, layout: u8, name: &Hash, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let (nonce, sealed) = sealed.split_at_checked(NONCE_LEN)?;
-        let contents = self.place_cipher().decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad: &name.as_bytes() }).ok()?;
+        let contents = self.place_cipher(layout).decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad: &name.as_bytes() }).ok()?;
         let contents = Zeroizing::new(contents);
         let (len, saved) = contents.split_at_checked(4)?;
         let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
@@ -124,6 +148,12 @@ impl Keys {
 }
 
 impl Wallet {
+    /// The name a node keeps the place under that a wallet of before left for this phrase
+    /// (see `LAYOUT_BEFORE`): asked for where the node keeps none under [`Self::place_name`]
+    pub fn place_name_before(&self) -> Hash {
+        place_name(&self.keys.place_secret_of(LAYOUT_BEFORE))
+    }
+
     /// The name a node keeps this wallet's place under
     pub fn place_name(&self) -> Hash {
         place_name(&self.keys.place_secret())
@@ -145,12 +175,15 @@ impl Wallet {
     /// wallet that holds more than a node keeps.
     pub fn place(&self) -> Result<Place, NoPlace> {
         let made_new = self.begins_where_made() || self.passes_to_where_made();
-        if self.state.cursor.is_none() || self.state.partial || self.skip.allowed || made_new || !self.knows_of_tokens(&self.state) {
+        // One that passes over rewards may lack some of its own, unless it takes them from the node's book
+        // nor one that has the rewards of a long stretch yet to read from it
+        // One that has the rewards of a long stretch yet to read from the book leaves a place:
+        // it says which, and whoever opens it reads them on
+        let lacks_rewards = self.skip.allowed && !self.skip.book;
+        if self.state.cursor.is_none() || self.state.partial || lacks_rewards || made_new || !self.knows_of_tokens(&self.state) {
             return Err(NoPlace::NotNow);
         }
-        // Nor a wallet that only counts some of its mined coins (`state::Dormant`): a wallet of
-        // before those reads a place without them, and nothing would look for them again
-        if self.state.notes.len() > NOTES_AT_MOST || !self.state.dormant.is_empty() {
+        if self.state.notes.len() > NOTES_AT_MOST {
             return Err(NoPlace::TooLarge);
         }
         let name = self.place_name();
@@ -159,7 +192,19 @@ impl Wallet {
         // use to whoever takes it (`place_holds`), and it would have taken the stead of a good
         // one. One restore in three, minutes after a wallet was made, read the whole chain so.
         let (version, saved) = self.earlier.settled(self.state.blue_score.saturating_sub(PLACE_DEPTH)).ok_or(NoPlace::NotNow)?;
-        let sealed = self.keys.seal_place(&name, saved).ok_or(NoPlace::TooLarge)?;
+        // Written out only where it can fit: a wallet that counts millions of coins is told so by its size
+        let sealed = match fits_a_place(saved.len()).then(|| self.keys.seal_place(&name, &saved.bytes())).flatten() {
+            Some(sealed) => sealed,
+            // What was put aside while the wallet owed itself the block rewards of a long stretch
+            // holds every private payment it passed over, more than a node keeps. What it knows
+            // once they are found is small again, and that is put aside then: too large is only
+            // a wallet that is so with nothing owed.
+            None if self.state.owed.is_some() => return Err(NoPlace::NotNow),
+            None if bincode::serialized_size(&self.state).is_ok_and(|len| usize::try_from(len).is_ok_and(fits_a_place)) => {
+                return Err(NoPlace::NotNow);
+            }
+            None => return Err(NoPlace::TooLarge),
+        };
         Ok(Place { name, secret: self.keys.place_secret(), version, sealed })
     }
 
@@ -193,7 +238,9 @@ impl Wallet {
     /// than the wallet has read itself. The caller makes sure of the block it was read up to
     /// (`State::cursor`) before the wallet takes it: a place is as old as the wallet that left it.
     pub fn open_place(&self, sealed: &[u8]) -> Option<State> {
-        let saved = self.keys.open_place(&self.place_name(), sealed)?;
+        let saved = [(LAYOUT, self.place_name()), (LAYOUT_BEFORE, self.place_name_before())]
+            .into_iter()
+            .find_map(|(layout, name)| self.keys.open_place(layout, &name, sealed))?;
         let state: State = bincode::deserialize(&saved).ok()?;
         (state.cursor.is_some() && !state.partial && state.blue_score > self.state.blue_score && self.knows_of_tokens(&state))
             .then_some(state)
@@ -236,22 +283,22 @@ mod tests {
         let name = place_name(&mine.place_secret());
         let saved = vec![7; 10_000];
         let sealed = mine.seal_place(&name, &saved).unwrap();
-        assert_eq!(*mine.open_place(&name, &sealed).unwrap(), saved);
+        assert_eq!(*mine.open_place(LAYOUT, &name, &sealed).unwrap(), saved);
         // The same phrase in another wallet
-        assert_eq!(*keys(PHRASE, NetworkType::Mainnet).open_place(&name, &sealed).unwrap(), saved);
+        assert_eq!(*keys(PHRASE, NetworkType::Mainnet).open_place(LAYOUT, &name, &sealed).unwrap(), saved);
 
         // Another phrase, another network, another name: nothing
-        assert!(keys(OTHER, NetworkType::Mainnet).open_place(&name, &sealed).is_none());
+        assert!(keys(OTHER, NetworkType::Mainnet).open_place(LAYOUT, &name, &sealed).is_none());
         let on_testnet = keys(PHRASE, NetworkType::Testnet);
-        assert!(on_testnet.open_place(&name, &sealed).is_none());
+        assert!(on_testnet.open_place(LAYOUT, &name, &sealed).is_none());
         assert_ne!(on_testnet.place_secret(), mine.place_secret());
-        assert!(mine.open_place(&Hash::from_bytes([9; 32]), &sealed).is_none());
+        assert!(mine.open_place(LAYOUT, &Hash::from_bytes([9; 32]), &sealed).is_none());
         // A place that was changed on the way, or cut short
         let mut changed = sealed.clone();
         *changed.last_mut().unwrap() ^= 1;
-        assert!(mine.open_place(&name, &changed).is_none());
-        assert!(mine.open_place(&name, &sealed[..sealed.len() - 1]).is_none());
-        assert!(mine.open_place(&name, &[]).is_none());
+        assert!(mine.open_place(LAYOUT, &name, &changed).is_none());
+        assert!(mine.open_place(LAYOUT, &name, &sealed[..sealed.len() - 1]).is_none());
+        assert!(mine.open_place(LAYOUT, &name, &[]).is_none());
 
         // Sealed anew every time, and the secret is not the name
         assert_ne!(mine.seal_place(&name, &saved).unwrap(), sealed);
@@ -271,7 +318,7 @@ mod tests {
         // The largest that fits, and one byte more
         let most = PLACE_SIZE_LIMIT - LARGE_STEP - 4;
         assert!(len(most).is_some_and(|len| len <= PLACE_SIZE_LIMIT));
-        assert_eq!(*mine.open_place(&name, &mine.seal_place(&name, &vec![1; most]).unwrap()).unwrap(), vec![1; most]);
+        assert_eq!(*mine.open_place(LAYOUT, &name, &mine.seal_place(&name, &vec![1; most]).unwrap()).unwrap(), vec![1; most]);
         assert_eq!(len(PLACE_SIZE_LIMIT), None);
     }
 
@@ -311,6 +358,50 @@ mod tests {
         assert_eq!(wallet.place().err(), Some(NoPlace::NotNow));
         wallet.pass_over_rewards(false);
         assert!(wallet.place().is_ok());
+        // Not where it takes them from the node's book: with the rewards it has yet to read
+        // from it, which its place says, for whoever opens it to read on
+        let owing = State { owed: crate::state::Added(Some(crate::state::Owed { low: Hash::from_u64_word(1), high: Hash::from_u64_word(4_000), ..Default::default() })), ..read_to(4_960) };
+        let mut owes = open(PHRASE, State { blue_score: 5_100, cursor: Some(Hash::from_u64_word(5_100)), ..owing.clone() });
+        owes.read_rewards_from_book(true);
+        owes.earlier.keep_now(&owing);
+        let place = owes.place().unwrap();
+        assert_eq!(place.version, 4_960);
+        let opened = open(PHRASE, State::default()).open_place(&place.sealed).expect("the phrase opens it");
+        assert_eq!(opened.owed.0.map(|owed| (owed.low, owed.high)), Some((Hash::from_u64_word(1), Hash::from_u64_word(4_000))));
+
+        // What it puts aside while it owes holds every private payment it passed over, which on
+        // a chain in use is more than a node keeps. Nothing is left then, and the wallet is not
+        // told it is too large: it asks again, and leaves what it knows once the rewards are found
+        let mut large = owing.clone();
+        large.owed.0.as_mut().unwrap().spent = (0..10_000u64).map(|number| (Hash::from_u64_word(number).as_bytes(), 0)).collect();
+        let mut owes = open(PHRASE, State { blue_score: 5_100, cursor: Some(Hash::from_u64_word(5_100)), ..large.clone() });
+        owes.read_rewards_from_book(true);
+        owes.earlier.keep_now(&large);
+        assert_eq!(owes.place().err(), Some(NoPlace::NotNow));
+        // All found, and the large state is still the one that is deep enough
+        owes.state.owed.0 = None;
+        assert_eq!(owes.place().err(), Some(NoPlace::NotNow));
+        // What it found at that block is put aside in the stead of what it had there
+        owes.earlier.keep_found(&State { owed: Default::default(), ..large.clone() }, true);
+        assert_eq!(owes.place().map(|place| place.version).ok(), Some(4_960));
+        // Too large is a wallet that holds more than a node keeps with nothing owed
+        let mut heavy = read_to(4_960);
+        heavy.made.0 = (0..5_000u64)
+            .map(|number| (Hash::from_u64_word(number).as_bytes(), crate::state::Made { transaction_id: Hash::from_u64_word(number), output: 0, diversifier: [0; 11] }))
+            .collect();
+        let mut holds = open(PHRASE, State { blue_score: 5_100, cursor: Some(Hash::from_u64_word(5_100)), ..heavy.clone() });
+        holds.read_rewards_from_book(true);
+        holds.earlier.keep_now(&heavy);
+        assert_eq!(holds.place().err(), Some(NoPlace::TooLarge));
+
+        // A place a wallet of the layout before left is under another name, sealed with another
+        // key: opened as well, and nothing a wallet leaves now is under that name
+        let before = open(PHRASE, State::default());
+        assert_ne!(before.place_name_before(), before.place_name());
+        let saved = bincode::serialize(&read_to(3_000)).unwrap();
+        let sealed = before.keys.seal_place_of(LAYOUT_BEFORE, &before.place_name_before(), &saved[..saved.len() - 9]).unwrap();
+        assert_eq!(before.open_place(&sealed).map(|state| state.blue_score), Some(3_000));
+        assert!(before.keys.open_place(LAYOUT, &before.place_name(), &sealed).is_none());
 
         // On a network with tokens nobody reads on from what did not look for them
         let with_tokens = Wallet::new(PHRASE, NetworkType::Mainnet, State::default()).unwrap();
@@ -331,14 +422,9 @@ mod tests {
 
     /// A wallet's state as saved bytes has this length while nothing was added to it or taken
     /// from it. A change here means `LAYOUT` has to go up.
-    ///
-    /// Not for the 16 bytes that came with the mined coins a wallet only counts
-    /// (`state::Dormant`, at the end of the state): a wallet that counts any leaves no place, so
-    /// in a place they are the 16 bytes of none, which a wallet of before reads past and leaves
-    /// out again, and nothing is lost by it.
     #[test]
     fn the_layout_of_a_place_is_the_layout_of_the_state() {
-        assert_eq!((LAYOUT, bincode::serialize(&State::default()).unwrap().len()), (1, EMPTY_STATE_LEN));
+        assert_eq!((LAYOUT, bincode::serialize(&State::default()).unwrap().len()), (2, EMPTY_STATE_LEN));
     }
-    const EMPTY_STATE_LEN: usize = 164 + 16;
+    const EMPTY_STATE_LEN: usize = 164 + 16 + 9;
 }

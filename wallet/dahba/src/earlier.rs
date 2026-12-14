@@ -16,8 +16,9 @@
 //! are kept: the newest may itself be on blocks that leave the chain, the one before it is a
 //! minute deeper. Only when neither is of use does the wallet read from the first block.
 //!
-//! They are kept as the bytes a wallet saves. Putting one aside costs a wallet with a long
-//! history a moment, and it is done no more often than that cost allows.
+//! They are kept as the bytes a wallet saves, but for the coins it only counts, which share the
+//! memory of the wallet's own (`Kept`). Putting one aside costs a wallet with a long history a
+//! moment, and it is done no more often than that cost allows.
 //!
 //! On a network whose miners hear of each other's blocks seconds late, far more than the newest
 //! four blocks change places: the block a wallet has read to, thirty under the newest, left the
@@ -27,9 +28,9 @@
 //! first, and reads on from in a fraction of a second. The two above stay what they were, the
 //! deeper ground under them and what a wallet leaves as its place.
 
-use crate::state::State;
+use crate::state::{Kept, State};
 use kaspa_hashes::Hash;
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use web_time::Instant;
 
 /// How many states are kept
@@ -52,18 +53,21 @@ const NEAR_BYTES_AT_MOST: usize = 256 * 1024;
 #[derive(Default)]
 pub(crate) struct Earlier {
     /// Oldest first: the block each was read up to, that block's blue score, and the state as saved bytes
-    states: VecDeque<(Hash, u64, Vec<u8>)>,
+    states: VecDeque<(Hash, u64, Arc<Kept>)>,
     /// When the newest was put aside, and how long that took
     last: Option<(Instant, Duration)>,
     /// The blue score of a state the wallet was handed and did not read up to itself, and
     /// whether it is the wallet's own to leave as its place (see `keep_given`)
     given: Option<(u64, bool)>,
     /// The states kept near where the wallet reads, oldest first, as `states` holds them
-    near: VecDeque<(Hash, u64, Vec<u8>)>,
+    near: VecDeque<(Hash, u64, Arc<Kept>)>,
     /// When the newest of `near` was put aside
     near_last: Option<Instant>,
     /// The wallet's state is too large to keep near (`NEAR_BYTES_AT_MOST`)
     near_off: bool,
+    /// When a state was last put aside for what the wallet had found (`keep_found`), and how
+    /// long that took
+    found_last: Option<(Instant, Duration)>,
 }
 
 impl Earlier {
@@ -81,6 +85,78 @@ impl Earlier {
         self.keep_if(state, Instant::now(), true);
     }
 
+    /// Puts the state aside where the wallet has found more without reading on: the block rewards
+    /// of a stretch it passed over (`Wallet::fill_apply`), the tree around coins it had counted
+    /// (`Wallet::wake_apply`). That is a minute's work for a wallet that mined, and it stands on
+    /// the block it stood on before, or close above it. So the state takes the stead of the one
+    /// put aside at that block. Where none was, it is put aside as `keep_now` does, or else near
+    /// where the wallet reads, however lately and however close the last one was.
+    ///
+    /// Without it nothing was put aside once the first find was: the wallet had not moved. One
+    /// whose block then left the chain went back to where it had found a part, and what it left
+    /// as its place was that part with every payment it had passed over beside it, which is more
+    /// than a node keeps.
+    ///
+    /// `all`: the wallet has found all there was to find. What it finds on the way there is put
+    /// aside no more often than the cost of that allows (`COST_SHARE`): a wallet that mined much
+    /// finds coins many times in a row, and its state is megabytes.
+    pub(crate) fn keep_found(&mut self, state: &State, all: bool) {
+        let Some(cursor) = state.cursor else { return };
+        let stands_at = |kept: &VecDeque<(Hash, u64, Arc<Kept>)>| kept.back().is_some_and(|(kept, _, _)| *kept == cursor);
+        let now = Instant::now();
+        let rested = self.found_last.is_none_or(|(at, cost)| now.saturating_duration_since(at) >= cost.saturating_mul(COST_SHARE));
+        if !all && !rested {
+            return;
+        }
+        if !stands_at(&self.states) && !stands_at(&self.near) {
+            self.keep_if(state, now, true);
+            if stands_at(&self.states) || stands_at(&self.near) {
+                self.found_last = self.last.filter(|(at, _)| *at == now).or(Some((now, Duration::ZERO)));
+                return;
+            }
+        }
+        let Some(bytes) = Kept::of(state).map(Arc::new) else { return };
+        self.found_last = Some((now, now.elapsed()));
+        let fits_near = !self.near_off && bytes.len() <= NEAR_BYTES_AT_MOST;
+        // The one kept near at this block holds less: it gives way
+        if stands_at(&self.near) {
+            match fits_near {
+                true => {
+                    self.near.back_mut().expect("one is kept there").2 = bytes.clone();
+                    if !stands_at(&self.states) {
+                        return;
+                    }
+                }
+                false => drop(self.near.pop_back()),
+            }
+        }
+        if stands_at(&self.states) {
+            // More than the place a node handed out at this block holds: the wallet's own to leave
+            if self.given == Some((state.blue_score, false)) {
+                self.given = None;
+            }
+            self.states.back_mut().expect("one is kept there").2 = bytes;
+            return;
+        }
+        // Close above the newest of the two. Near where the wallet reads, then: that one stays
+        // what it is, out of reach of what makes this one useless.
+        if fits_near {
+            if self.near.len() == NEAR_KEPT {
+                self.near.pop_front();
+            }
+            self.near.push_back((cursor, state.blue_score, bytes));
+            self.near_last = Some(now);
+            return;
+        }
+        // A wallet too large to keep any near (one that mined much): in the stead of the newest of
+        // the two, but for one the wallet was handed, which is all it has of the chain below
+        let handed = self.given.is_some_and(|(given, _)| self.states.back().is_some_and(|(_, score, _)| *score == given));
+        if self.states.len() == KEPT {
+            drop(if handed { self.states.pop_front() } else { self.states.pop_back() });
+        }
+        self.states.push_back((cursor, state.blue_score, bytes));
+    }
+
     /// Puts aside a state the wallet was handed, a place, in the stead of all it had: what to go
     /// back to when a block read from there on leaves the chain, which would be the first block
     /// without it. The next state the wallet reads up to is put aside as the first one always is.
@@ -93,7 +169,7 @@ impl Earlier {
     pub(crate) fn keep_given(&mut self, state: &State, own: bool) {
         self.clear();
         let Some(cursor) = state.cursor else { return };
-        let Ok(bytes) = bincode::serialize(state) else { return };
+        let Some(bytes) = Kept::of(state).map(Arc::new) else { return };
         self.states.push_back((cursor, state.blue_score, bytes));
         self.given = Some((state.blue_score, own));
     }
@@ -117,7 +193,7 @@ impl Earlier {
             return;
         }
         let started = Instant::now();
-        let Ok(bytes) = bincode::serialize(state) else { return };
+        let Some(bytes) = Kept::of(state).map(Arc::new) else { return };
         if self.states.len() == KEPT {
             self.states.pop_front();
         }
@@ -143,7 +219,7 @@ impl Earlier {
         if !rested || !moved {
             return;
         }
-        let Ok(bytes) = bincode::serialize(state) else { return };
+        let Some(bytes) = Kept::of(state).map(Arc::new) else { return };
         if bytes.len() > NEAR_BYTES_AT_MOST {
             self.near_off = true;
             self.near.clear();
@@ -171,9 +247,9 @@ impl Earlier {
             let near = self.near.back().map(|(_, score, _)| *score);
             let deep = self.states.back().map(|(_, score, _)| *score);
             let from = if near.is_some() && near >= deep { &mut self.near } else { &mut self.states };
-            match bincode::deserialize(&from.back()?.2) {
-                Ok(state) => return Some(state),
-                Err(_) => from.pop_back(),
+            match from.back()?.2.state() {
+                Some(state) => return Some(state),
+                None => from.pop_back(),
             };
         }
     }
@@ -181,13 +257,13 @@ impl Earlier {
     /// The newest state that was put aside at or under a blue score, as the bytes a wallet
     /// saves, and the blue score it was read up to: what a wallet leaves with a node as its
     /// place (see `crate::place`), from far enough under the newest block to stay in the chain.
-    pub(crate) fn settled(&self, at_most: u64) -> Option<(u64, &[u8])> {
+    pub(crate) fn settled(&self, at_most: u64) -> Option<(u64, &Arc<Kept>)> {
         let fits = |score: &u64| match self.given {
             // Handed out by a node as deep in its chain: settled as it is, where it is the wallet's to leave
             Some((given, own)) if given == *score => own,
             _ => *score <= at_most,
         };
-        self.states.iter().rev().find(|(_, score, _)| fits(score)).map(|(_, score, bytes)| (*score, bytes.as_slice()))
+        self.states.iter().rev().find(|(_, score, _)| fits(score)).map(|(_, score, bytes)| (*score, bytes))
     }
 
     pub(crate) fn clear(&mut self) {
@@ -197,6 +273,7 @@ impl Earlier {
         self.near.clear();
         self.near_last = None;
         self.near_off = false;
+        self.found_last = None;
     }
 
     #[cfg(test)]
@@ -236,6 +313,60 @@ mod tests {
         earlier.keep(&read_to(7_300));
         assert_eq!(earlier.settled(7_250).map(|(score, _)| score), Some(7_000));
         assert_eq!(earlier.settled(7_300).map(|(score, _)| score), Some(7_300));
+    }
+
+    /// What a wallet finds while it stands still (its mined coins in a node's book, the tree
+    /// around them) is what it goes back to and what it leaves as its place
+    #[test]
+    fn what_a_wallet_finds_standing_still_takes_the_stead_of_what_it_put_aside_there() {
+        // `daa_score` stands in for what the wallet has found
+        let at = |blue_score: u64, found: u64| State { daa_score: found, ..read_to(blue_score) };
+        let back = |earlier: &mut Earlier, from: u64| earlier.back_from(read_to(from).cursor).map(|state| (state.blue_score, state.daa_score));
+        let settled =
+            |earlier: &Earlier, at_most: u64| earlier.settled(at_most).map(|(score, saved)| (score, bincode::deserialize::<State>(&saved.bytes()).unwrap().daa_score));
+        let mut earlier = Earlier::default();
+        earlier.keep_now(&at(1_000, 0));
+        // The first find where the wallet stands now is put aside, and every later one in its stead
+        earlier.keep_found(&at(1_500, 1), true);
+        earlier.keep_found(&at(1_500, 2), true);
+        earlier.keep_found(&at(1_500, 3), true);
+        assert_eq!((earlier.kept(), earlier.kept_near()), (vec![1_000, 1_500], vec![]));
+        assert_eq!(back(&mut earlier, 1_530), Some((1_500, 3)));
+        assert_eq!(settled(&earlier, 1_499), Some((1_000, 0)));
+        assert_eq!(settled(&earlier, 1_500), Some((1_500, 3)));
+        // Close above what was put aside last, a moment after it: near where the wallet reads,
+        // and in its stead there as well
+        earlier.keep_found(&at(1_540, 4), true);
+        earlier.keep_found(&at(1_540, 5), true);
+        assert_eq!((earlier.kept(), earlier.kept_near()), (vec![1_000, 1_500], vec![1_540]));
+        assert_eq!(back(&mut earlier, 1_560), Some((1_540, 5)));
+        // What it leaves as its place is still one of the two
+        assert_eq!(settled(&earlier, u64::MAX), Some((1_500, 3)));
+        // The block the wallet stood on left the chain: what was found under it stays
+        assert_eq!(back(&mut earlier, 1_540), Some((1_500, 3)));
+        assert_eq!((earlier.kept(), earlier.kept_near()), (vec![1_000, 1_500], vec![]));
+
+        // On the way to all of it, no more often than the cost allows: one that took a tenth of a
+        // second is followed by the next five seconds later, and by the one that holds it all at once
+        earlier.found_last = Some((Instant::now(), Duration::from_millis(100)));
+        earlier.keep_found(&at(1_500, 7), false);
+        assert_eq!(back(&mut earlier, 1_530), Some((1_500, 3)));
+        earlier.keep_found(&at(1_500, 8), true);
+        assert_eq!(back(&mut earlier, 1_530), Some((1_500, 8)));
+
+        // A wallet too large to keep any near puts it in the stead of the newest of the two
+        earlier.near_off = true;
+        earlier.keep_found(&at(1_560, 6), true);
+        assert_eq!((earlier.kept(), earlier.kept_near()), (vec![1_000, 1_560], vec![]));
+        assert_eq!(back(&mut earlier, 1_570), Some((1_560, 6)));
+
+        // More than a place a node handed out holds, at the block of that place: the wallet's own to leave
+        let mut earlier = Earlier::default();
+        earlier.keep_given(&at(5_000, 0), false);
+        assert_eq!(settled(&earlier, 9_000), None);
+        earlier.keep_found(&at(5_000, 1), true);
+        assert_eq!(earlier.kept(), vec![5_000]);
+        assert_eq!(settled(&earlier, 9_000), Some((5_000, 1)));
     }
 
     fn read_to(blue_score: u64) -> State {
@@ -301,6 +432,38 @@ mod tests {
     }
 
     #[test]
+    fn a_state_put_aside_keeps_its_counted_coins_as_they_were() {
+        let coin = |number: u64| Hash::from_u64_word(number).as_bytes();
+        let mut earlier = Earlier::default();
+        let mut state = read_to(1_000);
+        for number in 0..6_000 {
+            state.dormant.add(coin(number), number, 10);
+        }
+        earlier.keep_now(&state);
+        // Coins woken and spent, and new ones found, a few hundred blocks on
+        (state.cursor, state.blue_score) = (read_to(1_400).cursor, 1_400);
+        for number in 0..500 {
+            assert_eq!(state.dormant.spend(&coin(number)), Some(10));
+        }
+        state.dormant.add(coin(7_000), 7_000, 99);
+        earlier.keep_now(&state);
+        (state.cursor, state.blue_score) = (read_to(1_450).cursor, 1_450);
+        assert_eq!(state.dormant.spend(&coin(5_999)), Some(10));
+        // Back to the newest of the two, then to the one before: each with the coins it had
+        let back = earlier.back_from(state.cursor).unwrap();
+        assert_eq!((back.blue_score, back.dormant.len(), back.dormant.total()), (1_400, 5_501, 55_099));
+        assert_eq!((back.dormant.value_of(&coin(5_999)), back.dormant.value_of(&coin(7_000)), back.dormant.value_of(&coin(3))), (Some(10), Some(99), None));
+        let back = earlier.back_from(back.cursor).unwrap();
+        assert_eq!((back.blue_score, back.dormant.len(), back.dormant.total()), (1_000, 6_000, 60_000));
+        assert_eq!((back.dormant.value_of(&coin(3)), back.dormant.value_of(&coin(7_000))), (Some(10), None));
+        // Written out, the one that is left is the state a wallet saves
+        let (_, settled) = earlier.settled(u64::MAX).unwrap();
+        assert_eq!(bincode::deserialize::<State>(&settled.bytes()).unwrap().dormant.len(), 6_000);
+        // Six thousand coins are too many bytes to keep near where the wallet reads
+        assert!(settled.len() > NEAR_BYTES_AT_MOST && earlier.kept_near().is_empty());
+    }
+
+    #[test]
     fn a_large_wallet_keeps_no_states_near() {
         let start = Instant::now();
         let mut earlier = Earlier::default();
@@ -328,7 +491,7 @@ mod tests {
         assert!(earlier.settled(999).is_none());
         // What it hands out is the state as a wallet saves it
         let (_, saved) = earlier.settled(1_500).unwrap();
-        assert_eq!(bincode::deserialize::<State>(saved).unwrap().blue_score, 1_000);
+        assert_eq!(bincode::deserialize::<State>(&saved.bytes()).unwrap().blue_score, 1_000);
     }
 
     #[test]

@@ -8,6 +8,8 @@
 // window; it has its own way to be started), "forgot" (a folder of its own: a locked wallet is
 // replaced through "Forgot password?").
 (async () => {
+  // This window is driven by a script: it shows newer screens at the script's press, never by itself (`atRest` in src/App.tsx)
+  window.dahbaDriven = true;
   const say = (line) => window.__TAURI_INTERNALS__.invoke("plugin:event|emit", { event: "e2e-report", payload: String(line) });
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const PASSWORD = "correct horse battery";
@@ -31,8 +33,8 @@
       const now = performance.now();
       for (const element of document.querySelectorAll("#root *, dialog, dialog *")) {
         if (element.closest("svg") && element.tagName !== "svg") continue;
-        // The moving part of a running bar, the strip the window is dragged by, and a field that is being pointed at
-        if (element.matches(".bar > i, .titlebar, .missed, .missed *, .check, .check *")) continue;
+        // The moving part of a running bar, the ring of a button at work, the strip the window is dragged by, and a field that is being pointed at
+        if (element.matches(".bar > i, .ring, .titlebar, .missed, .missed *, .check, .check *")) continue;
         let id = ids.get(element);
         if (id === undefined) ids.set(element, (id = next++));
         const style = getComputedStyle(element);
@@ -83,6 +85,18 @@
     element.click();
     await sleep(PACE);
   };
+  /** Receive's Private switch, set on or off */
+  const receivePrivately = async (on) => {
+    const turn = await until("Receive's Private switch", () => one("dialog .private-line .switch"), 10000);
+    if (turn.checked !== on) turn.click();
+    await sleep(PACE);
+  };
+  /** Receive's small mark that puts another address in the place of the one shown */
+  const newAddress = async () => {
+    const mark = await until("the New address mark", () => one('dialog button[aria-label="New address"]:not(:disabled)'), 10000);
+    mark.click();
+    await sleep(PACE);
+  };
   const type = async (input, value) => {
     const kind = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement;
     Object.getOwnPropertyDescriptor(kind.prototype, "value").set.call(input, value);
@@ -108,7 +122,7 @@
   const mine = async (label, said) => {
     await go("Mining");
     await press(".btn", label);
-    await until(`"${said}"`, () => text(one(".card.stack .note")) === said, 120000);
+    await until(`"${said}"`, () => text(one(".card.column .note")) === said, 120000);
   };
   /** Waits for the wallet to have read the chain up to its last block: the figures then stand still. */
   const settled = async () => {
@@ -135,7 +149,8 @@
   // A payment reads "On its way" until a block has it. On the local test network no one mines
   // but this app, so the block is mined here, behind the open window, through the backend.
   const landedAs = async (title) => {
-    await until("the payment to go out", () => one("dialog .done"), 180000);
+    // The window says "Sending" or "Moving" from the press, while the payment is made behind it
+    await until("the payment to go out", () => one("dialog .done") && !["Sending", "Moving"].includes(text(one("dialog h1"))), 180000);
     const reads = () => text(one("dialog h1"));
     for (let blocks = 0; reads() !== title; blocks++) {
       if (reads() !== "On its way") throw new Error(`the window reads "${reads()}", not "On its way" or "${title}"`);
@@ -429,7 +444,7 @@
 
   if (PHASE === "fresh" || PHASE === "restore") {
     await step("first screen", async () => {
-      check(text(one(".hero h1")) === "DAHBA $DAH", "no name on the first screen");
+      check(text(one(".hero h1")) === "DAHBA", "no name on the first screen");
       check(all(".box .btn").length === 2, "two buttons expected");
       return all(".box .btn").map(text).join(" / ");
     });
@@ -438,9 +453,13 @@
   if (PHASE === "restore") {
     await step("restore from the words, no password", async () => {
       await press(".btn", "I already have a wallet");
-      await type(await until("the words box", () => one("textarea")), "not a real phrase at all");
+      // A phrase of another length is turned away before anything is asked of the wallet
+      await type(await until("the words box", () => one("textarea")), `${EXPECT.phrase} ${EXPECT.phrase}`);
       await press(".btn", "Restore wallet");
-      const refused = await until("a refusal of wrong words", () => note(), 10000);
+      await until("a refusal of 24 words", () => one(".note.error") && note() === "A seed phrase has 12 words.", 10000);
+      await type(one("textarea"), "not a real phrase at all but twelve words long it is so");
+      await press(".btn", "Restore wallet");
+      const refused = await until("a refusal of wrong words", () => one(".note.error") && note() !== "A seed phrase has 12 words." && note(), 10000);
       await type(one("textarea"), EXPECT.phrase);
       await press(".btn", "Restore wallet");
       await until("Home", () => one(".total"), 60000);
@@ -450,8 +469,9 @@
     await step("the restored wallet has the same first addresses", async () => {
       await press(".actions .btn", "Receive");
       await until("the Receive window", dialog);
+      await receivePrivately(false);
       const open = text(one(".address"));
-      await press(".segments button", "Private");
+      await receivePrivately(true);
       const hidden = text(one(".address"));
       one(".close").click();
       check(open === EXPECT.publicAddress, `public address ${open} is not ${EXPECT.publicAddress}`);
@@ -483,18 +503,17 @@
   }
 
   if (PHASE === "fresh") {
-    await step("create: 12 and 24 words, the box must be ticked", async () => {
+    await step("create: 12 words, the same ones after going back, the box must be ticked", async () => {
       await press(".btn", "Create a new wallet");
       await until("the words", () => all(".words span").length === 12);
       const first = all(".words span").map(text).join(" ");
-      const height = one(".box").getBoundingClientRect().height;
-      await press(".segments button", "24 words");
-      await until("24 words", () => all(".words span").length === 24);
-      check(one(".box").getBoundingClientRect().height === height, "the screen changed size between 12 and 24 words");
-      await press(".segments button", "12 words");
-      await until("12 words", () => all(".words span").length === 12);
+      check(!one(".setup .segments"), "the words come in more than one length");
+      // Words already written down stay the wallet's words: going back makes no new ones
+      await press(".back", "Back");
+      await press(".btn", "Create a new wallet");
+      await until("the words again", () => all(".words span").length === 12);
       facts.phrase = all(".words span").map(text).join(" ");
-      check(facts.phrase !== first, "the second 12 words are the first ones again");
+      check(facts.phrase === first, "going back made new words");
       check(new Set(facts.phrase.split(" ")).size > 8, "words repeat");
       await press(".btn", "Create wallet");
       check(one(".check.missed") && !one(".total"), "the unticked box was let through");
@@ -533,18 +552,18 @@
       await until("the Receive window", dialog);
       // The remembered pick lives in the web view's storage, which every copy of the app on this
       // Mac shares, the owner's own copy included. So it may start on either, and is left as found.
-      const startKind = text(one(".segments button.on"));
-      check(startKind === "Public" || startKind === "Private", `Receive starts on neither address: ${startKind}`);
-      if (startKind !== "Public") await press(".segments button", "Public");
+      const startedPrivate = one("dialog .private-line .switch").checked;
+      check(!one("dialog .segments"), "Receive has a pick of Public and Private beside its switch");
+      await receivePrivately(false);
       facts.publicAddress = text(one(".address"));
       check(/^dahbasim1q/.test(facts.publicAddress), `public address: ${facts.publicAddress}`);
       check(one(".qr svg"), "no QR code");
       const height = dialog().getBoundingClientRect().height;
-      await press(".segments button", "Private");
+      await receivePrivately(true);
       facts.privateAddress = text(one(".address"));
       check(/^dahbasim1z/.test(facts.privateAddress), `private address: ${facts.privateAddress}`);
       check(Math.abs(dialog().getBoundingClientRect().height - height) < 0.01, "the window changed size between the two addresses");
-      await press(".segments button", startKind);
+      await receivePrivately(startedPrivate);
       one(".close").click();
       await until("the window to close", () => !dialog());
     });
@@ -572,7 +591,7 @@
       withText(".btn", "Mine 200 blocks").click();
       await sleep(0);
       check(withText(".btn", "Mine 1 block").disabled, "a second mining can be started while one runs");
-      await until("Mined 200 blocks", () => text(one(".card.stack .note")) === "Mined 200 blocks", 180000);
+      await until("Mined 200 blocks", () => text(one(".card.column .note")) === "Mined 200 blocks", 180000);
       const took = Date.now() - start;
       await settled();
       watcher.disconnect();
@@ -585,7 +604,7 @@
       const before = number(fact("Blocks"));
       await go("Mining");
       await press(".btn", "Mine 1 block");
-      await until("Mined 1 block", () => text(one(".card.stack .note")) === "Mined 1 block", 60000);
+      await until("Mined 1 block", () => text(one(".card.column .note")) === "Mined 1 block", 60000);
       await go("Settings");
       await until("one more block", () => number(fact("Blocks")) === before + 1, 10000);
     });
@@ -643,7 +662,10 @@
       const before = balance(0);
       await press(".actions .btn", "Send");
       await until("the Send window", dialog);
-      check(/^Public/.test(text(one("dialog .segments button.on"))), `From starts on: ${text(one("dialog .segments button.on"))}`);
+      // One balance and one switch: no pick of which balance pays. Private is on until it is switched off.
+      check(!one("dialog .segments") && one("dialog .privacy .switch")?.checked === true, "Send has no Private switch that starts on");
+      one("dialog .privacy .switch").click();
+      await until("private switched off", () => one("dialog .privacy .switch").checked === false);
       const height = dialog().getBoundingClientRect().height;
       const [address, amount] = [one("dialog input.mono"), one("dialog .amount-input input")];
       await type(address, "nonsense");
@@ -672,7 +694,10 @@
       const before = balance(0);
       await press(".actions .btn", "Send");
       await until("the Send window", dialog);
-      await press("dialog .segments button", /^Private/);
+      // The switch is as it was left, off, and goes back on
+      check(one("dialog .privacy .switch").checked === false, "the Private switch did not stay off");
+      one("dialog .privacy .switch").click();
+      await until("private switched on", () => one("dialog .privacy .switch").checked === true);
       await type(one("dialog input.mono"), facts.publicAddress);
       await type(one("dialog .amount-input input"), "10");
       one("dialog form").requestSubmit();
@@ -686,20 +711,26 @@
     await step("new addresses", async () => {
       await press(".actions .btn", "Receive");
       await until("the Receive window", dialog);
+      await receivePrivately(false);
       const publicBefore = text(one(".address"));
-      await press("dialog .btn", "New address");
+      // The word says how it is private and switches nothing
+      one("dialog .private-line .info").click();
+      await sleep(PACE);
+      check(one("dialog .private-line .switch").checked === false && text(one(".address")) === publicBefore, "the word Private switched the address");
+      check(/private address/.test(text(one("dialog .info-text"))), "the word Private says nothing of itself");
+      await newAddress();
       await until("another public address", () => text(one(".address")) !== publicBefore, 10000);
-      await press(".segments button", "Private");
+      await receivePrivately(true);
       const privateBefore = text(one(".address"));
-      await press("dialog .btn", "New address");
+      await newAddress();
       await until("another private address", () => text(one(".address")) !== privateBefore, 10000);
       one(".close").click();
       await sleep(300);
       // The window opens again on the address it showed last
       await press(".actions .btn", "Receive");
       await until("the Receive window", dialog);
-      check(text(one(".segments button.on")) === "Private", "Receive did not remember Private");
-      await press(".segments button", "Public");
+      check(one("dialog .private-line .switch").checked === true, "Receive did not remember Private");
+      await receivePrivately(false);
       one(".close").click();
       await until("the window to close", () => !dialog());
     });

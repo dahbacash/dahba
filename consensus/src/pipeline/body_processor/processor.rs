@@ -19,6 +19,7 @@ use crate::{
     pipeline::{
         ProcessingCounters,
         deps_manager::{BlockProcessingMessage, BlockTaskDependencyManager, TaskId, VirtualStateProcessingMessage},
+        virtual_processor::work_out_rewards_ahead,
     },
     processes::{coinbase::CoinbaseManager, transaction_validator::TransactionValidator},
 };
@@ -204,6 +205,12 @@ impl BlockBodyProcessor {
                 return Err(e);
             }
         };
+
+        // The rewards its coinbase transaction pays become notes when a later chain block accepts
+        // it: their commitments are worked out meanwhile, off the thread that accepts
+        if let Some(coinbase) = block.transactions.first() {
+            work_out_rewards_ahead(coinbase, &self.thread_pool);
+        }
 
         self.commit_body(block.hash(), block.header.direct_parents(), block.transactions.clone());
 

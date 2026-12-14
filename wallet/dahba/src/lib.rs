@@ -7,7 +7,9 @@
 //! Tokens are held by the same phrase, on the same two sides: [`token`] is the rules every token
 //! follows, [`tokens`] what the wallet reads of them from the chain, [`token_send`] their payments.
 
+mod book;
 mod chain_place;
+mod counted;
 mod earlier;
 mod handed;
 mod keys;
@@ -24,6 +26,7 @@ mod tokens;
 mod tree;
 mod vault;
 
+pub use book::{BookSays, FillAnswer, FillQuestion, WakeAnswer, WakeQuestion};
 pub use chain_place::ChainPlaceLeft;
 pub use dahba_shielded::address::{KeptAddress, REWARD_ADDRESS_KEPT};
 pub use handed::Handed;
@@ -31,10 +34,10 @@ pub use keys::{HashBasedKey, KeyPath, new_phrase};
 pub use market::{Market, Payout, Terms, Trade};
 pub use pace::{Pace, between_saves, rest_after_combining, rest_after_refusals};
 pub use place::{NoPlace, Place};
-pub use send::{Destination, MAX_SPENDS, MAX_TRANSACTIONS, Plan, Source, Unsealed};
-pub use state::{Activity, Added, Dormant, Kind, Line, OwnedNote, Payment, State, Utxo};
-pub use steps::{Forecast, TokenStep};
-pub use token_send::{CARRY, MAX_TOKEN_SPENDS, MarketMove, RESERVE_COINS, TokenPlan};
+pub use send::{Destination, FromBoth, MAX_SPENDS, MAX_TRANSACTIONS, Plan, Source, Unsealed};
+pub use state::{Activity, Added, Dormant, Kept, Kind, Line, Made, Owed, OwnedNote, Payment, State, Utxo};
+pub use steps::{Forecast, TokenFrom, TokenStep};
+pub use token_send::{CARRY, BuiltCoins, MAX_TOKEN_SPENDS, MarketMove, ProvenCoins, RESERVE_COINS, TokenPlan};
 pub use tokens::{Holding, MarketAt, MarketStep, Noted, TokenActivity, TokenBalance, TokenPool, Tokens};
 pub use vault::Vault;
 
@@ -51,6 +54,7 @@ use kaspa_rpc_core::{
     RpcOptionalTransaction, api::rpc::RpcApi,
 };
 use kaspa_txscript::{extract_script_pub_key_address, pay_to_address_script, pay_to_script_hash_script, quantum::Scheme};
+use book::{Book, Found};
 use earlier::Earlier;
 use keys::Keys;
 use rayon::prelude::*;
@@ -219,7 +223,12 @@ enum Reserved {
 
 /// How an app hands back the state it wrote down of this wallet a while ago (see
 /// [`Wallet::settled`]). Asked only when the wallet has to step back and has nothing put aside.
-pub type ReadSaved = Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+pub type ReadSaved = Box<dyn Fn() -> Option<Saved> + Send + Sync>;
+
+/// A state of the wallet as an app writes it down ([`Wallet::settled`]) and hands it back
+/// ([`Wallet::go_back_to_saved`]): [`Kept::bytes`] is what goes to the file, [`Wallet::saved`]
+/// reads the file back. Held in memory it shares the wallet's counted coins.
+pub type Saved = std::sync::Arc<Kept>;
 
 /// Why a wallet stepped back in what it had read of the chain
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +322,11 @@ pub struct Wallet {
     lean: Lean,
     /// Whether the blocks that hold nothing for the wallet are passed over (see [`Skip`])
     skip: Skip,
+    /// What finds the wallet's block rewards in a node's book of them (see [`book`]), and makes
+    /// the coins it only counts into notes
+    book: Arc<Book>,
+    /// From how long a stretch on the wallet reads the rewards after ([`Self::owe_rewards_from`])
+    owes_from: u64,
     /// How many notes the wallet keeps before a reward of its own is only counted (see
     /// [`Self::keep_awake_at_most`])
     awake_at_most: Option<usize>,
@@ -367,6 +381,7 @@ impl Wallet {
             params.token_pools_activation = kaspa_consensus_core::config::params::ForkActivation::never();
         }
         let (scripts, owners) = (Scripts::new(), Owners::new());
+        let book = Arc::new(keys.book());
         let mut wallet = Self {
             keys,
             params,
@@ -380,6 +395,8 @@ impl Wallet {
             earlier: Earlier::default(),
             lean: Lean::default(),
             skip: Skip::default(),
+            book,
+            owes_from: book::OWES_FROM,
             awake_at_most: None,
             turns_past: false,
             spends: None,
@@ -678,7 +695,7 @@ impl Wallet {
                 && saved.partial == now.partial
                 && saved.tokens.followed == now.tokens.followed
         };
-        let saved = read().and_then(|bytes| bincode::deserialize::<State>(&bytes).ok()).filter(fits);
+        let saved = read().and_then(|saved| saved.state()).filter(fits);
         self.saved_is_stale = saved.is_none();
         saved
     }
@@ -699,8 +716,14 @@ impl Wallet {
     /// when the newest blocks change places. For the app to write down beside what it saves,
     /// and to hand back through [`Self::go_back_to_saved`] the next time the wallet opens.
     /// `None` until the wallet has read on that far from a state it put aside.
-    pub fn settled(&self, under: u64) -> Option<(u64, &[u8])> {
-        self.earlier.settled(self.state.blue_score.saturating_sub(under))
+    pub fn settled(&self, under: u64) -> Option<(u64, Saved)> {
+        self.earlier.settled(self.state.blue_score.saturating_sub(under)).map(|(blue_score, kept)| (blue_score, kept.clone()))
+    }
+
+    /// What an app wrote down of this wallet ([`Self::settled`]), read back from its bytes, to
+    /// hand to [`Self::go_back_to_saved`]. `None` for bytes that are no state.
+    pub fn saved(&self, written: &[u8]) -> Option<Saved> {
+        Kept::read(written, &self.state).map(std::sync::Arc::new)
     }
 
     /// Whether what the app wrote down ([`Self::settled`]) is of no use any more: the wallet has
@@ -896,9 +919,18 @@ impl Wallet {
             let (read, more) = self.sync_step(rpc).await?;
             changed |= read;
             if !more {
-                return Ok(changed);
+                break;
             }
         }
+        // The rewards of a long stretch it took at once: all of them, before it says it has caught up
+        while let Some(question) = self.fill_question() {
+            let answer = Self::fill_ask(rpc, &question).await;
+            if answer.is_nothing() {
+                break;
+            }
+            changed |= self.fill_apply(answer);
+        }
+        Ok(changed)
     }
 
     /// One step of catching up: one question to the node, and what it answered applied. Returns
@@ -927,7 +959,17 @@ impl Wallet {
         // before it was made instead, and that question says up to where.
         let up_to = self.made_at.filter(|_| self.passes_to_where_made()).map(|(newest, _)| newest);
         let skip = up_to.is_some() || (self.skip.allowed && self.skip.due && self.made_at.is_none());
-        SyncQuestion { cursor: self.state.cursor, start, behind, lean: self.lean.asks(), skip, up_to }
+        // The rewards of what is passed over, from the node's book: not for a wallet made new
+        // that gets past the chain of before it was made, where none can be its own
+        let book = (skip && self.skip.book && up_to.is_none()).then(|| self.book.clone());
+        // A long stretch is taken at once and its rewards read after, where the wallet owes
+        // itself none yet, or only those of the stretch that ends here and none of them read
+        let owes = match self.state.owed.as_ref() {
+            Some(owed) => owed.read_from.is_none() && Some(owed.high) == self.state.cursor,
+            None => true,
+        };
+        let owes = owes.then_some((self.state.blue_score, self.owes_from));
+        SyncQuestion { cursor: self.state.cursor, start, behind, lean: self.lean.asks(), skip, up_to, book, owes }
     }
 
     /// Whether this wallet, made new on a network with tokens, still has the chain of before it
@@ -948,7 +990,33 @@ impl Wallet {
     /// wallet that passes over a reward of its own does not find it until it reads the chain
     /// again from its first block, so: only ever where the app knows.
     pub fn pass_over_rewards(&mut self, yes: bool) {
-        self.skip = Skip { allowed: yes, due: yes, passed: self.skip.passed, refused: 0 };
+        self.skip = Skip { allowed: yes, due: yes, passed: self.skip.passed, refused: 0, book: false };
+    }
+
+    /// Has the wallet pass over the blocks that hold rewards and nothing else all the same
+    /// where a reward may be its own (`true`): it takes the rewards of those blocks from the
+    /// node's book of them (`kaspa_consensus_core::wallet_book`), each address held against its
+    /// key, and counts the ones that are its own. What it knows is then all the chain holds for
+    /// its phrase, as when it reads every block. A node that has no book is read block by block.
+    pub fn read_rewards_from_book(&mut self, yes: bool) {
+        self.skip = Skip { allowed: yes, due: yes, passed: self.skip.passed, refused: 0, book: yes };
+    }
+
+    /// Whether the wallet takes its rewards from a node's book ([`Self::read_rewards_from_book`])
+    pub fn reads_rewards_from_book(&self) -> bool {
+        self.skip.book
+    }
+
+    /// Whether a node that says this revision of its API has a book of block rewards
+    pub fn node_has_book(revision: (u16, u16)) -> bool {
+        revision >= book::BOOK_SINCE
+    }
+
+    /// From how long a stretch on (in blocks, by blue score) the wallet takes what it passes
+    /// over at once and reads the stretch's rewards from the book after, the newest first
+    /// ([`Self::fill_question`]). A shorter one it takes with its rewards.
+    pub fn owe_rewards_from(&mut self, blocks: u64) {
+        self.owes_from = blocks;
     }
 
     /// Whether a node that says this revision of its API answers a wallet that passes over
@@ -985,6 +1053,8 @@ impl Wallet {
             earlier: Earlier::default(),
             lean: Lean::default(),
             skip: Skip::default(),
+            book: Arc::new(self.keys.book()),
+            owes_from: self.owes_from,
             awake_at_most: self.awake_at_most,
             turns_past: self.turns_past,
             spends: None,
@@ -1053,7 +1123,7 @@ impl Wallet {
     pub fn read_again(&mut self) {
         self.read_anew(Why::Asked);
         self.lean.owe();
-        self.skip = Skip { allowed: self.skip.allowed, due: self.skip.allowed, passed: self.skip.passed, refused: 0 };
+        self.skip = Skip { allowed: self.skip.allowed, due: self.skip.allowed, passed: self.skip.passed, refused: 0, book: self.skip.book };
     }
 
     /// Has the wallet keep at most this many notes before a reward of its own is only counted
@@ -1155,7 +1225,41 @@ impl Wallet {
             // A wallet made new is left under the block it was made at: that far below the newest.
             // Both asked at once, as every question is a trip to the node and back.
             let (node, behind) = futures::join!(rpc.get_server_info(), Self::behind_of(rpc, question.up_to, question.behind));
-            let knows = node.is_ok_and(|node| (node.rpc_api_version, node.rpc_api_revision) >= SKIP_SINCE);
+            let revision = node.ok().map(|node| (node.rpc_api_version, node.rpc_api_revision));
+            if let Some(book) = &question.book {
+                // A node of before the book is read block by block
+                let (true, Some(behind)) = (revision.is_some_and(|revision| revision >= book::BOOK_SINCE), behind) else {
+                    return SyncAnswer::Skip(None);
+                };
+                let start = question.start;
+                // The answer that passes over is asked for once for the stretch, and kept while
+                // the stretch's rewards are found: a little of that with every question
+                let owes = question.owes;
+                let step = book
+                    .work(rpc, start, async || {
+                        let answer = rpc.get_wallet_skip_short(start, behind).await.ok()?;
+                        let skip = (!answer.removed).then(|| wallet_skip::decode_short(&answer.skip)).flatten();
+                        // Where the answer leaves the wallet, and how far that is: an answer
+                        // the node cut short is of a long stretch
+                        let to = skip.as_ref().and_then(|skip| match &skip.end {
+                            Some(end) => Some((end.hash, Some(end.blue_score))),
+                            None => skip.steps.last().map(|step| (step.block.hash, None)),
+                        });
+                        let owing = match (owes, to) {
+                            (Some((from, least)), Some((_, to))) => to.is_none_or(|to| to.saturating_sub(from) >= least),
+                            _ => false,
+                        };
+                        Some((answer, to.map(|(hash, _)| hash), owing))
+                    })
+                    .await;
+                return match step {
+                    book::Step::More => SyncAnswer::Reading,
+                    book::Step::Done(answer, found) => SyncAnswer::SkipWithRewards(answer, found),
+                    book::Step::Owing(answer) => SyncAnswer::SkipOwing(answer),
+                    book::Step::Failed | book::Step::Gone => SyncAnswer::Skip(None),
+                };
+            }
+            let knows = revision.is_some_and(|revision| revision >= SKIP_SINCE);
             let answer = match (knows, behind) {
                 (true, Some(behind)) => rpc.get_wallet_skip_short(question.start, behind).await.ok(),
                 _ => None,
@@ -1211,7 +1315,11 @@ impl Wallet {
             self.state.tokens.followed = self.follows_tokens();
         }
         let (removed, read) = match answer {
-            SyncAnswer::Skip(answer) => return Ok(self.pass_over(answer)),
+            SyncAnswer::Skip(answer) => return Ok(self.pass_over(answer, None, false)),
+            SyncAnswer::SkipWithRewards(answer, found) => return Ok(self.pass_over(Some(answer), Some(found), false)),
+            SyncAnswer::SkipOwing(answer) => return Ok(self.pass_over(Some(answer), Some(Vec::new()), true)),
+            // The book of rewards is being read: nothing new yet, and more to come
+            SyncAnswer::Reading => return Ok((false, true)),
             SyncAnswer::Lean(Ok(GetWalletChainResponse { removed, blocks, .. })) => match lean::stretch(&blocks) {
                 Some(stretch) => {
                     self.lean.answered();
@@ -1340,9 +1448,19 @@ impl Wallet {
     /// not hold together leaves the wallet as it was, to read on block by block. What the wallet
     /// ends with is held against the chain's tree once it has read the last stretch
     /// (`tree_is_the_chains`).
-    fn pass_over(&mut self, answer: Option<GetWalletSkipResponse>) -> (bool, bool) {
+    ///
+    /// `found`: for a wallet that takes its rewards from the node's book
+    /// ([`Self::read_rewards_from_book`]), the rewards of the blocks the answer passes over that
+    /// are its own. They are counted before the answer's blocks are applied: one that a payment
+    /// of the stretch spends leaves with that payment.
+    ///
+    /// `owing`: the stretch is a long one, taken without its rewards, which the wallet owes
+    /// itself from here on (`state::Owed`) and reads from the book after.
+    fn pass_over(&mut self, answer: Option<GetWalletSkipResponse>, found: Option<Vec<Found>>, owing: bool) -> (bool, bool) {
         // Asked once; again only after another long stretch read block by block
         self.skip.due = false;
+        // Without the rewards of what it passes over, such a wallet passes over nothing
+        let answer = answer.filter(|_| !self.skip.book || found.is_some() || self.passes_to_where_made());
         // A node that does not know the question, or could not answer now: its tree is a moment
         // behind the chain (it was just started), or another wallet's question has it. That
         // passes in a second or two and reading block by block takes many, so it is asked
@@ -1379,7 +1497,14 @@ impl Wallet {
         let transactions = || steps.iter().flat_map(|(_, _, _, block)| block.accepted_transactions.iter());
         let passed = (|| {
             let mut rewards = self.told(Rewards::of_given(transactions(), &self.keys, &leaves)?.with_payments(transactions(), &self.keys)?);
+            if owing && rewards.owed.is_none() {
+                rewards.owed = Some(Default::default());
+            }
             let mut state = self.state.clone();
+            let low = state.cursor.unwrap_or(self.params.genesis.hash);
+            if let Some(found) = &found {
+                state.count_rewards(found);
+            }
             let mut passed = 0u64;
             // Tokens are looked for in the blocks the answer names as in any block: every block
             // that holds a transaction is one of them
@@ -1404,6 +1529,16 @@ impl Wallet {
                 state.cursor = Some(*hash);
                 state.blue_score = *blue_score;
                 state.daa_score = *daa_score;
+            }
+            if found.as_ref().is_some_and(|found| !found.is_empty()) {
+                state.order_rewards();
+            }
+            if let (true, Some(high)) = (owing, state.cursor.filter(|high| *high != low)) {
+                match state.owed.as_mut().filter(|owed| owed.read_from.is_none() && owed.high == low) {
+                    // The stretch goes on from the one before, none of whose rewards are read
+                    Some(owed) => owed.high = high,
+                    None => state.owed.0 = Some(Owed { low, high, ..Owed::default() }),
+                }
             }
             (state.cursor != self.state.cursor).then_some((state, passed, rewards))
         })();
@@ -1442,12 +1577,30 @@ impl Wallet {
     fn told(&self, mut rewards: Rewards) -> Rewards {
         rewards.awake_at_most = self.awake_at_most;
         rewards.spent = self.spends.is_some().then(Default::default);
+        // While the wallet owes itself rewards: one found later that a payment of these blocks
+        // spent is not counted
+        rewards.owed = self.state.owed.is_some().then(Default::default);
         rewards
     }
 
     /// Keeps the nullifiers of the payments of a stretch that was applied (see [`Self::keep_spends`]).
     /// Past [`SPENDS_AT_MOST`] none are kept any more: whoever asked is told so by [`Self::spends`].
     fn keep_spent(&mut self, rewards: &Rewards) {
+        if let (Some(owed), Some(paid)) = (self.state.owed.as_mut(), rewards.owed.as_ref()) {
+            for (payment, shown) in paid.lock().expect("nothing fails with it held").drain(..) {
+                let number = owed.payments.len() as u32;
+                owed.payments.push(payment);
+                owed.spent.extend(shown.into_iter().map(|nullifier| (nullifier, number)));
+            }
+            // More payments than a wallet keeps the nullifiers of: what it owes itself it
+            // finds by reading every block, as wallets did before nodes had a book
+            if owed.spent.len() > SPENDS_AT_MOST {
+                self.skip = Skip::default();
+                self.read_anew(Why::Asked);
+                self.lean.owe();
+                return;
+            }
+        }
         let (Some(spends), Some(spent)) = (self.spends.as_mut(), rewards.spent.as_ref()) else { return };
         spends.extend(spent.lock().expect("nothing fails with it held").drain(..));
         if spends.len() > SPENDS_AT_MOST {
@@ -1525,6 +1678,9 @@ struct Skip {
     passed: u64,
     /// How many times in a row the node gave no answer to the question
     refused: u8,
+    /// A reward may be this wallet's, and it takes those of the blocks it passes over from the
+    /// node's book of them ([`Wallet::read_rewards_from_book`])
+    book: bool,
 }
 
 impl Skip {
@@ -1612,6 +1768,11 @@ pub struct SyncQuestion {
     /// For a wallet made new that passes over the chain of before: the block it was made at,
     /// under which the answer has to leave it
     up_to: Option<kaspa_hashes::Hash>,
+    /// For a wallet that takes the rewards of what it passes over from the node's book
+    book: Option<Arc<Book>>,
+    /// Where such a wallet may take a long stretch at once and read its rewards after: the
+    /// blue score it stands at, and from how many blocks on a stretch is a long one
+    owes: Option<(u64, u64)>,
 }
 
 /// The node's answer to a [`SyncQuestion`]
@@ -1619,6 +1780,13 @@ pub enum SyncAnswer {
     /// To the question that passes over what holds nothing for the wallet. `None` from a node
     /// that does not know it, or could not answer.
     Skip(Option<GetWalletSkipResponse>),
+    /// The same for a wallet that takes its rewards from the node's book, with the rewards of
+    /// the blocks passed over that are its own
+    SkipWithRewards(GetWalletSkipResponse, Vec<Found>),
+    /// The same of a long stretch: taken now, its rewards read from the book after
+    SkipOwing(GetWalletSkipResponse),
+    /// The book is being read for the stretch: the question is asked again
+    Reading,
     /// To the lean way of asking
     Lean(Result<GetWalletChainResponse, RpcError>),
     /// To the general way. `found`: what the asking found out about the node, `Some(false)` that
@@ -1676,19 +1844,19 @@ mod tests {
         wallet.pass_over_rewards(true);
         for _ in 0..Skip::ASKS_AGAIN {
             assert!(wallet.sync_question().skip);
-            assert_eq!(wallet.pass_over(None), (false, true));
+            assert_eq!(wallet.pass_over(None, None, false), (false, true));
         }
         // Once more, and it reads block by block
         assert!(wallet.sync_question().skip);
-        assert_eq!(wallet.pass_over(None), (false, true));
+        assert_eq!(wallet.pass_over(None, None, false), (false, true));
         assert!(!wallet.sync_question().skip);
         assert!(wallet.passes_over_rewards());
 
         // An answer in between: nothing to pass over yet, from the first block
         wallet.pass_over_rewards(true);
-        assert_eq!(wallet.pass_over(None), (false, true));
+        assert_eq!(wallet.pass_over(None, None, false), (false, true));
         let nothing = wallet_skip::encode_short(&WalletSkipShort::default());
-        assert_eq!(wallet.pass_over(Some(GetWalletSkipResponse { removed: false, skip: nothing })), (false, true));
+        assert_eq!(wallet.pass_over(Some(GetWalletSkipResponse { removed: false, skip: nothing }), None, false), (false, true));
         assert!(!wallet.sync_question().skip);
         assert_eq!(wallet.skip.refused, 0);
     }
@@ -1999,7 +2167,7 @@ mod tests {
 
         // Opened anew with nothing put aside, it goes back to what the app wrote down before
         wallet.earlier.clear();
-        let written = bincode::serialize(&State { cursor: block(5), blue_score: 500, ..whole.clone() }).unwrap();
+        let written = wallet.saved(&bincode::serialize(&State { cursor: block(5), blue_score: 500, ..whole.clone() }).unwrap()).unwrap();
         wallet.go_back_to_saved(Box::new(move || Some(written.clone())));
         (wallet.state.cursor, wallet.state.blue_score) = (block(9), 900);
         wallet.go_back(Why::BlockLeft);
@@ -2060,14 +2228,14 @@ mod tests {
         // A node that gives no answer is asked a few times, and then read block by block
         for _ in 0..=Skip::ASKS_AGAIN {
             assert!(with_tokens.passes_to_where_made());
-            assert_eq!(with_tokens.pass_over(None), (false, true));
+            assert_eq!(with_tokens.pass_over(None, None, false), (false, true));
         }
         assert!(!with_tokens.passes_to_where_made() && !with_tokens.sync_question().skip);
         // And so is one whose answer does not hold together
         let mut with_tokens = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
         with_tokens.made_new(newest);
         let nothing = GetWalletSkipResponse { removed: false, skip: vec![1, 2, 3] };
-        assert_eq!(with_tokens.pass_over(Some(nothing)), (false, true));
+        assert_eq!(with_tokens.pass_over(Some(nothing), None, false), (false, true));
         assert!(!with_tokens.passes_to_where_made() && !with_tokens.sync_question().skip);
         // Without tokens it begins where it was made, as before
         assert!(!new_wallet_without_tokens_passes(newest));

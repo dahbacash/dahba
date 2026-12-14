@@ -30,8 +30,6 @@ body {
   color: var(--text);
   font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", sans-serif;
   -webkit-font-smoothing: antialiased;
-  user-select: none;
-  cursor: default;
   overflow: hidden;
 }
 
@@ -42,6 +40,20 @@ a,
 .check input,
 .switch {
   cursor: pointer;
+}
+
+/* Text on a screen can be marked and copied. What is pressed or dragged is not text to mark */
+button,
+.check,
+.switch,
+.titlebar {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+button:disabled,
+.titlebar {
+  cursor: default;
 }
 
 /* What the keyboard is on is outlined; a click leaves no ring behind */
@@ -356,7 +368,8 @@ button.status[aria-expanded="true"] {
   padding: 18px;
 }
 
-.stack {
+/* A card whose parts stand one under the other. Not `.stack`: that name lays its parts on one another */
+.column {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -534,6 +547,56 @@ button {
   transition: opacity 0.4s ease-in 0.4s;
 }
 
+/* A button that shows its own work (`Button`): a little darker, and a ring turns where its words
+   were. Work that is over within a moment shows nothing: the look comes in after that moment. */
+.btn.works {
+  position: relative;
+}
+
+.btn.works > .words {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transition: opacity 0.12s ease-out;
+}
+
+.btn.works > .ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 18px;
+  height: 18px;
+  margin: -9px 0 0 -9px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  opacity: 0;
+  transition: opacity 0.12s ease-out;
+}
+
+/* Under the line that says what went wrong, with the room a bar once had between them: every
+   window is the size it was */
+.foot > .note + .btn.works {
+  margin-top: 12px;
+}
+
+.btn.working:disabled {
+  opacity: 1;
+  filter: brightness(0.8);
+  transition: filter 0.15s ease-in 0.15s;
+}
+
+.btn.working > .words {
+  opacity: 0;
+  transition: opacity 0.15s ease-in 0.15s;
+}
+
+.btn.working > .ring {
+  opacity: 1;
+  transition: opacity 0.15s ease-in 0.15s;
+  animation: turn 0.7s linear infinite;
+}
+
 .btn.primary {
   border: 0;
   color: #17130a;
@@ -640,13 +703,50 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
-.amount-input span {
+.amount-input > span {
   position: absolute;
   right: 12px;
   top: 50%;
   transform: translateY(-50%);
   color: var(--muted);
   font-weight: 600;
+}
+
+/* What an amount of coins is worth, in brackets after it. It stays in one piece. */
+.worth {
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* In a line of figures the worth goes where there is no room for it: the line stays one line */
+.lines .row .priced {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  column-gap: 0.3em;
+  height: 20px;
+  line-height: 20px;
+  overflow: hidden;
+}
+
+.lines .row .priced .coins {
+  white-space: nowrap;
+}
+
+/* The name of such a line keeps its one line: the worth gives way first */
+.lines .row:has(.priced) > .muted {
+  flex: none;
+  white-space: nowrap;
+}
+
+.amount-input .worth {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.done .sum .worth {
+  font-size: 15px;
 }
 
 .segments {
@@ -702,6 +802,25 @@ textarea {
   box-shadow: inset 0 0 0 1px #3a3a40;
 }
 
+/* Private, on or off, in Send and under an address in Receive: the word, which says how it is
+   private and switches nothing, and its switch right after it. No box: it is one line of the form. */
+.privacy,
+.private-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+
+/* Its room where there is nothing to switch: dollars on another network */
+.privacy.spare,
+.private-line.spare {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 /* From one balance to the other */
 .route {
   display: inline-flex;
@@ -730,6 +849,11 @@ textarea {
   min-width: 84px;
 }
 
+.btn.copied,
+.btn.copied:hover:not(:disabled) {
+  color: var(--green);
+}
+
 .lines {
   display: flex;
   flex-direction: column;
@@ -739,6 +863,11 @@ textarea {
 
 .lines .row {
   justify-content: space-between;
+}
+
+/* A line that is not there keeps its room */
+.lines .row.spare {
+  visibility: hidden;
 }
 
 /* A line keeps its height while its figure is still being worked out */
@@ -760,6 +889,30 @@ textarea {
 
 .note.error {
   color: var(--red);
+}
+
+/* The code a person reads out when asking for help: marked whole by one click */
+.support-code {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+  color: var(--text);
+  -webkit-user-select: all;
+  user-select: all;
+}
+
+/* Keeps the room of its longest words (`data-holds`), so that a shorter message in their place moves nothing */
+.note.holds {
+  display: grid;
+}
+
+.note.holds > span,
+.note.holds::after {
+  grid-area: 1 / 1;
+}
+
+.note.holds::after {
+  content: attr(data-holds);
+  visibility: hidden;
 }
 
 /* Something that was done */
@@ -1010,8 +1163,21 @@ textarea {
   white-space: nowrap;
 }
 
-.amt.in {
+.amt.in,
+.amt.swap {
   color: var(--green);
+}
+
+/* A swap: what was paid, under what came */
+.table .amt.swap {
+  text-align: right;
+}
+
+.table .amt .paid {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
 }
 
 .table .age {
@@ -1087,6 +1253,17 @@ textarea {
   color: var(--gold-hi);
 }
 
+/* What was copied says so in green, with a tick where the copy mark was */
+.copy .copied,
+.copy:hover .copied {
+  color: var(--green);
+}
+
+.copy .copied svg,
+.copy:hover .copied svg {
+  opacity: 1;
+}
+
 /* A transaction's id and, after it, the mark that opens its page on the explorer */
 .ref {
   display: flex;
@@ -1157,14 +1334,43 @@ textarea {
 }
 
 .sheet {
-  padding: 18px 22px 22px;
+  /* The room under a window's last line, which its foot keeps clear */
+  --under: 22px;
+  padding: 18px 22px var(--under);
+}
+
+/* A form and, unseen in the same place, the form of the window's other coin: the window is as tall
+   as the taller of the two */
+.stack {
+  display: grid;
+}
+
+.stack > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.stack > .sizer {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* The shorter of the two keeps its button at the foot of the window */
+.stack > .form > .foot {
+  margin-top: auto;
 }
 
 .sheet > header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  /* As tall with no name in it as with one: the end of a flow says what happened in its middle */
+  min-height: 34px;
   padding-bottom: 2px;
+}
+
+.sheet > header > .close {
+  margin-left: auto;
 }
 
 .close {
@@ -1197,52 +1403,311 @@ textarea {
   gap: 8px;
 }
 
-/* What a payment came to, once it is sent. It takes the room the form had. */
+/* In a window that is taller than the screen has room for, the foot stays on the window's lower
+   edge and the rest moves under it: the main button is never out of sight or out of reach */
+.dialog .foot {
+  position: sticky;
+  bottom: var(--under);
+  z-index: 1;
+  background: var(--panel);
+}
+
+/* The room under it and a soft edge above it, so that nothing shows through around it */
+.dialog .foot::before,
+.dialog .foot::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  pointer-events: none;
+}
+
+.dialog .foot::before {
+  bottom: 100%;
+  height: 10px;
+  background: linear-gradient(transparent, var(--panel));
+}
+
+.dialog .foot::after {
+  top: 100%;
+  height: var(--under);
+  background: var(--panel);
+}
+
+/* A box that takes the keyboard is brought up clear of the foot */
+.dialog {
+  scroll-padding-bottom: 120px;
+}
+
+/* ---------- a short screen ---------- */
+
+/* The extension's popup is 600 high, and so are the app's smallest window and a phone's browser
+   with its bars showing. Send and Receive keep the room of their tallest form, which is more than
+   that. So on a short screen a window takes nearly all the height and its parts stand closer:
+   every window is there whole, with nothing to scroll to. */
+@media (max-height: 710px) {
+  .dialog {
+    max-height: calc(100% - 16px);
+  }
+
+  .sheet {
+    --under: 12px;
+    gap: 10px;
+    padding-top: 12px;
+  }
+
+  .dialog .form {
+    gap: 10px;
+  }
+
+  .dialog .segments button {
+    padding-block: 6px;
+  }
+
+  .dialog .lines,
+  .dialog .foot {
+    gap: 6px;
+  }
+
+  .dialog .btn.big {
+    padding-block: 11px;
+  }
+}
+
+/* How a flow ended. It takes the room the form had, and stands in its middle: the ring, what
+   happened in a word, the amount, one line more. It comes in softly where the form was. */
 .done {
   flex: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 18px 0;
+  gap: 4px;
+  padding: 14px 0;
+  text-align: center;
+  animation: arrive 0.28s ease-out both;
 }
 
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+
+/* The ring. Green and closed around a tick once the payment is there. */
 .tick {
+  position: relative;
   display: grid;
   place-items: center;
-  width: 52px;
-  height: 52px;
-  margin-bottom: 6px;
+  flex: none;
+  width: 80px;
+  height: 80px;
+  margin-bottom: 14px;
   border-radius: 50%;
-  background: rgba(116, 211, 155, 0.14);
+  background: rgba(116, 211, 155, 0.12);
   color: var(--green);
+  transition:
+    background-color 0.4s ease,
+    color 0.4s ease;
 }
 
-/* Sent, and in no block yet */
+/* Sent, and in no block yet: gold, open, and turning */
 .tick.coming {
-  background: rgba(255, 255, 255, 0.07);
-  color: var(--muted);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--gold);
+}
+
+/* It could not be done */
+.tick.coming.failed {
+  background: rgba(239, 115, 98, 0.12);
+  color: var(--red);
+}
+
+.tick .ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  animation: turn 1.1s linear infinite;
+}
+
+/* As it closes it swells for a moment, by itself: what is in it keeps its size and its place */
+.tick:not(.coming) .ring {
+  animation:
+    turn 1.1s linear infinite,
+    landed 0.5s ease-out 0.1s both;
+}
+
+/* Closed, it looks the same however it is turned */
+.tick.still .ring {
+  animation: none;
+}
+
+.tick .ring circle {
+  fill: none;
+  stroke-width: 3;
+}
+
+.tick .track {
+  stroke: rgba(255, 255, 255, 0.07);
+}
+
+.tick .arc {
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-dasharray: 100;
+  stroke-dashoffset: 0;
+  transition: stroke-dashoffset 0.5s ease;
+}
+
+.tick.coming .arc {
+  stroke-dashoffset: 74;
+}
+
+.tick.coming.failed .arc {
+  stroke-dashoffset: 0;
+}
+
+/* What is in the ring: the way the coins go while they are on their way, then the tick */
+.tick .mark {
+  grid-area: 1 / 1;
+  display: grid;
+  place-items: center;
+}
+
+.tick .mark svg,
+.tick svg.mark {
+  width: 30px;
+  height: 30px;
+}
+
+.tick .way {
+  opacity: 0;
+  transform: scale(0.5);
+  transition:
+    opacity 0.2s ease,
+    transform 0.2s ease;
+}
+
+.tick.coming .way {
+  opacity: 1;
+  transform: none;
+}
+
+.tick .ok {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* The tick is drawn, from its short stroke to the end of its long one */
+.tick .ok path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+  animation: drawn 0.32s ease-out 0.18s both;
+}
+
+.tick.coming .ok path {
+  stroke-dashoffset: 1;
+  animation: none;
+}
+
+@keyframes drawn {
+  from {
+    stroke-dashoffset: 1;
+  }
+}
+
+@keyframes landed {
+  40% {
+    scale: 1.07;
+  }
 }
 
 .table .tr.coming .amt {
   color: var(--muted);
 }
 
-.tick svg {
-  width: 26px;
-  height: 26px;
+/* What happened, in a word. The next word comes in where the last one stood. */
+.done h1 {
+  font-size: 24px;
+  line-height: 32px;
+  animation: said 0.25s ease-out both;
+}
+
+@keyframes said {
+  from {
+    opacity: 0;
+  }
 }
 
 .done .sum {
-  font-size: 26px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-size: 17px;
+  line-height: 24px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
 .done .kind-name {
   color: var(--muted);
+}
+
+/* The lines under it are one card, and come in with it */
+.done + .lines {
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--panel-2);
+  animation: arrive 0.28s ease-out 0.05s both;
+}
+
+/* Each of its lines is one line, in the narrowest window too: a name or an id that broke in two
+   when something came in beside it would move everything above it */
+.done + .lines .row > .muted,
+.done + .lines .copy > span {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* The explorer has a page for a payment once a block has it. Its mark then comes in at the end of
+   the line, which has the room: the id gives way to it in one soft step, and nothing else moves. */
+.done + .lines .explore {
+  transition:
+    width 0.3s ease,
+    margin 0.3s ease,
+    opacity 0.3s ease;
+}
+
+.ref.early .explore {
+  width: 0;
+  margin-inline: -4px;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    width 0.3s ease,
+    margin 0.3s ease,
+    opacity 0.3s ease,
+    visibility 0s 0.3s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .done,
+  .done h1,
+  .done + .lines,
+  .tick .ring,
+  .tick:not(.coming) .ring,
+  .tick .ok path {
+    animation: none;
+  }
+
+  .tick,
+  .tick .arc,
+  .tick .way,
+  .done + .lines .explore {
+    transition: none;
+  }
 }
 
 /* ---------- receive ---------- */
@@ -1383,6 +1848,29 @@ select.pick:focus-visible {
 
 .info:hover,
 .info[aria-expanded="true"] {
+  color: var(--text);
+}
+
+/* With the name inside it: the word in the row's own letters, and the "i" after it in grey */
+.info.worded {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 4px 0;
+  border-radius: 6px;
+  color: inherit;
+  cursor: help;
+}
+
+.info.worded > svg {
+  color: var(--muted);
+}
+
+.info.worded:hover > svg,
+.info.worded[aria-expanded="true"] > svg {
   color: var(--text);
 }
 
@@ -2117,6 +2605,10 @@ label.swap-box:focus-within {
   color: var(--gold-hi);
 }
 
+.address-line .address-copy.copied {
+  color: var(--green);
+}
+
 .chain-logo {
   width: 18px;
   height: 18px;
@@ -2157,4 +2649,86 @@ label.swap-box:focus-within {
   border-radius: 2px;
   background: linear-gradient(90deg, var(--gold-lo), var(--gold-hi));
   animation: slide 1.1s ease-in-out infinite;
+}
+
+/* Under an address in Receive: at its start the switch that makes it the wallet's private one,
+   at its end the small mark that puts another address in its place */
+.under-address {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 32px;
+}
+
+/* With no switch before it, the mark still stands at the end */
+.under-address > .new-address {
+  margin-left: auto;
+}
+
+/* Its room to press is larger than the mark, and the line keeps its height all the same */
+.new-address {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin: -4px -6px -4px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+}
+
+.new-address svg {
+  width: 16px;
+  height: 16px;
+}
+
+.new-address:hover {
+  color: var(--gold-hi);
+}
+
+.new-address:focus-visible {
+  outline: 2px solid var(--gold-lo);
+  outline-offset: -4px;
+}
+
+/* While the address is made. Not before a moment has gone: most are made within it. */
+.new-address.turning {
+  color: var(--muted);
+}
+
+.new-address.turning svg {
+  animation: turn 0.8s linear 0.3s infinite;
+}
+
+@keyframes turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* The code of an address. Where the window's other coin has a pick of networks over its code,
+   the room of that pick (`.room`, unseen) is kept around this one, which stands in its middle. */
+.qr-room {
+  display: grid;
+  gap: inherit;
+}
+
+.qr-room > * {
+  grid-area: 1 / 1;
+}
+
+.qr-room > .room {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.qr-room > .qr {
+  align-self: center;
+  justify-self: center;
 }

@@ -6,19 +6,21 @@
  */
 
 import { due, keeper } from "./keep";
-import { DATABASE, STORE } from "./files";
+import { DATABASE, OWNER, STORE } from "./files";
 
 /**
  * `keep`: the wallet stays open across a refresh, for this many minutes without use (0 is for as
  * long as it is not locked). Left out, a wallet is open only as long as this worker lives, which
  * is what the browser extension wants: its engine page outlives its screens.
  */
-type Start = { type: "start"; network: string; node: string; threads: boolean; cores: number; keep?: number };
+type Start = { type: "start"; network: string; node: string; threads: boolean; cores: number; keep?: number; owner?: string };
 type Ask = { type: "ask"; id: number; command: string; args?: Record<string, unknown> };
 /** The page was pressed or typed in */
 type Used = { type: "used" };
 /** Another time was picked in Settings */
 type Keep = { type: "keep"; minutes: number };
+/** Another tab takes the wallet over: what was read is put down and the wallet closed, then `left` is said */
+type Leave = { type: "leave" };
 
 
 function database(): Promise<IDBDatabase> {
@@ -46,11 +48,41 @@ function store<T>(mode: IDBTransactionMode, work: (files: IDBObjectStore) => IDB
   );
 }
 
+/**
+ * This engine's name among the tabs of the web wallet, where one runs at a time (bridge.ts). Two
+ * engines over one saved wallet would write over each other's files, which have to agree with
+ * each other. The browser's lock keeps them apart, and this makes sure of it whatever the timing:
+ * the engine that started last put its name under `OWNER`, and every write looks, in the same
+ * step of the database as the write itself, whether the name is still its own.
+ */
+let owner: string | undefined;
+
+/** A write of the engine's: nothing is written once another engine has started */
+function write<T>(work: (files: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  if (owner === undefined) return store("readwrite", work);
+  opened ??= database();
+  return opened.then(
+    (db) =>
+      new Promise<T>((resolve, reject) => {
+        const transaction = db.transaction(STORE, "readwrite");
+        const files = transaction.objectStore(STORE);
+        let request: IDBRequest<T> | undefined;
+        const named = files.get(OWNER);
+        named.onsuccess = () => {
+          if (named.result === owner) request = work(files);
+          else transaction.abort();
+        };
+        transaction.oncomplete = () => resolve(request!.result);
+        transaction.onerror = transaction.onabort = () => reject(transaction.error?.message ?? "The wallet is open in another tab.");
+      }),
+  );
+}
+
 /** What the engine is given to save with and to speak through */
 const host = {
   load: (key: string) => store<Uint8Array | undefined>("readonly", (files) => files.get(key)),
-  save: (key: string, bytes: Uint8Array) => store("readwrite", (files) => files.put(bytes, key)),
-  remove: (key: string) => store("readwrite", (files) => files.delete(key)),
+  save: (key: string, bytes: Uint8Array) => write((files) => files.put(bytes, key)),
+  remove: (key: string) => write((files) => files.delete(key)),
   emit: (event: string, payload: unknown) => postMessage({ type: "event", event, payload }),
 };
 
@@ -134,8 +166,10 @@ async function begin({ network, node, cores, keep: minutes }: Start, withThreads
   const engine = await load();
   await engine.default();
   if (withThreads) {
-    // One core is left to the page
-    await engine.initThreadPool!(Math.max(1, Math.min(cores - 1, 8)));
+    // One core is left to the page. Never fewer than four threads: some browsers (Brave) tell a
+    // page fewer cores than there are, down to two, and a proof on one thread takes three times
+    // as long as on eight. On a processor that does have two cores the four share them.
+    await engine.initThreadPool!(Math.min(Math.max(cores - 1, 4), 8));
   }
   backend = new engine.Backend(host, network, node, withThreads);
   await backend.start();
@@ -147,6 +181,11 @@ async function begin({ network, node, cores, keep: minutes }: Start, withThreads
 async function start(asked: Start) {
   // Ask the browser not to throw the wallet's data away when it runs short of room
   void navigator.storage?.persist?.().catch(() => false);
+  if (asked.owner !== undefined) {
+    // From here on this is the engine that writes, and one that ran before it no longer is
+    await store("readwrite", (files) => files.put(asked.owner, OWNER));
+    owner = asked.owner;
+  }
   if (asked.threads && several) {
     try {
       return await begin(asked, true);
@@ -158,7 +197,14 @@ async function start(asked: Start) {
   await begin(asked, false);
 }
 
-addEventListener("message", ({ data }: MessageEvent<Start | Ask | Used | Keep>) => {
+addEventListener("message", ({ data }: MessageEvent<Start | Ask | Used | Keep | Leave>) => {
+  if (data.type === "leave") {
+    // As at a lock, the engine saves what it has read. The password kept for a refresh stays,
+    // and no other page is told to lock: the tab that takes over opens the wallet with it.
+    const closed = backend ? backend.invoke("lock", {}).catch(() => undefined) : Promise.resolve();
+    void closed.then(() => postMessage({ type: "left" }));
+    return;
+  }
   if (data.type === "start") {
     start(data).catch((error) => postMessage({ type: "failed", error: typeof error === "string" ? error : String(error?.message ?? error) }));
     return;

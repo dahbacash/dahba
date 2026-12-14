@@ -13,9 +13,11 @@ let waiting: Request[] = [];
 const asked: bigint[] = [];
 const added: bigint[] = [];
 const live = new Live(w.settings);
+// What the keeper says of handing the token to private addresses; one of before says nothing
+let handsToPrivate: boolean | undefined;
 const desk: Desk = {
   world: w,
-  status: () => ({ network: "testnet", read: true, daa_score: 1, address: "dahba:keeper", token: "token-id", terms: keeper.terms, coins: "0", held: "0", out: "0", market: { coins: "5", tokens: "7", fees_owed: "0", price: 0.000125 }, on_its_way: null, handed_out: 0, requests: 0 }),
+  status: () => ({ network: "testnet", read: true, daa_score: 1, address: "dahba:keeper", token: "token-id", terms: keeper.terms, coins: "0", held: "0", out: "0", market: { coins: "5", tokens: "7", fees_owed: "0", price: 0.000125 }, on_its_way: null, handed_out: 0, requests: 0, hands_to_private: handsToPrivate }),
   heard: () => true,
   waiting: () => waiting,
   cover: () => ({ held: 9n * USD, out: 8n * USD }),
@@ -75,8 +77,17 @@ test("what the door says about the dollars, a payout's price and a request", asy
     [info.ticker, info.send_to, info.price, info.least_deposit, info.held, info.out, info.chains],
     ["USDC", "dahba:keeper", 0.000125, "1000000", "9000000", "8000000", [{ chain: "solana", name: "Solana", usdc: "mint", treasury: "solana-treasury", note: "solana:", paused: false }]],
   );
+  // Dollars for a private address: said only where the keeper says it hands the token to one
+  assert.equal(info.private_in, false);
+  handsToPrivate = true;
+  assert.equal((await get("/info"))[1].private_in, true);
+  handsToPrivate = undefined;
   assert.deepEqual((await get("/payout-fee?to=SoBob"))[1], { chain: "solana", to: "SoBob", fee: "100000", note: "solana:SoBob", paused: false });
   assert.equal((await get("/payout-fee?to=nowhere"))[0], 400);
+  // The chain named: the answer is for that chain, and an address written another way is refused
+  assert.deepEqual((await get("/payout-fee?chain=solana&to=SoBob"))[1], { chain: "solana", to: "SoBob", fee: "100000", note: "solana:SoBob", paused: false });
+  assert.deepEqual(await get("/payout-fee?chain=solana&to=nowhere"), [400, { error: "That is not a Solana address." }]);
+  assert.deepEqual(await get("/payout-fee?chain=base&to=SoBob"), [400, { error: "Dollars cannot be paid out on that chain." }]);
 
   const id = "ab".repeat(32);
   assert.deepEqual((await get(`/withdrawal?id=${id}`))[1], { id, status: "unknown" });

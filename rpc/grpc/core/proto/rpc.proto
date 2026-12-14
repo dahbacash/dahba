@@ -1182,6 +1182,10 @@ message GetWalletSkipRequestMessage {
   optional uint64 minConfirmationCount = 2;
   // The answer in the short form (kaspa_consensus_core::wallet_skip::encode_short).
   bool short = 3;
+  // Not empty where the call asks of the book of block rewards instead
+  // (kaspa_consensus_core::wallet_book::encode_question): skip is then what
+  // encode_answer of that module writes.
+  bytes book = 4;
 }
 
 message GetWalletSkipResponseMessage {

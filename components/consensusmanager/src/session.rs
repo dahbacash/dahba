@@ -449,6 +449,10 @@ impl ConsensusSessionOwned {
         self.clone().spawn_blocking(move |c| c.get_wallet_skip(low, min_confirmation_count, short)).await
     }
 
+    pub async fn async_get_wallet_book(&self, question: Vec<u8>) -> ConsensusResult<Vec<u8>> {
+        self.clone().spawn_blocking(move |c| c.get_wallet_book(question)).await
+    }
+
     pub async fn async_keep_wallet_tree_level(&self) -> ConsensusResult<Option<bool>> {
         self.clone().spawn_blocking(|c| c.keep_wallet_tree_level()).await
     }

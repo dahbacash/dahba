@@ -9,6 +9,7 @@
  */
 
 import { DESKS } from "./desks";
+import { toldOf } from "./diagnostics";
 
 /**
  * A build for a network that runs on one computer alone names its desk itself: the tests build the
@@ -29,6 +30,9 @@ export function deskOf(network: string): string | null {
 
 export type Chain = "solana" | "base";
 
+/** Where dollars are sent or come in: Dahba itself, or a chain they are paid out and in on */
+export type Network = "dahba" | Chain;
+
 /** `paused`: nothing is paid in or out on that chain right now */
 export type ChainInfo = { chain: Chain; name: string; paused: boolean };
 
@@ -42,6 +46,8 @@ export type Info = {
   price?: number;
   /** The least that is taken in, in the token's smallest unit */
   least_deposit: string;
+  /** Whether dollars are taken in for a private address of Dahba too; a desk of before says nothing */
+  private_in?: boolean;
   /** How many blocks a payment out waits on Dahba before it is sent */
   wait_blocks: number;
   chains: ChainInfo[];
@@ -73,12 +79,14 @@ async function ask<T>(desk: string, path: string, body?: unknown): Promise<T> {
   let answer: Response;
   try {
     answer = await fetch(`${desk}${path}`, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  } catch {
+  } catch (error) {
+    toldOf(`desk ${path.split("?")[0]}`, error);
     throw "Could not reach the network. Try again in a moment.";
   }
   const said: unknown = await answer.json().catch(() => null);
   if (!answer.ok) {
     const why = said && typeof said === "object" && "error" in said && typeof said.error === "string" ? said.error : "Try again in a moment.";
+    toldOf(`desk ${path.split("?")[0]}`, `${answer.status}: ${why}`);
     throw why;
   }
   return said as T;
@@ -88,7 +96,8 @@ export const desk = {
   info: (at: string) => ask<Info>(at, "/info"),
   /** The addresses to pay dollars in at, for a Dahba address. Asked again, it answers the same. */
   account: (at: string, address: string) => ask<Account>(at, "/deposit-address", { address }),
-  payoutFee: (at: string, to: string) => ask<PayoutFee>(at, `/payout-fee?to=${encodeURIComponent(to)}`),
+  /** What paying out to `to` on `chain` costs. The chain is said, never read off the address: chains write theirs alike. */
+  payoutFee: (at: string, chain: Chain, to: string) => ask<PayoutFee>(at, `/payout-fee?chain=${chain}&to=${encodeURIComponent(to)}`),
 };
 
 /**
@@ -118,12 +127,12 @@ export function live(at: string, watch: { address?: string; withdrawal?: string 
   return () => line.close();
 }
 
-/** Which chain an address to pay dollars out to is of, by how it is written; null for neither */
-export function chainOf(address: string): Chain | null {
-  const text = address.trim();
-  if (/^0x[0-9a-fA-F]{40}$/.test(text)) return "base";
-  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(text)) return "solana";
-  return null;
+/** How a chain writes its addresses. Several chains write theirs the same way, so this never says which chain an address is of. */
+const WRITTEN: Record<Chain, RegExp> = { solana: /^[1-9A-HJ-NP-Za-km-z]{32,44}$/, base: /^0x[0-9a-fA-F]{40}$/ };
+
+/** Whether `address` is written the way the addresses of `chain` are */
+export function isAddressOn(chain: Chain, address: string): boolean {
+  return WRITTEN[chain].test(address.trim());
 }
 
 /** An amount in the smallest unit as whole dollars with their cents and no more: 1234500000 is 1,234.50 */

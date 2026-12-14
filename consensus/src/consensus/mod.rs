@@ -811,6 +811,10 @@ impl ConsensusApi for Consensus {
         self.wallet_skip(low, min_confirmation_count, short)
     }
 
+    fn get_wallet_book(&self, question: Vec<u8>) -> ConsensusResult<Vec<u8>> {
+        self.wallet_book(&question)
+    }
+
     fn keep_wallet_tree_level(&self) -> ConsensusResult<Option<bool>> {
         self.keep_wallet_tree()
     }

@@ -47,6 +47,8 @@ export interface KeeperStatus {
   on_its_way: { part: string; id: string; taken: boolean; seconds: number } | null;
   handed_out: number;
   requests: number;
+  /** Whether the keeper hands the token to a private address too. A keeper of before says nothing. */
+  hands_to_private?: boolean;
 }
 
 /** The keeper said no, and why */

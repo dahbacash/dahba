@@ -3891,6 +3891,11 @@ impl Deserializer for GetWalletChainResponse {
 ///
 /// `short`: the answer in the short form. A node knows it from API revision 3, and a wallet asks
 /// for it only where the node says at least that.
+///
+/// `book`: not empty where the call asks of the book of block rewards instead
+/// (`kaspa_consensus_core::wallet_book::encode_question`): the answer is then what
+/// `encode_answer` of that module writes, and nothing else of the call is read. A node knows it
+/// from API revision 7.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetWalletSkipRequest {
@@ -3898,27 +3903,43 @@ pub struct GetWalletSkipRequest {
     pub min_confirmation_count: Option<u64>,
     #[serde(default)]
     pub short: bool,
+    #[serde(default)]
+    pub book: Vec<u8>,
 }
 
 impl GetWalletSkipRequest {
     pub fn new(start_hash: RpcHash, min_confirmation_count: Option<u64>, short: bool) -> Self {
-        Self { start_hash, min_confirmation_count, short }
+        Self { start_hash, min_confirmation_count, short, book: Vec::new() }
+    }
+
+    /// A question of the book of block rewards
+    pub fn of_book(question: Vec<u8>) -> Self {
+        Self { start_hash: Default::default(), min_confirmation_count: None, short: true, book: question }
     }
 }
 
 impl Serializer for GetWalletSkipRequest {
     fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
         // The question as a node of before the short form reads it, where that is what is asked
-        if !self.short {
+        if !self.short && self.book.is_empty() {
             store!(u16, &1, writer)?;
             store!(RpcHash, &self.start_hash, writer)?;
             store!(Option<u64>, &self.min_confirmation_count, writer)?;
             return Ok(());
         }
-        store!(u16, &2, writer)?;
+        // And as a node of before the book reads it
+        if self.book.is_empty() {
+            store!(u16, &2, writer)?;
+            store!(RpcHash, &self.start_hash, writer)?;
+            store!(Option<u64>, &self.min_confirmation_count, writer)?;
+            store!(bool, &self.short, writer)?;
+            return Ok(());
+        }
+        store!(u16, &3, writer)?;
         store!(RpcHash, &self.start_hash, writer)?;
         store!(Option<u64>, &self.min_confirmation_count, writer)?;
         store!(bool, &self.short, writer)?;
+        store!(Vec<u8>, &self.book, writer)?;
         Ok(())
     }
 }
@@ -3929,7 +3950,8 @@ impl Deserializer for GetWalletSkipRequest {
         let start_hash = load!(RpcHash, reader)?;
         let min_confirmation_count = load!(Option<u64>, reader)?;
         let short = if version >= 2 { load!(bool, reader)? } else { false };
-        Ok(Self { start_hash, min_confirmation_count, short })
+        let book = if version >= 3 { load!(Vec<u8>, reader)? } else { Vec::new() };
+        Ok(Self { start_hash, min_confirmation_count, short, book })
     }
 }
 
@@ -3938,7 +3960,8 @@ impl Deserializer for GetWalletSkipRequest {
 /// `removed`: `start_hash` has left the chain, so a wallet that read it has to go back.
 ///
 /// `skip`: the answer, as `kaspa_consensus_core::wallet_skip::encode` writes it, or
-/// `encode_short` for a wallet that asked for the short form. Empty with `removed`.
+/// `encode_short` for a wallet that asked for the short form. Empty with `removed`. To a
+/// question of the book of block rewards: what `wallet_book::encode_answer` writes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetWalletSkipResponse {

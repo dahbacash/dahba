@@ -21,9 +21,10 @@ use orchard::{
 };
 
 use crate::{
-    PoolBundleToSeal, PoolError, PoolHead, ShieldedTxError, VerifyError, check_in_isolation, check_in_utxo_context, check_structure,
+    BundleToSeal, PoolBundleToSeal, PoolError, PoolHead, ShieldedTxError, VerifyError, check_in_isolation, check_in_utxo_context,
+    check_structure,
     encoding::{decode, encode},
-    merkle_path, pool_version, rng, seal_pools_transaction, seal_transaction,
+    merkle_path, pool_version, prove_bundle, rng, seal_pools_transaction, seal_transaction,
     verify::ensure_pool_version,
 };
 
@@ -183,8 +184,8 @@ fn a_token_pool_is_a_pool_of_its_own() {
     let mut shield = list_tx();
     let to_seal = vec![
         // Given out of order: sealing puts the coin's bundle first
-        PoolBundleToSeal { pool: token, bundle: token_bundle, spend_keys: &[] },
-        PoolBundleToSeal { pool: COIN_POOL, bundle: coin_bundle, spend_keys: &[] },
+        PoolBundleToSeal { pool: token, bundle: token_bundle.into(), spend_keys: &[] },
+        PoolBundleToSeal { pool: COIN_POOL, bundle: coin_bundle.into(), spend_keys: &[] },
     ];
     seal_pools_transaction(&mut shield, to_seal, &pk).unwrap();
     assert_eq!(check_in_isolation(&shield), Ok(()));
@@ -244,7 +245,7 @@ fn a_token_pool_is_a_pool_of_its_own() {
     let keys = [SpendAuthorizingKey::from(&alice_sk)];
     let spend_in = |pool: Hash| {
         let mut tx = list_tx();
-        seal_pools_transaction(&mut tx, vec![PoolBundleToSeal { pool, bundle: spend(), spend_keys: &keys }], &pk).unwrap();
+        seal_pools_transaction(&mut tx, vec![PoolBundleToSeal { pool, bundle: spend().into(), spend_keys: &keys }], &pk).unwrap();
         tx
     };
 
@@ -252,6 +253,18 @@ fn a_token_pool_is_a_pool_of_its_own() {
     let honest = spend_in(token);
     assert_eq!(check_in_isolation(&honest), Ok(()));
     assert_eq!(in_context(&honest, &utxos), Ok(()));
+
+    // A bundle proven before its transaction is known goes into any transaction: the proof says
+    // nothing of the transaction it is in, the signatures made at sealing do
+    let ahead = prove_bundle(spend(), &pk).unwrap();
+    for lock_time in [0, 7] {
+        let mut tx = list_tx();
+        tx.lock_time = lock_time;
+        let to_seal = vec![PoolBundleToSeal { pool: token, bundle: BundleToSeal::Proven(ahead.clone()), spend_keys: &keys }];
+        seal_pools_transaction(&mut tx, to_seal, &pk).unwrap();
+        assert_eq!(check_in_isolation(&tx), Ok(()));
+        assert_eq!(in_context(&tx, &utxos), Ok(()));
+    }
 
     // The same note spent as another token, or as coins (in a list, or the older way). The proof
     // and the signatures are as good as before: what turns it down is the root, which is the
@@ -269,8 +282,8 @@ fn a_token_pool_is_a_pool_of_its_own() {
     // The same note in two bundles of one transaction is turned down before any proof is looked at
     let mut twice = list_tx();
     let to_seal = vec![
-        PoolBundleToSeal { pool: token, bundle: spend(), spend_keys: &keys },
-        PoolBundleToSeal { pool: other, bundle: spend(), spend_keys: &keys },
+        PoolBundleToSeal { pool: token, bundle: spend().into(), spend_keys: &keys },
+        PoolBundleToSeal { pool: other, bundle: spend().into(), spend_keys: &keys },
     ];
     seal_pools_transaction(&mut twice, to_seal, &pk).unwrap();
     assert_eq!(check_structure(&twice).unwrap_err(), ShieldedTxError::DuplicateNullifier);

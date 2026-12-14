@@ -403,7 +403,7 @@ async fn token_pool_through_blocks() {
     // A transaction with a list of bundles that is good in every way: it adds a note of no value to the
     // coin's pool
     let mut list_note = tx_of(vec![], vec![]);
-    let to_seal = vec![PoolBundleToSeal { pool: COIN_POOL, bundle: pay_in(0).0, spend_keys: &[] }];
+    let to_seal = vec![PoolBundleToSeal { pool: COIN_POOL, bundle: pay_in(0).0.into(), spend_keys: &[] }];
     seal_pools_transaction(&mut list_note, to_seal, &proving_key).unwrap();
 
     // On the main network as it runs, such a transaction is none: a node turns it away, and a block
@@ -481,7 +481,7 @@ async fn token_pool_through_blocks() {
     // Nobody can do anything in the pool before something was paid into it, not even add a note of no value
     let note_of_no_value = || {
         let mut tx = tx_of(vec![], vec![]);
-        let to_seal = vec![PoolBundleToSeal { pool: token, bundle: pay_in(0).0, spend_keys: &[] }];
+        let to_seal = vec![PoolBundleToSeal { pool: token, bundle: pay_in(0).0.into(), spend_keys: &[] }];
         seal_pools_transaction(&mut tx, to_seal, &proving_key).unwrap();
         tx
     };
@@ -491,7 +491,7 @@ async fn token_pool_through_blocks() {
     // rule on the move.
     let pooled = 50 * SOMPI_PER_KASPA;
     let mut unruled = tx_of(vec![input(coins)], vec![TransactionOutput::new(coins_entry.amount - fee, open_script())]);
-    let to_seal = vec![PoolBundleToSeal { pool: token, bundle: pay_in(5000).0, spend_keys: &[] }];
+    let to_seal = vec![PoolBundleToSeal { pool: token, bundle: pay_in(5000).0.into(), spend_keys: &[] }];
     seal_pools_transaction(&mut unruled, to_seal, &proving_key).unwrap();
     let unruled = with_storage_mass(unruled, vec![coins_entry.clone()]);
     assert_eq!(chain.mempool_verdict(&unruled), Err(TxRuleError::TokenPoolMoveWithoutToken(token)));
@@ -513,8 +513,8 @@ async fn token_pool_through_blocks() {
         vec![token_output(), TransactionOutput::new(coins_entry.amount - pooled - fee, open_script())],
     );
     let to_seal = vec![
-        PoolBundleToSeal { pool: token, bundle: token_bundle, spend_keys: &[] },
-        PoolBundleToSeal { pool: COIN_POOL, bundle: coin_bundle, spend_keys: &[] },
+        PoolBundleToSeal { pool: token, bundle: token_bundle.into(), spend_keys: &[] },
+        PoolBundleToSeal { pool: COIN_POOL, bundle: coin_bundle.into(), spend_keys: &[] },
     ];
     seal_pools_transaction(&mut shield, to_seal, &proving_key).unwrap();
     let shield = with_storage_mass(shield, vec![held_entry, coins_entry]);
@@ -557,10 +557,10 @@ async fn token_pool_through_blocks() {
         let (note, _, _) = token_bundle.decrypt_output_with_key(index, &bob_fvk.to_ivk(Scope::External)).unwrap();
         let mut tx = tx_of(vec![], vec![]);
         let to_seal = vec![
-            PoolBundleToSeal { pool: token, bundle: token_bundle, spend_keys: &alice_keys },
+            PoolBundleToSeal { pool: token, bundle: token_bundle.into(), spend_keys: &alice_keys },
             PoolBundleToSeal {
                 pool: COIN_POOL,
-                bundle: spend_bundle(&alice_fvk, coin_note, &coin_path, alice, pooled - fee),
+                bundle: spend_bundle(&alice_fvk, coin_note, &coin_path, alice, pooled - fee).into(),
                 spend_keys: &alice_keys,
             },
         ];
@@ -611,7 +611,7 @@ async fn token_pool_through_blocks() {
         } else {
             (tx_of(vec![input(coins)], vec![change]), vec![coins_entry.clone()])
         };
-        seal_pools_transaction(&mut tx, vec![PoolBundleToSeal { pool: token, bundle, spend_keys: &bob_keys }], &proving_key).unwrap();
+        seal_pools_transaction(&mut tx, vec![PoolBundleToSeal { pool: token, bundle: bundle.into(), spend_keys: &bob_keys }], &proving_key).unwrap();
         with_storage_mass(tx, entries)
     };
     assert_eq!(chain.mempool_verdict(&take_out(false)), Err(TxRuleError::TokenPoolMoveWithoutToken(token)));

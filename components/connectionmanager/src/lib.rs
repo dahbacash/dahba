@@ -2,7 +2,10 @@ use std::{
     cmp::min,
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -27,6 +30,13 @@ use tokio::{
 /// How long a node that has a peer waits before it asks for the seed names again
 const DNS_SEED_AGAIN_WHEN_CONNECTED: Duration = Duration::from_secs(10 * 60);
 
+/// How long a node waits before it tries a node to stay with again when that node is at an
+/// address of this machine: the end of a tunnel, or a node beside this one. A try there costs
+/// nothing and reaches nobody else, and the other end is back within seconds of a computer
+/// waking up or a tunnel being made again. The waits for other addresses grow to eight minutes,
+/// which a node with this one peer would spend without the network.
+const ON_THIS_MACHINE_AGAIN_AFTER: Duration = Duration::from_secs(3);
+
 pub struct ConnectionManager {
     p2p_adaptor: Arc<kaspa_p2p_lib::Adaptor>,
     outbound_target: usize,
@@ -38,6 +48,8 @@ pub struct ConnectionManager {
     address_manager: Arc<ParkingLotMutex<AddressManager>>,
     connection_requests: TokioMutex<HashMap<SocketAddr, ConnectionRequest>>,
     force_next_iteration: UnboundedSender<()>,
+    /// Whether a look at the connections is already due in `ON_THIS_MACHINE_AGAIN_AFTER`
+    looks_again_soon: AtomicBool,
     shutdown_signal: SingleTrigger,
 }
 
@@ -71,6 +83,7 @@ impl ConnectionManager {
             address_manager,
             connection_requests: Default::default(),
             force_next_iteration: tx,
+            looks_again_soon: AtomicBool::new(false),
             shutdown_signal: SingleTrigger::new(),
             dns_seeders,
             last_dns_seed: Default::default(),
@@ -147,8 +160,11 @@ impl ConnectionManager {
                             const MAX_ACCOUNTABLE_ATTEMPTS: u32 = 4;
 
                             #[allow(clippy::arithmetic_side_effects, reason = "`retry_duration <= 30 * 2^4 = 480 seconds`.")]
-                            let retry_duration =
-                                Duration::from_secs(30u64 * 2u64.pow(min(request.attempts, MAX_ACCOUNTABLE_ATTEMPTS)));
+                            let retry_duration = if address.ip().is_loopback() {
+                                ON_THIS_MACHINE_AGAIN_AFTER
+                            } else {
+                                Duration::from_secs(30u64 * 2u64.pow(min(request.attempts, MAX_ACCOUNTABLE_ATTEMPTS)))
+                            };
                             debug!("Will retry peer request {} in {}", address, DurationString::from(retry_duration));
                             #[allow(clippy::arithmetic_side_effects, reason = "`retry_duration` is small enough.")]
                             let next_attempt = SystemTime::now() + retry_duration;
@@ -167,7 +183,30 @@ impl ConnectionManager {
             }
         }
 
+        // A node to stay with at an address of this machine is looked at every few seconds, not
+        // at the loop's own half minute: a connection that broke is then noticed and made again
+        // within seconds
+        let on_this_machine = new_requests.iter().any(|(address, request)| request.is_permanent && address.ip().is_loopback());
         *requests = new_requests;
+        drop(requests);
+        if on_this_machine {
+            self.look_again_soon();
+        }
+    }
+
+    /// Has the loop look at the connections once more in `ON_THIS_MACHINE_AGAIN_AFTER`. One such
+    /// look is due at a time, however often this is asked.
+    fn look_again_soon(self: &Arc<Self>) {
+        if self.looks_again_soon.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ON_THIS_MACHINE_AGAIN_AFTER).await;
+            manager.looks_again_soon.store(false, Ordering::Release);
+            // The loop is gone when the node stops: nobody is left to look
+            let _ = manager.force_next_iteration.send(());
+        });
     }
 
     async fn handle_outbound_connections(self: &Arc<Self>, peer_by_address: &HashMap<SocketAddr, Peer>) {

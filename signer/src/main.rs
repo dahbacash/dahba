@@ -4,7 +4,7 @@
 //!
 //! Without a node, on any machine:
 //!
-//!   dahba-signer new-phrase <file>         writes a new seed phrase of 24 words to a new file its
+//!   dahba-signer new-phrase <file>         writes a new seed phrase of 12 words to a new file its
 //!                                          owner alone reads, and prints address 0
 //!   dahba-signer addresses <first> <count> the phrase's public addresses of those numbers, and
 //!                                          the one address its change comes back to
@@ -296,7 +296,7 @@ async fn main() {
     match arguments.first().map(String::as_str) {
         Some("new-phrase") => {
             let Some(file) = arguments.get(1) else { stop("dahba-signer new-phrase <file>") };
-            let phrase = new_phrase(24).unwrap_or_else(|why| stop(&why.to_string()));
+            let phrase = new_phrase(12).unwrap_or_else(|why| stop(&why.to_string()));
             let made = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file);
             let mut made = made.unwrap_or_else(|why| stop(&format!("a new file, nothing is written over: {why}")));
             if let Err(why) = made.write_all(phrase.as_bytes()).and_then(|()| made.sync_all()) {

@@ -97,6 +97,8 @@ export class FakeKeeper implements Keeper {
 
   /** What the keeper says is out, when the test says it rather than the hand-outs */
   saysOut: bigint | undefined;
+  /** Whether it says it hands the token to private addresses too; a keeper of before says nothing */
+  handsToPrivate: boolean | undefined = true;
   terms: KeeperStatus["terms"] = { ticker: "USDC", decimals: 6, supply: "10000000000000000", virtual_tokens: "62500000000", virtual_coins: "0" };
 
   async status(): Promise<KeeperStatus> {
@@ -104,7 +106,7 @@ export class FakeKeeper implements Keeper {
     return {
       network: "testnet", read: true, daa_score: 1, address: "dahba:keeper", token: "token-id", terms: this.terms, coins: "0", held: "0",
       out: (this.saysOut ?? this.out()).toString(), market: { coins: "50000000000000000", tokens: "0", fees_owed: "0", price: 0.000125 },
-      on_its_way: null, handed_out: this.handed.size, requests: this.listed.length,
+      on_its_way: null, handed_out: this.handed.size, requests: this.listed.length, hands_to_private: this.handsToPrivate,
     };
   }
 

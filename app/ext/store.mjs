@@ -91,7 +91,6 @@ try {
   await frames[1].getByRole("button", { name: "Send", exact: true }).click();
   await frames[1].getByPlaceholder("Address").fill("dahba1zw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4qw508d6qejxtdg4y5r3zarvary0c5xw7kpz6h2m9");
   await frames[1].getByPlaceholder("0").fill("125");
-  await frames[1].locator(".dialog .segments button").nth(1).click();
   await frames[2].locator(".sidebar .nav", { hasText: "Transactions" }).click();
   await popups.waitForTimeout(800);
   await shot(popups, "wide/three-popups.png");
@@ -117,7 +116,6 @@ try {
       await frame.getByRole("button", { name: "Send", exact: true }).click();
       await frame.getByPlaceholder("Address").fill("dahba1zw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4qw508d6qejxtdg4y5r3zarvary0c5xw7kpz6h2m9");
       await frame.getByPlaceholder("0").fill("125");
-      await frame.locator(".dialog .segments button").nth(1).click();
     }],
     ["receive", async (frame) => void (await frame.getByRole("button", { name: "Receive", exact: true }).click())],
     ["transactions", async (frame) => void (await frame.locator(".sidebar .nav", { hasText: "Transactions" }).click())],

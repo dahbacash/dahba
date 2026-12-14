@@ -29,7 +29,7 @@ const desk: Desk = {
   world: w,
   status: () => ({
     network: "Testnet", read: true, daa_score: 1, address: "dahbatest:keeper", token: "0".repeat(64), terms: keeper.terms, coins: "0", held: "0", out: "0",
-    market: { coins: String(498_700_000n * 100_000_000n), tokens: "0", fees_owed: "0", price }, on_its_way: null, handed_out: 0, requests: 0,
+    market: { coins: String(498_700_000n * 100_000_000n), tokens: "0", fees_owed: "0", price }, on_its_way: null, handed_out: 0, requests: 0, hands_to_private: true,
   }),
   heard: () => true,
   waiting: () => [],

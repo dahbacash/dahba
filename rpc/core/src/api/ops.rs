@@ -20,7 +20,8 @@ pub const RPC_API_VERSION: u16 = 1;
 /// 4: `WalletPlace`.
 /// 5: `GetFixedPoint`.
 /// 6: `NotifyAcceptedTransactions`.
-pub const RPC_API_REVISION: u16 = 6;
+/// 7: `GetWalletSkip` with a question of the book of block rewards.
+pub const RPC_API_REVISION: u16 = 7;
 
 #[derive(Describe, Clone, Copy, Debug, PartialEq, Eq, Hash, BorshSerialize, BorshDeserialize, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

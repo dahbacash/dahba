@@ -25,11 +25,13 @@ const wallet = {
   public: long ? 114766666665932n : 2150n * SOMPI,
   private: long ? 840000001595303816n : 480n * SOMPI,
 };
-const PHRASES: Record<number, string> = {
-  12: "legal winner thank year wave sausage worth useful legal winner thank yellow",
-  24: "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title",
-};
-let phrase = PHRASES[24];
+// Each ask for a new wallet's words gets other words, as from the real wallet
+const PHRASES = [
+  "legal winner thank year wave sausage worth useful legal winner thank yellow",
+  "letter advice cage absurd amount doctor acoustic avoid letter advice cage above",
+];
+let phrasesAsked = 0;
+let phrase = PHRASES[0];
 let privateAddress = PRIVATE;
 let publicAddress = PUBLIC;
 // `?pieces=40` shows a wallet that has mined: its private balance is in that many pieces
@@ -43,10 +45,16 @@ let stopMining = false;
 let miningOn = query.get("mining") === "on";
 // ?mining=resumes: the app started again for a newer version while it mined with no end
 let resumes = query.get("mining") === "resumes";
+// `?earns=1.79487291,3.5,0.9,5.65` is a program that measures the mining itself and says: what a
+// block pays, the blocks a second it finds, the part of them that is paid, coins a second. Without
+// it the stand-in is a program that says none of that (0.2.57 and older).
+// `?payouts=2430.5` gives the wallet rewards of that size, as where rewards are added up on the chain.
+const says = (query.get("earns") ?? "").split(",").filter(Boolean).map(Number);
+const measured = says.length === 4 ? { reward: says[0], finds: says[1], kept: says[2], earns: says[3] } : {};
 if (miningOn) {
   const goesOn = setInterval(() => {
     if (!miningOn) return clearInterval(goesOn);
-    void emit("mining-stats", { hashrate: 3_420_000 * (0.94 + Math.random() * 0.12), network_hashrate: 18_700_000, difficulty: 1_870_000 });
+    void emit("mining-stats", { hashrate: 3_420_000 * (0.94 + Math.random() * 0.12), network_hashrate: 18_700_000, difficulty: 1_870_000, ...measured });
   }, 1000);
 }
 // What was mined in the last seconds and cannot be spent yet
@@ -59,7 +67,11 @@ let counter = 0;
 // `&steps=3`: a swap or a payment of dollars takes that many transactions.
 const dollarsHeld = query.get("dollars");
 const MICRO = 1_000_000n;
-const market = { coins: 498_700_000n * SOMPI, dollars: 62_337_500_000n, held: BigInt(Math.round(Number(dollarsHeld ?? 0) * 1e6)) };
+// `&private=40`: that many of them are in the private part
+const dollarsPrivate = BigInt(Math.round(Number(query.get("private") ?? 0) * 1e6));
+const market = { coins: 498_700_000n * SOMPI, dollars: 62_337_500_000n, held: BigInt(Math.round(Number(dollarsHeld ?? 0) * 1e6)), private: dollarsPrivate };
+// `&parts=none`: an engine from before tokens had a private side in the apps, which names no parts
+const namesParts = query.get("parts") !== "none";
 const steps = Number(query.get("steps") ?? 1);
 const micro = (amount: string): bigint => {
   const [whole, fraction = ""] = amount.split(".");
@@ -101,6 +113,16 @@ const activity: ActivityRow[] = [
     ? { id: id(), kind: "Received", type: "received", direction: "in", amount: "50", private: false, time: Date.now() - 90_000_000 }
     : { id: id(), kind: "Mined", type: "mined", direction: "in", amount: long ? "1041.66666666" : "50", private: true, time: Date.now() - 90_000_000 },
 ];
+// A wallet with dollars has their lines too: a deposit, a swap for them and one out of them
+if (dollarsHeld !== null) {
+  activity.splice(
+    1,
+    0,
+    { id: id(), kind: "Swapped", type: "swapped", direction: "swap", amount: "1250.5", private: false, time: Date.now() - 400_000, paid: { amount: "0.16", asset: "USDC" } },
+    { id: id(), kind: "Swapped", type: "swapped", direction: "swap", amount: "12.5", private: false, time: Date.now() - 600_000, asset: "USDC", paid: { amount: "100020.00031" } },
+    { id: id(), kind: "Received", type: "received", direction: "in", amount: "250", private: false, time: Date.now() - 700_000, asset: "USDC" },
+  );
+}
 if (long) activity[0].amount = "14583.33333333";
 // `?mined=5000` is a wallet that mines: that many rewards a tenth of a second apart, the newest
 // first, with a combining every 22 seconds among them and the payments above far below
@@ -109,7 +131,7 @@ if (flood > 0) {
   const rows: ActivityRow[] = [];
   for (let block = 0; block < flood; block += 1) {
     const time = Date.now() - 2000 - block * 100;
-    rows.push({ id: id(), kind: "Mined", type: "mined", direction: "in", amount: "5.38803331", private: true, time });
+    rows.push({ id: id(), kind: "Mined", type: "mined", direction: "in", amount: query.get("payouts") ?? "5.38803331", private: true, time });
     if (block % 220 === 219) rows.push({ id: id(), kind: "Combined", type: "combined", direction: "out", amount: "0.477636", private: true, time });
   }
   // The payments were made before the mining began
@@ -133,10 +155,15 @@ function sompi(amount: string): bigint {
 }
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const holdsAfter = Number(query.get("holds") ?? 0) || 0;
+let holdsAsked: number | null = null;
 
 // `?reading=8000` is a wallet that has the chain to read for that long after the page opens (a
 // restored one), `?reading=never` one that never gets there. `&found=none` holds nothing as far as
 // it has read; without it the figures are a part of what the wallet holds.
+// `&counting=0.01` is a wallet that still counts the coins it mined long ago behind the screens,
+// that far along: it follows the chain, so its status line says the network's name
+const counting = query.get("counting");
 const reads = query.get("reading");
 const readUntil = reads === null ? 0 : reads === "never" ? Infinity : Date.now() + Number(reads);
 const isReading = () => Date.now() < readUntil;
@@ -152,7 +179,7 @@ function overview(): Overview {
   if (isReading() && query.get("found") === "none") {
     return { ...overviewNow(), total: "0", public: "0", public_spendable: "0", private: "0", private_spendable: "0", activity: [], up_to_date: false, read_part: readPart() };
   }
-  return { ...overviewNow(), up_to_date: !isReading(), read_part: readPart() };
+  return { ...overviewNow(), up_to_date: !isReading(), read_part: readPart(), ...(counting === null ? {} : { checking_part: Number(counting) }) };
 }
 
 function overviewNow(): Overview {
@@ -184,14 +211,32 @@ function price(payment: Payment) {
   const toPrivate = payment.to === undefined ? payment.from === "public" : /^dahba[a-z]*1z/.test(payment.to);
   const fee = (payment.from === "private" || toPrivate ? sompi("0.089") : sompi("0.0002")) + surcharge;
   const amount = sompi(payment.amount);
-  const available = payment.from === "public" ? wallet.public : wallet.private;
-  if (amount + fee > available) throw `Not enough funds. This needs ${coins(amount + fee)} and ${coins(available)} is available.`;
-  return { amount, fee, toPrivate };
+  const held = payment.from === "public" ? wallet.public : wallet.private;
+  // A payment to an address comes out of both balances: what the one it leaves from lacks, the
+  // other sends over first, in a transaction of its own
+  const brings = payment.to !== undefined && amount + fee > held;
+  const all = fee + (brings ? sompi("0.089") : 0n);
+  const available = payment.to === undefined ? held : wallet.public + wallet.private;
+  if (amount + all > available) throw `Not enough funds. This needs ${coins(amount + all)} and ${coins(available)} is available.`;
+  return { amount, fee: all, toPrivate, brings: brings ? amount + fee - held : 0n };
 }
 
 let checkUpdates = true;
+/** ?update=small: how many newer screens were offered (`window.offerScreens()` offers one more), and how many were taken */
+let smallOffered = query.get("update") === "small" ? 1 : 0;
+let smallTaken = 0;
+if (query.get("update") === "small") {
+  (window as unknown as { offerScreens?: () => void }).offerScreens = () => {
+    smallOffered += 1;
+    void emit("update-changed");
+  };
+}
 let opensWithComputer: boolean | null = query.has("starts") ? query.get("starts") === "on" : null;
 let testNetwork = false;
+
+// `?engine=slow`: the wallet's first answer takes three seconds, as an engine that starts anew at
+// every load of a page in a browser does. main.tsx then draws the screen the wallet was last on meanwhile.
+const engineUp = new Promise<void>((up) => setTimeout(up, query.get("engine") === "slow" ? 3000 : 0));
 
 mockWindows("main");
 mockIPC(
@@ -199,11 +244,12 @@ mockIPC(
     const args = (payload ?? {}) as Record<string, unknown>;
     switch (command) {
       case "status":
+        await engineUp;
         if (wallet.exists && wallet.password === "") wallet.unlocked = true;
         // `?replaces=no` is a program before 0.2.25, which has no "Forgot password?"
         return { has_wallet: wallet.exists, unlocked: wallet.unlocked, has_password: wallet.exists && wallet.password !== "", replaces: query.get("replaces") !== "no" };
       case "new_seed_phrase":
-        return PHRASES[args.words as number];
+        return PHRASES[phrasesAsked++ % PHRASES.length];
       case "create_wallet":
         await pause(400);
         if (wallet.exists && args.replace !== true) throw "This computer already has a wallet.";
@@ -212,7 +258,8 @@ mockIPC(
         wallet.exists = wallet.unlocked = true;
         return;
       case "unlock":
-        await pause(400);
+        // `?unlock=3000`: the password takes that long to open the wallet
+        await pause(Number(query.get("unlock") ?? 400));
         if (args.password !== wallet.password) throw "Wrong password.";
         wallet.unlocked = true;
         return;
@@ -245,31 +292,39 @@ mockIPC(
         privateAddress = `${PRIVATE.slice(0, -6)}${(counter += 1).toString(32).padStart(6, "q")}`;
         void emit("wallet-changed");
         return privateAddress;
+      case "token_prove_ahead":
+      case "token_coins_ahead":
+      case "warm_up":
       case "prove_ahead":
         return null;
       // `?lost` is a node that holds none of what was sent
       case "waits":
         return query.has("lost") ? [] : (args as { ids: string[] }).ids;
       case "quote": {
-        const { amount, fee, toPrivate } = price(args as Payment);
+        const { amount, fee, toPrivate, brings } = price(args as Payment);
         // A payment out of many pieces goes as several transactions: `?pieces=40` and a private amount over 300
-        const transactions = (args as Payment).from === "private" && pieces > PIECES_PER_PAYMENT && amount > 300n * SOMPI ? 3 : 1;
-        return { transactions, fee: coins(fee * BigInt(transactions)), total: coins(amount + fee * BigInt(transactions)), to_private: toPrivate };
+        const pieced = (args as Payment).from === "private" && pieces > PIECES_PER_PAYMENT && amount > 300n * SOMPI ? 3 : 1;
+        // What the other balance sends over first is one more, and its fee is in `fee` already
+        const [transactions, fees] = brings > 0n ? [2, fee] : [pieced, fee * BigInt(pieced)];
+        return { transactions, fee: coins(fees), total: coins(amount + fees), to_private: toPrivate };
       }
       case "send": {
         const payment = args as Payment;
         if (query.get("fee") === "up" && surcharge === 0n) surcharge = sompi("0.001");
-        const { amount, fee, toPrivate } = price(payment);
+        const { amount, fee, toPrivate, brings } = price(payment);
         if (sompi(args.fee as string) < fee) throw "The network fee went up. Check the new fee and send again.";
-        await pause(payment.from === "private" || toPrivate ? 2500 : 300);
+        // `?making=3000` is a payment that takes that long to make; `?send=refused` one the node turns down
+        await pause(query.has("making") ? Number(query.get("making")) : payment.from === "private" || toPrivate ? 2500 : 300);
+        if (query.get("send") === "refused") throw "The node did not take the payment. Nothing left your wallet.";
         const own = payment.to === undefined;
         const kind = own ? (payment.from === "public" ? "Moved to private" : "Moved to public") : payment.from === "private" ? "Sent privately" : "Sent";
         const type = kind.toLowerCase().replaceAll(" ", "_");
         const row: ActivityRow = { id: id(), kind, type, direction: own ? "move" : "out", amount: payment.amount, private: payment.from === "private" || own, time: Date.now() };
         // A block takes it: `?land=4000` that long after the node did, `?land=never` not at all
         const land = () => {
-          if (payment.from === "public") wallet.public -= amount + fee;
-          else wallet.private -= amount + fee;
+          // What the other balance sent over first is gone from it
+          if (payment.from === "public") [wallet.public, wallet.private] = [wallet.public + brings - amount - fee, wallet.private - brings];
+          else [wallet.private, wallet.public] = [wallet.private + brings - amount - fee, wallet.public - brings];
           if (own && payment.from === "public") wallet.private += amount;
           if (own && payment.from === "private") wallet.public += amount;
           activity.unshift(row);
@@ -281,17 +336,34 @@ mockIPC(
         return row.id;
       }
       case "tokens":
+        // `?holds=2500` is a wallet that says what it holds of dollars that long after it was first asked
+        if (holdsAfter > 0) {
+          holdsAsked ??= Date.now();
+          await pause(Math.max(0, holdsAsked + holdsAfter - Date.now()));
+        }
         return {
           // A wallet that still reads the chain shows no tokens yet, as the real one
           on: dollarsHeld !== null && !isReading(),
           network: MAIN ? "Mainnet" : "Testnet",
           first_address: PUBLIC,
-          tokens: [{ id: "0".repeat(64), name: "USD Coin", ticker: "USDC", decimals: 6, price: priceOf(market), coins: coins(market.coins), in_market: dollarsOf(market.dollars), held: dollarsOf(market.held) }],
+          tokens: [
+            {
+              id: "0".repeat(64),
+              name: "USD Coin",
+              ticker: "USDC",
+              decimals: 6,
+              price: priceOf(market),
+              coins: coins(market.coins),
+              in_market: dollarsOf(market.dollars),
+              held: dollarsOf(market.held),
+              ...(namesParts ? { public: dollarsOf(market.held - market.private), private: dollarsOf(market.private) } : {}),
+            },
+          ],
         };
       case "swap_quote": {
         const made = trade(args.side as string, args.amount as string);
         if (args.side === "sell" && made.dollars > market.held) throw `Not enough USDC: this takes ${dollarsOf(made.dollars)} and ${dollarsOf(market.held)} can be spent right now.`;
-        if (args.side === "buy" && made.coins + SOMPI > wallet.public && made.coins + SOMPI > wallet.private) throw `Insufficient funds: this takes ${coins(made.coins + SOMPI)} DAH.`;
+        if (args.side === "buy" && made.coins + SOMPI > wallet.public + wallet.private) throw `Insufficient funds: this takes ${coins(made.coins + SOMPI)} DAH.`;
         return {
           side: args.side, ticker: "USDC", tokens: dollarsOf(made.dollars), coins: coins(made.coins), market_fee: dollarsOf(made.fee), fee_in_tokens: true,
           network_fee: coins(sompi("0.00031") * BigInt(steps)), transactions: steps, under: args.side === "buy" && market.held === 0n ? "1" : args.side === "sell" && made.dollars === market.held ? "-1" : "0",
@@ -324,26 +396,71 @@ mockIPC(
           }
           void emit("wallet-changed");
         };
+        const traded = id();
+        const buys = args.side === "buy";
+        const row: ActivityRow = { id: traded, kind: "Swapped", type: "swapped", direction: "swap", amount: "", private: false, time: Date.now() };
+        if (buys) Object.assign(row, { amount: dollarsOf(made.dollars), asset: "USDC", paid: { amount: coins(made.coins + beside) } });
+        else Object.assign(row, { amount: coins(made.coins - beside), paid: { amount: dollarsOf(made.dollars), asset: "USDC" } });
+        const landed = () => {
+          land();
+          activity.unshift(row);
+          void emit("wallet-changed");
+        };
         const after = query.get("land");
-        if (after === null) land();
-        else if (after !== "never") setTimeout(land, Number(after));
-        return { id: id(), tokens: dollarsOf(made.dollars), coins: coins(made.coins) };
+        if (after === null) landed();
+        else if (after !== "never") setTimeout(landed, Number(after));
+        return { id: traded, tokens: dollarsOf(made.dollars), coins: coins(made.coins) };
       }
       case "token_quote": {
-        const to = (args.to as string).trim();
-        if (!to.startsWith(PREFIX)) throw "That is not a Dahba address.";
-        if (micro(args.amount as string) > market.held) throw `Not enough USDC: this takes ${args.amount} and ${dollarsOf(market.held)} can be spent right now.`;
-        return { ticker: "USDC", network_fee: coins(sompi("0.00031") * BigInt(steps)), transactions: steps, under: micro(args.amount as string) === market.held ? "0" : "1" };
+        const to = ((args.to as string | undefined) ?? "").trim();
+        const from = args.from as "public" | "private" | undefined;
+        if (to === "" && !from) throw "Enter an address.";
+        if (to !== "" && !to.startsWith(PREFIX)) throw "That is not a Dahba address.";
+        const amount = micro(args.amount as string);
+        // A move is out of the part it names; a payment to someone out of both parts as one
+        const named = from === "private" ? market.private : market.held - market.private;
+        const part = to === "" ? named : market.held;
+        if (amount > part) throw `Not enough USDC. This needs ${args.amount} and ${dollarsOf(part)} is available.`;
+        // What the part named first lacks comes over from the other first: one more transaction
+        const brought = to !== "" && from !== undefined && amount > named ? 1 : 0;
+        // Out of the private part, or into it: a proof, and its fee. A note is a public payment:
+        // out of the private part it is made public first.
+        const toPrivate = to === "" ? from === "public" : /^dahba[a-z]*1z/.test(to);
+        const proven = from === "private" || toPrivate;
+        const count = steps + (from === "private" && args.note ? 1 : 0) + brought;
+        const fee = (proven || brought ? sompi("0.18") : sompi("0.00031")) * BigInt(count);
+        return { ticker: "USDC", network_fee: coins(fee), transactions: count, under: toPrivate || amount === part ? "0" : "1" };
       }
       case "token_send": {
-        for (let done = 1; done < steps; done += 1) {
+        const to = ((args.to as string | undefined) ?? "").trim();
+        const from = args.from as "public" | "private" | undefined;
+        const sent = micro(args.amount as string);
+        const named = from === "private" ? market.private : market.held - market.private;
+        const count = steps + (from === "private" && args.note ? 1 : 0) + (to !== "" && from !== undefined && sent > named ? 1 : 0);
+        for (let done = 1; done < count; done += 1) {
           await pause(1800);
-          void emit("send-progress", { done, total: steps });
+          void emit("send-progress", { done, total: count });
         }
-        await pause(900);
-        market.held -= micro(args.amount as string);
+        const toPrivate = to === "" ? from === "public" : /^dahba[a-z]*1z/.test(to);
+        await pause(from === "private" || toPrivate ? 2500 : 900);
+        const amount = micro(args.amount as string);
+        if (to === "") {
+          // A move between the wallet's own two parts
+          market.private += from === "public" ? amount : -amount;
+        } else {
+          // Out of the part named first, and what that lacks out of the other; with none named,
+          // out of the public part first
+          const wasPublic = market.held - market.private;
+          market.private -= from === "private" ? (amount < market.private ? amount : market.private) : amount <= wasPublic ? 0n : amount - wasPublic;
+          market.held -= amount;
+        }
+        // Its line in the list is one of the token
+        const moved = id();
+        const privately = from === "private" && !args.note;
+        const kind = to === "" ? (from === "public" ? "Moved to private" : "Moved to public") : privately ? "Sent privately" : "Sent";
+        activity.unshift({ id: moved, kind, type: kind.toLowerCase().replaceAll(" ", "_"), direction: to === "" ? "move" : "out", amount: dollarsOf(amount), private: to === "" ? from === "public" : privately, time: Date.now(), asset: "USDC" });
         void emit("wallet-changed");
-        return id();
+        return moved;
       }
       case "combine": {
         if (pieces < 2) throw "There is nothing to combine: fewer than two pieces of private funds can be spent right now.";
@@ -383,7 +500,7 @@ mockIPC(
             fresh = turn % 40 === 0 ? 0n : fresh + reward;
             void emit("wallet-changed");
             // Once a second, as the app tells it
-            if (turn % 4 === 0) void emit("mining-stats", { hashrate: 3_420_000 * (0.94 + Math.random() * 0.12), network_hashrate: 18_700_000, difficulty: 1_870_000 });
+            if (turn % 4 === 0) void emit("mining-stats", { hashrate: 3_420_000 * (0.94 + Math.random() * 0.12), network_hashrate: 18_700_000, difficulty: 1_870_000, ...measured });
           }
         } else {
           for (let done = 20; done < total; done += 20) {
@@ -400,7 +517,7 @@ mockIPC(
         return total;
       }
       case "miner":
-        return { with: mineWith, cards: ["Apple M2 Max"], card: mineWith === "processor" ? null : "Apple M2 Max", processor: "Apple M2 Max", threads: 6, of_threads: 12, algorithm: "DahbaHeavyHash", network_hashrate: 18_700_000, difficulty: 1_870_000, mining: miningOn && query.get("says") !== "nothing", resumes: resumes && !miningOn };
+        return { with: mineWith, cards: ["Apple M2 Max"], card: mineWith === "processor" ? null : "Apple M2 Max", processor: "Apple M2 Max", threads: 6, of_threads: 12, algorithm: "DahbaHeavyHash", network_hashrate: 18_700_000, difficulty: 1_870_000, ...(says.length === 4 ? { reward: says[0] } : {}), mining: miningOn && query.get("says") !== "nothing", resumes: resumes && !miningOn };
       case "stop_mining":
         stopMining = true;
         if (miningOn) {
@@ -411,10 +528,12 @@ mockIPC(
         return;
       case "update_status":
       case "check_for_update":
-        // ?update=ready: a newer version is there. ?update=needed: and this one is behind the network's rules
+        // ?update=ready: a newer version is there. ?update=needed: and this one is behind the network's rules.
+        // ?update=small: newer screens for this version are there, until they were taken
+        // (`window.offerScreens()` offers the next ones)
         return {
           available: ["ready", "needed"].includes(query.get("update") ?? "") ? "9.9.9" : null,
-          small: false,
+          small: smallOffered > smallTaken,
           automatic: checkUpdates,
           needed: query.get("update") === "needed",
         };
@@ -434,6 +553,13 @@ mockIPC(
         void emit("wallet-changed");
         return;
       case "install_update":
+        if (query.get("update") === "small") {
+          // The real app loads its page anew with the newer screens; here it is counted
+          smallTaken = smallOffered;
+          (window as unknown as { smallTaken?: number }).smallTaken = smallTaken;
+          void emit("update-changed");
+          return;
+        }
         if (query.get("update") === "ready") {
           // It comes down in steps and then stays: the real app closes here and the new one opens
           for (let done = 1; done <= 10; done++) {

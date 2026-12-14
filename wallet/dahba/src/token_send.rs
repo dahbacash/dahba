@@ -25,7 +25,7 @@
 //!   that what it has of a token stays in one piece and can be sold in one sale.
 
 use dahba_shielded::{
-    empty_anchor,
+    BundleToSeal, ProvenBundle, empty_anchor,
     orchard::{
         self, Anchor,
         builder::{Builder, BundleType, UnauthorizedBundle},
@@ -33,7 +33,7 @@ use dahba_shielded::{
         keys::{Scope, SpendAuthorizingKey},
         value::NoteValue,
     },
-    pool_version, rng,
+    pool_version, prove_bundle, rng,
 };
 use kaspa_consensus_core::{
     constants::{SOMPI_PER_KASPA, TX_VERSION_TOCCATA},
@@ -79,8 +79,9 @@ pub const RESERVE_COINS: u64 = CARRY;
 /// that much to spare brings what the payment needs alone.
 const FUEL: u64 = 5 * SOMPI_PER_KASPA;
 
-/// More coins than any token payment takes: what the fee of one is worked out on while the coins
-/// for it are still to come
+/// More coins than the fee of any token payment takes, and what it leaves as change: what a payment
+/// is worked out on while the coins for it are still to come is this much over the coins the
+/// payment itself takes (a buy takes whatever it pays the market)
 const PLENTY: u64 = 1_000 * SOMPI_PER_KASPA;
 
 /// How many of its private notes of a token one payment spends at most
@@ -97,6 +98,16 @@ const BUDGET_PER_SIGNATURE_OPERATION: u16 = 10;
 
 /// Where the coins of a payment come from while they are still to arrive
 const COINS_TO_COME: TransactionOutpoint = TransactionOutpoint { transaction_id: Hash::from_bytes([0xff; 32]), index: u32::MAX };
+
+/// A holding of a token that is still to come to the wallet's public side: what a forecast of the
+/// payment after it is worked out on
+const TOKENS_TO_COME: TransactionOutpoint = TransactionOutpoint { transaction_id: Hash::from_bytes([0xff; 32]), index: u32::MAX - 1 };
+
+/// A second one beside it, for two that are brought together
+const MORE_TOKENS_TO_COME: TransactionOutpoint = TransactionOutpoint { transaction_id: Hash::from_bytes([0xff; 32]), index: u32::MAX - 2 };
+
+/// The private coins of a payment while they are still to come to the private balance
+const NOTE_TO_COME: [u8; 32] = [0xff; 32];
 
 /// The public side of a transaction: its inputs, its outputs, and the entries of what the inputs spend
 type PublicParts = (Vec<TransactionInput>, Vec<TransactionOutput>, Vec<UtxoEntry>);
@@ -199,6 +210,43 @@ impl TokenPlan {
         self.launch
     }
 
+    /// Whether the payment has a private side: its transaction then takes a proof, which is most
+    /// of the time it takes to send
+    pub fn is_proven(&self) -> bool {
+        !self.bundles().is_empty()
+    }
+
+    /// Whether `other` is the same payment out of the same holdings, coins and notes: a
+    /// transaction built from the one is the transaction the other would build
+    pub fn same_as(&self, other: &TokenPlan) -> bool {
+        let same_destination = match (&self.destination, &other.destination) {
+            (Destination::Public(one), Destination::Public(two)) => one == two,
+            (Destination::Private(one), Destination::Private(two)) => one == two,
+            _ => false,
+        };
+        let outpoints = |plan: &TokenPlan| -> Vec<TransactionOutpoint> {
+            plan.holdings.iter().map(|(outpoint, _)| *outpoint).chain(plan.utxos.iter().map(|(outpoint, _)| *outpoint)).collect()
+        };
+        let notes = |plan: &TokenPlan| -> Vec<[u8; 32]> { plan.token_notes.iter().chain(&plan.coin_notes).map(|note| note.nullifier).collect() };
+        same_destination
+            && (self.token, self.source, self.amount, self.fee, self.coins) == (other.token, other.source, other.amount, other.fee, other.coins)
+            && (self.change, self.token_change, self.coin_change) == (other.change, other.token_change, other.coin_change)
+            && (self.market, self.launch, self.keeper) == (other.market, other.launch, other.keeper)
+            && self.note == other.note
+            && self.outputs == other.outputs
+            && self.first.is_none()
+            && other.first.is_none()
+            && outpoints(self) == outpoints(other)
+            && notes(self) == notes(other)
+    }
+
+    /// Whether `other` pays its coins out of the same private coins in the same way: the two then
+    /// carry the same coins bundle ([`ProvenCoins`]), whomever they are to
+    pub fn same_coins_as(&self, other: &TokenPlan) -> bool {
+        let made_of = self.coins_made_of();
+        made_of.is_some() && made_of == other.coins_made_of()
+    }
+
     /// The fees of everything the payment takes: its own, and that of the payment before it
     pub fn fees(&self) -> u64 {
         self.fee.saturating_add(self.first.as_ref().map_or(0, |first| first.fee))
@@ -248,6 +296,18 @@ impl TokenPlan {
             bundles.push((self.token, self.token_notes.len().max(2), self.token_balance()));
         }
         bundles
+    }
+
+    /// What the bundle that pays this payment's coins is made of: the private coins it spends, what
+    /// comes back of them, and what it takes out of the coin's pool. Nothing of whom the payment
+    /// is to, and of its amount only what that does to the fee. `None` for a payment that spends
+    /// no private coins.
+    fn coins_made_of(&self) -> Option<CoinsMadeOf> {
+        (!self.coin_notes.is_empty()).then(|| CoinsMadeOf {
+            notes: self.coin_notes.iter().map(|note| note.nullifier).collect(),
+            change: self.coin_change,
+            takes_out: self.coin_balance(),
+        })
     }
 
     /// What stands in for the payload while the fee is worked out: the same size, the amounts the
@@ -303,6 +363,50 @@ enum Short {
 
 /// The fewest of `notes`, largest first and no more than `limit`, that hold `needed`. Answers them
 /// with what they hold.
+/// What a bundle of private coins is made of. Two payments whose coins are made of the same carry
+/// the same bundle, whatever else they do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CoinsMadeOf {
+    notes: Vec<[u8; 32]>,
+    change: u64,
+    takes_out: i64,
+}
+
+/// The bundle that pays the coins of a token's private payment (its fee, and the coins under what
+/// it makes), built and not yet proven: see [`Wallet::prepare_coins`].
+pub struct BuiltCoins {
+    made_of: CoinsMadeOf,
+    bundle: UnauthorizedBundle<i64>,
+}
+
+impl BuiltCoins {
+    /// Proves it, which is the slow part and takes no wallet
+    pub fn prove(self) -> Result<ProvenCoins, Error> {
+        let bundle = prove_bundle(self.bundle, crate::proving_key()).map_err(build_error)?;
+        Ok(ProvenCoins { made_of: self.made_of, bundle })
+    }
+}
+
+/// The coins bundle of a token's private payment with its proof made. A payment of a token's
+/// private side carries two bundles, each with a proof: one moves the token, one pays the coins.
+/// The second does not depend on whom the payment is to, and hardly on how much it is, so a wallet
+/// can prove it before either is known, and the payment then waits for one proof where it would
+/// wait for two. It fits every payment that spends the same private coins in the same way
+/// ([`Wallet::prepare_token_with`] takes it only then), and stays good for as long as those coins
+/// are unspent: the root it is proven against stays one the chain knows.
+#[derive(Clone)]
+pub struct ProvenCoins {
+    made_of: CoinsMadeOf,
+    bundle: ProvenBundle,
+}
+
+impl ProvenCoins {
+    /// Whether it is the coins bundle of `plan`
+    pub fn fits(&self, plan: &TokenPlan) -> bool {
+        plan.coins_made_of().as_ref() == Some(&self.made_of)
+    }
+}
+
 fn pick_notes<'a>(notes: impl Iterator<Item = &'a OwnedNote>, needed: u64, limit: usize) -> Result<(Vec<OwnedNote>, u64), Short> {
     let mut notes: Vec<&OwnedNote> = notes.collect();
     notes.sort_by_key(|note| (Reverse(note.value), note.position));
@@ -763,7 +867,6 @@ impl Wallet {
             return Err(Error::ZeroAmount);
         }
         let sent = i64::try_from(amount).map_err(|_| Error::TooLarge)?;
-        let ticker = descriptor.ticker.clone();
         let mut plan = TokenPlan::new(id, descriptor, source, destination, amount);
         plan.note = note.to_vec();
         match source {
@@ -800,42 +903,74 @@ impl Wallet {
                 let owner_script = self.owner_script(&owner).ok_or(Error::Build("a holding of no address of this wallet".into()))?;
                 self.fund_public(&mut plan, &owner_script, feerate)?;
             }
-            Source::Private => {
-                let picked = pick_notes(self.spendable_token_notes(id), amount, MAX_TOKEN_SPENDS);
-                let (notes, total) = picked.map_err(|short| match short {
-                    Short::NotEnough { available } => Error::NotEnoughToken {
-                        ticker: ticker.clone(),
-                        needed: plan.descriptor.format(amount),
-                        available: plan.descriptor.format(available),
-                    },
-                    Short::InPieces { most } => Error::TokenInPieces { ticker: ticker.clone(), most: plan.descriptor.format(most) },
-                })?;
-                plan.token_notes = notes;
-                plan.token_change = total.saturating_sub(amount);
-                // What comes out of the private side comes out of the token's reserves: the largest,
-                // or the two largest where one does not hold enough
-                if let Destination::Public(address) = &plan.destination {
-                    let mut reserves: Vec<(TransactionOutpoint, Holding)> =
-                        self.spendable_reserves(id).map(|(outpoint, holding)| (*outpoint, holding.clone())).collect();
-                    reserves.sort_by_key(|(outpoint, holding)| {
-                        (Reverse(holding.state.amount), outpoint.transaction_id.as_bytes(), outpoint.index)
-                    });
-                    let one_holds_it = reserves.first().is_some_and(|(_, reserve)| reserve.state.amount >= sent);
-                    reserves.truncate(if one_holds_it { 1 } else { 2 });
-                    let reserved = reserves.iter().fold(0i64, |total, (_, reserve)| total.saturating_add(reserve.state.amount));
-                    if reserved < sent {
-                        let most = plan.descriptor.format(u64::try_from(reserved).unwrap_or(0));
-                        return Err(Error::ReserveInPieces { ticker, most });
-                    }
-                    let coins = reserves.iter().fold(0u64, |total, (_, reserve)| total.saturating_add(reserve.coins));
-                    plan.outputs.push((TokenState::reserve(reserved.saturating_sub(sent), id), coins));
-                    plan.outputs.push((TokenState::new(sent, owner_of(&pay_to_address_script(address))), CARRY));
-                    plan.holdings = reserves;
-                }
-                plan.coins = plan.coins_under();
-                self.fund_private(&mut plan, feerate)?;
-            }
+            Source::Private => self.spend_private(&mut plan, 0, feerate)?,
         }
+        Ok(plan)
+    }
+
+    /// Picks the notes and the reserves a payment out of the private side spends, and finds its
+    /// coins. `came`: as much more of the token as will have come to the private side out of the
+    /// wallet's public one by then, in one note, with the token's reserve that much larger; the
+    /// plan is then a forecast and cannot be built.
+    fn spend_private(&self, plan: &mut TokenPlan, came: u64, feerate: f64) -> Result<(), Error> {
+        let (id, amount) = (plan.token, plan.amount);
+        let sent = i64::try_from(amount).map_err(|_| Error::TooLarge)?;
+        let ticker = plan.descriptor.ticker.clone();
+        let to_come = (came > 0)
+            .then(|| OwnedNote { recipient: vec![], value: came, rho: [0; 32], rseed: [0; 32], position: u64::MAX, nullifier: NOTE_TO_COME });
+        let picked = pick_notes(self.spendable_token_notes(id).chain(to_come.iter()), amount, MAX_TOKEN_SPENDS);
+        let (notes, total) = picked.map_err(|short| match short {
+            Short::NotEnough { available } => Error::NotEnoughToken {
+                ticker: ticker.clone(),
+                needed: plan.descriptor.format(amount),
+                available: plan.descriptor.format(available),
+            },
+            Short::InPieces { most } => Error::TokenInPieces { ticker: ticker.clone(), most: plan.descriptor.format(most) },
+        })?;
+        plan.token_notes = notes;
+        plan.token_change = total.saturating_sub(amount);
+        // What comes out of the private side comes out of the token's reserves: the largest,
+        // or the two largest where one does not hold enough
+        if let Destination::Public(address) = &plan.destination {
+            let mut reserves: Vec<(TransactionOutpoint, Holding)> =
+                self.spendable_reserves(id).map(|(outpoint, holding)| (*outpoint, holding.clone())).collect();
+            reserves.sort_by_key(|(outpoint, holding)| (Reverse(holding.state.amount), outpoint.transaction_id.as_bytes(), outpoint.index));
+            // What comes over goes into the largest reserve, or makes the token's first
+            if let Ok(came @ 1..) = i64::try_from(came) {
+                match reserves.first_mut() {
+                    Some((_, reserve)) => reserve.state.amount = reserve.state.amount.saturating_add(came),
+                    None => {
+                        let state = TokenState::reserve(came, id);
+                        reserves.push((TOKENS_TO_COME, Holding { token: id, state, coins: RESERVE_COINS, daa_score: 0, path: None }));
+                    }
+                }
+            }
+            let one_holds_it = reserves.first().is_some_and(|(_, reserve)| reserve.state.amount >= sent);
+            reserves.truncate(if one_holds_it { 1 } else { 2 });
+            let reserved = reserves.iter().fold(0i64, |total, (_, reserve)| total.saturating_add(reserve.state.amount));
+            if reserved < sent {
+                let most = plan.descriptor.format(u64::try_from(reserved).unwrap_or(0));
+                return Err(Error::ReserveInPieces { ticker, most });
+            }
+            let coins = reserves.iter().fold(0u64, |total, (_, reserve)| total.saturating_add(reserve.coins));
+            plan.outputs.push((TokenState::reserve(reserved.saturating_sub(sent), id), coins));
+            plan.outputs.push((TokenState::new(sent, owner_of(&pay_to_address_script(address))), CARRY));
+            plan.holdings = reserves;
+        }
+        plan.coins = plan.coins_under();
+        self.fund_private(plan, feerate)
+    }
+
+    /// A payment out of the private side as it will be once `came` more of the token has come
+    /// there out of the wallet's public side. Only a forecast: what it will cost, and whether
+    /// coins have to come to the private balance first.
+    pub(crate) fn plan_once_private(&self, id: Hash, destination: Destination, amount: u64, came: u64, feerate: f64) -> Result<TokenPlan, Error> {
+        let descriptor = self.token(id).ok_or(Error::UnknownToken)?.clone();
+        if amount == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        let mut plan = TokenPlan::new(id, descriptor, Source::Private, destination, amount);
+        self.spend_private(&mut plan, came, feerate)?;
         Ok(plan)
     }
 
@@ -994,7 +1129,8 @@ impl Wallet {
 
     /// Works the payment out as it will be once coins for it have come to the owning address, and
     /// the payment that brings them there (`TokenPlan::first`): out of the wallet's public funds
-    /// where those are enough, else out of its private ones
+    /// where those are enough, else out of its private ones. Where neither side holds it alone, the
+    /// private side brings what the public coins lack, and the payment spends both.
     fn fund_once_coins_came(&self, plan: &mut TokenPlan, owner: &ScriptPublicKey, feerate: f64) -> Result<(), Error> {
         let path = *self.scripts.get(owner).ok_or(Error::Build("coins asked to an address of another wallet".into()))?;
         let address = extract_script_pub_key_address(owner, self.keys.network.into()).map_err(build_error)?;
@@ -1003,7 +1139,8 @@ impl Wallet {
         // What the payment takes, worked out on plenty of coins. Then again on what the wallet
         // brings: that, and something for the payments after it where the wallet has it to spare.
         plan.fee = 0;
-        self.fund_from(plan, &to_come(PLENTY), feerate)?;
+        let plenty = u64::try_from(plan.coins.max(0)).unwrap_or(0).saturating_add(PLENTY);
+        self.fund_from(plan, &to_come(plenty), feerate)?;
         let fee = plan.fee;
         let takes = u64::try_from(i128::from(fee).saturating_add(i128::from(plan.coins)).max(0)).map_err(|_| Error::TooLarge)?;
         let mut least = 0;
@@ -1025,18 +1162,60 @@ impl Wallet {
                 }
             }
         }
-        // Not in either balance: say what the least of it takes
+        // In neither balance alone. The public coins pay what they hold and the private side
+        // brings the rest: the payment then spends what came and every public coin.
+        let own = self.spendable_utxos();
+        let have = own.iter().fold(0u64, |total, (_, utxo)| total.saturating_add(utxo.amount));
+        if have > 0 {
+            for fuel in [FUEL, 0] {
+                // The fee grows with the coins spent: begin at the fee of one, and ask again with
+                // what it came to
+                let mut fee = fee;
+                for _ in 0..8 {
+                    let takes = u64::try_from(i128::from(fee).saturating_add(i128::from(plan.coins)).max(0)).map_err(|_| Error::TooLarge)?;
+                    // (An amount too small to be an output is not brought: a coin is)
+                    let Some(lacks) = takes.saturating_add(fuel).checked_sub(have).map(|lacks| lacks.max(CARRY)) else { break };
+                    let mut coins = to_come(lacks).to_vec();
+                    coins.extend(own.iter().cloned());
+                    plan.fee = 0;
+                    match self.fund_from(plan, &coins, feerate) {
+                        Ok(()) => match self.plan(Source::Private, Destination::Public(address.clone()), lacks, feerate) {
+                            Err(Error::InsufficientFunds { .. }) => break,
+                            first => {
+                                plan.first = Some(first?);
+                                return Ok(());
+                            }
+                        },
+                        Err(Error::InsufficientFunds { .. }) if plan.fee > fee => fee = plan.fee,
+                        Err(Error::InsufficientFunds { .. }) => break,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        // Not in the two together: say what the least of it takes
         let balance = self.balance();
-        let available = balance.public_spendable.max(balance.private_spendable);
+        let available = balance.public_spendable.saturating_add(balance.private_spendable);
         Err(Error::InsufficientFunds { needed: format_amount(least), available: format_amount(available) })
     }
 
-    /// Finds the private coins for a payment out of the private side, and its fee
+    /// Finds the private coins for a payment out of the private side, and its fee. A wallet whose
+    /// private coins do not hold that brings coins over from its public balance first
+    /// (`TokenPlan::first`), as a public payment brings coins to the address of its holding.
     fn fund_private(&self, plan: &mut TokenPlan, feerate: f64) -> Result<(), Error> {
+        let notes: Vec<OwnedNote> = self.spendable_notes().cloned().collect();
+        match self.fund_private_from(plan, &notes, feerate) {
+            Err(short @ Error::NotEnoughPrivateCoins { .. }) => self.fund_once_private_coins_came(plan, feerate).map_err(|_| short),
+            funded => funded,
+        }
+    }
+
+    /// Spends the fewest of `notes` that hold the payment's fee and the coins its holdings sit on
+    fn fund_private_from(&self, plan: &mut TokenPlan, notes: &[OwnedNote], feerate: f64) -> Result<(), Error> {
         let under = u64::try_from(plan.coins).unwrap_or(0);
         for _ in 0..16 {
             let needed = plan.fee.checked_add(under).ok_or(Error::TooLarge)?;
-            let (notes, total) = pick_notes(self.spendable_notes(), needed, MAX_COIN_SPENDS).map_err(|short| match short {
+            let (notes, total) = pick_notes(notes.iter(), needed, MAX_COIN_SPENDS).map_err(|short| match short {
                 Short::NotEnough { available } => {
                     Error::NotEnoughPrivateCoins { needed: format_amount(needed), available: format_amount(available) }
                 }
@@ -1051,6 +1230,115 @@ impl Wallet {
             plan.fee = fee;
         }
         Err(Error::TooLarge)
+    }
+
+    /// Works the payment out as it will be once coins for it have come to the private balance, and
+    /// the payment that brings them there out of the public one (`TokenPlan::first`): what the
+    /// payment takes, and something for the payments after it where the wallet has it to spare.
+    /// The plan is then a forecast and cannot be built.
+    fn fund_once_private_coins_came(&self, plan: &mut TokenPlan, feerate: f64) -> Result<(), Error> {
+        let to_come =
+            |value: u64| [OwnedNote { recipient: vec![], value, rho: [0; 32], rseed: [0; 32], position: u64::MAX, nullifier: NOTE_TO_COME }];
+        let under = u64::try_from(plan.coins).unwrap_or(0);
+        plan.fee = 0;
+        self.fund_private_from(plan, &to_come(PLENTY), feerate)?;
+        let takes = plan.fee.checked_add(under).ok_or(Error::TooLarge)?;
+        for fuel in [FUEL, 0] {
+            let brought = takes.saturating_add(fuel);
+            plan.fee = 0;
+            self.fund_private_from(plan, &to_come(brought), feerate)?;
+            match self.plan(Source::Public, self.own_destination(Source::Public), brought, feerate) {
+                Err(Error::InsufficientFunds { .. }) => continue,
+                first => {
+                    plan.first = Some(first?);
+                    return Ok(());
+                }
+            }
+        }
+        Err(Error::InsufficientFunds { needed: format_amount(takes), available: format_amount(self.balance().public_spendable) })
+    }
+
+    /// A payment out of one public holding the wallet does not have yet: `held` of the token at
+    /// its address `owner_script`, as making private tokens public leaves it. It sells `amount`
+    /// into the market (`sale`), or pays it to another address with `note`, or to the private
+    /// address `to_private`. Only a forecast: what
+    /// the payment after the making public will cost, and whether coins have to come to that
+    /// address first.
+    pub(crate) fn plan_once_public(
+        &self,
+        id: Hash,
+        owner_script: &ScriptPublicKey,
+        held: u64,
+        amount: u64,
+        sale: Option<(&MarketAt, Trade)>,
+        to_private: Option<&Destination>,
+        note: &[u8],
+        feerate: f64,
+    ) -> Result<TokenPlan, Error> {
+        let descriptor = self.token(id).ok_or(Error::UnknownToken)?.clone();
+        let path = *self.scripts.get(owner_script).ok_or(Error::Build("a holding at an address of another wallet".into()))?;
+        let owner = owner_of(owner_script);
+        let address = extract_script_pub_key_address(owner_script, self.keys.network.into()).map_err(build_error)?;
+        let (held, sent) = (i64::try_from(held).map_err(|_| Error::TooLarge)?, i64::try_from(amount).map_err(|_| Error::TooLarge)?);
+        let destination = to_private.cloned().unwrap_or(Destination::Public(address));
+        let mut plan = TokenPlan::new(id, descriptor, Source::Public, destination, amount);
+        plan.note = note.to_vec();
+        let to_come = Holding { token: id, state: TokenState::new(held, owner), coins: CARRY, daa_score: 0, path: Some(path) };
+        match sale {
+            Some(((outpoint, market, _), trade)) => {
+                plan.market = Some(MarketMove::Sell(trade));
+                plan.holdings = vec![(*outpoint, market.clone()), (TOKENS_TO_COME, to_come)];
+                plan.outputs = vec![(trade.next.state(), trade.next.coins)];
+            }
+            // What goes private is added to the token's reserve, as in `plan_token_with`
+            None if to_private.is_some() => {
+                let reserve = self
+                    .spendable_reserves(id)
+                    .max_by_key(|(outpoint, holding)| (holding.state.amount, outpoint.transaction_id.as_bytes(), outpoint.index))
+                    .map(|(outpoint, holding)| (*outpoint, holding.clone()));
+                let (reserved, coins) = reserve.as_ref().map_or((0, RESERVE_COINS), |(_, reserve)| (reserve.state.amount, reserve.coins));
+                plan.outputs = vec![(TokenState::reserve(reserved.checked_add(sent).ok_or(Error::TooLarge)?, id), coins)];
+                plan.holdings = vec![(TOKENS_TO_COME, to_come)];
+                plan.holdings.extend(reserve);
+            }
+            None => {
+                plan.holdings = vec![(TOKENS_TO_COME, to_come)];
+                // Whoever is paid is another address: as large as any
+                plan.outputs = vec![(TokenState::new(sent, [0; 32]), CARRY)];
+            }
+        }
+        if held > sent {
+            plan.outputs.push((TokenState::new(held.saturating_sub(sent), owner), CARRY));
+        }
+        plan.coins = plan.coins_under();
+        self.fund_public(&mut plan, owner_script, feerate)?;
+        Ok(plan)
+    }
+
+    /// Two public holdings the wallet does not have yet, of its address `owner_script`, made one:
+    /// what bringing pieces together costs once tokens were made public. Only a forecast.
+    pub(crate) fn plan_join_once_public(&self, id: Hash, owner_script: &ScriptPublicKey, held: u64, feerate: f64) -> Result<TokenPlan, Error> {
+        let descriptor = self.token(id).ok_or(Error::UnknownToken)?.clone();
+        let path = *self.scripts.get(owner_script).ok_or(Error::Build("a holding at an address of another wallet".into()))?;
+        let owner = owner_of(owner_script);
+        let address = extract_script_pub_key_address(owner_script, self.keys.network.into()).map_err(build_error)?;
+        let all = i64::try_from(held).map_err(|_| Error::TooLarge)?;
+        let half = all / 2;
+        let to_come =
+            |amount: i64| Holding { token: id, state: TokenState::new(amount, owner), coins: CARRY, daa_score: 0, path: Some(path) };
+        let mut plan = TokenPlan::new(id, descriptor, Source::Public, Destination::Public(address), held);
+        plan.holdings = vec![(TOKENS_TO_COME, to_come(all.saturating_sub(half))), (MORE_TOKENS_TO_COME, to_come(half))];
+        plan.outputs = vec![(TokenState::new(all, owner), CARRY)];
+        plan.coins = plan.coins_under();
+        self.fund_public(&mut plan, owner_script, feerate)?;
+        Ok(plan)
+    }
+
+    /// What the wallet's private notes of a token that can be spent now hold, largest first
+    pub(crate) fn token_note_values(&self, id: Hash) -> Vec<u64> {
+        let mut values: Vec<u64> = self.spendable_token_notes(id).map(|note| note.value).collect();
+        values.sort_unstable_by_key(|value| Reverse(*value));
+        values
     }
 
     /// The public parts of the plan's transaction, and the entries of what it spends. With `stand_in`
@@ -1162,10 +1450,38 @@ impl Wallet {
         Ok((bundle, spend_keys))
     }
 
+    /// The bundle that pays the plan's coins out of the private balance, to be proven ahead of the
+    /// rest ([`BuiltCoins::prove`]). `None` for a plan that spends no private coins, or that cannot
+    /// be built yet.
+    pub fn prepare_coins(&self, plan: &TokenPlan) -> Result<Option<BuiltCoins>, Error> {
+        let Some(made_of) = plan.coins_made_of() else { return Ok(None) };
+        if plan.first.is_some() || plan.coin_notes.iter().any(|note| note.nullifier == NOTE_TO_COME) {
+            return Ok(None);
+        }
+        let (bundle, _) = self.coins_bundle(plan)?;
+        Ok(Some(BuiltCoins { made_of, bundle }))
+    }
+
+    /// The bundle of the plan's private coins: it spends them, and makes a note of what comes back
+    fn coins_bundle(&self, plan: &TokenPlan) -> Result<(UnauthorizedBundle<i64>, Vec<SpendAuthorizingKey>), Error> {
+        let change = (plan.coin_change > 0).then(|| (Scope::Internal, self.keys.private_change_address(), plan.coin_change, no_memo()));
+        self.pool_bundle(&self.state.tree, &plan.coin_notes, change.as_slice(), plan.coin_balance())
+    }
+
     /// Builds the plan's transaction up to the slow part: what is left is the privacy proofs and the
     /// signatures, which [`Unsealed::seal`] does without the wallet
     pub fn prepare_token(&self, plan: &TokenPlan) -> Result<Unsealed, Error> {
-        if plan.first.is_some() || plan.utxos.iter().any(|(outpoint, _)| *outpoint == COINS_TO_COME) {
+        self.prepare_token_with(plan, None)
+    }
+
+    /// [`Wallet::prepare_token`] with the coins bundle proven ahead, where there is one and it is
+    /// this plan's: sealing then makes one proof less. One that is another payment's is left out.
+    pub fn prepare_token_with(&self, plan: &TokenPlan, coins: Option<&ProvenCoins>) -> Result<Unsealed, Error> {
+        if plan.first.is_some()
+            || plan.utxos.iter().any(|(outpoint, _)| *outpoint == COINS_TO_COME)
+            || plan.holdings.iter().any(|(outpoint, _)| *outpoint == TOKENS_TO_COME)
+            || plan.coin_notes.iter().any(|note| note.nullifier == NOTE_TO_COME)
+        {
             return Err(Error::Build("the coins for this payment have not come yet".into()));
         }
         let (inputs, outputs, entries) = self.token_parts(plan, false)?;
@@ -1174,9 +1490,15 @@ impl Wallet {
 
         let change_address = self.keys.private_change_address();
         for (pool, _, takes_out) in plan.bundles() {
-            let (bundle, keys) = if pool == COIN_POOL {
-                let change = (plan.coin_change > 0).then(|| (Scope::Internal, change_address, plan.coin_change, no_memo()));
-                self.pool_bundle(&self.state.tree, &plan.coin_notes, change.as_slice(), takes_out)?
+            let (bundle, keys): (BundleToSeal, _) = if pool == COIN_POOL {
+                match coins.filter(|coins| coins.fits(plan)) {
+                    // One key signs for every note of this wallet
+                    Some(coins) => (BundleToSeal::Proven(coins.bundle.clone()), vec![SpendAuthorizingKey::from(&self.keys.spending_key)]),
+                    None => {
+                        let (bundle, keys) = self.coins_bundle(plan)?;
+                        (bundle.into(), keys)
+                    }
+                }
             } else {
                 let memo = token_memo(&plan.descriptor);
                 let mut notes = Vec::new();
@@ -1189,7 +1511,8 @@ impl Wallet {
                 // A payment into the private side spends no note, and so needs no tree
                 let no_tree = NoteTree::default();
                 let tree = self.state.tokens.pools.get(&pool).map_or(&no_tree, |pool| &pool.tree);
-                self.pool_bundle(tree, &plan.token_notes, &notes, takes_out)?
+                let (bundle, keys) = self.pool_bundle(tree, &plan.token_notes, &notes, takes_out)?;
+                (bundle.into(), keys)
             };
             unsealed.pools.push((pool, bundle, keys));
         }
@@ -1380,5 +1703,124 @@ mod tests {
         let unsealed = wallet.prepare_token(&plan).unwrap();
         assert_eq!((unsealed.transaction.inputs.len(), unsealed.transaction.outputs.len()), (2, 3));
         assert!(unsealed.pools.is_empty() && unsealed.bundle.is_none());
+    }
+
+    /// A buy whose coins are all in the private balance is worked out whatever it pays: the coins
+    /// come to the wallet's public address first, as many as the buy and its fee take
+    #[test]
+    fn a_buy_of_any_size_is_worked_out_while_its_coins_are_still_to_come() {
+        let mut wallet = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
+        wallet.state.tokens.followed = true;
+        let descriptor = crate::token::tests::pooled();
+        let id = descriptor.id();
+        let market = Holding {
+            token: id,
+            state: TokenState::market(1_000_000 * 1_000_000, 0),
+            coins: descriptor.pool_coins,
+            daa_score: 0,
+            path: None,
+        };
+        wallet.state.tokens.known.insert(id, descriptor);
+        wallet.state.tokens.holdings.insert(TransactionOutpoint::new(Hash::from_u64_word(1), 0), market);
+        assert!(wallet.tokens_on());
+
+        // Nothing public, 220,000 coins private
+        let mut leaf = [0; 32];
+        leaf[8] = 1;
+        let position = wallet.state.tree.append(&leaf, true).unwrap();
+        wallet.state.tree.set_anchor();
+        let held = OwnedNote { value: 220_000 * COIN, ..note(0, position) };
+        wallet.state.notes.insert(held.nullifier, held);
+        let balance = wallet.balance();
+        assert_eq!((balance.public_spendable, balance.private_spendable), (0, 220_000 * COIN));
+
+        // A little, about as much as the wallet used to work a payment out on, and far more
+        for coins in [10 * COIN, 999 * COIN, 1_000 * COIN, 2_000 * COIN, 200_000 * COIN] {
+            let plan = wallet.plan_buy(id, coins, None, 1.0).unwrap_or_else(|err| panic!("a buy for {coins}: {err}"));
+            let first = plan.first.as_ref().expect("coins have to come first");
+            assert_eq!(first.source, Source::Private);
+            assert!(matches!(&first.destination, Destination::Public(address) if *address == wallet.public_address()));
+            // What comes pays the market, sits under the dollars, pays the fee, and leaves some
+            assert_eq!(plan.coins, (coins + CARRY) as i64);
+            assert_eq!(first.amount, coins + CARRY + plan.fee + plan.change);
+            assert!(plan.change.abs_diff(FUEL) < COIN / 100, "{}", plan.change);
+        }
+        // More than the wallet holds says what it holds
+        let short = wallet.plan_buy(id, 230_000 * COIN, None, 1.0).unwrap_err();
+        assert!(matches!(&short, Error::InsufficientFunds { available, .. } if available == "220000"), "{short}");
+    }
+
+    /// A buy for more than either balance holds alone is paid out of both: the public coins pay
+    /// what they hold, and the private side brings the rest to them first
+    #[test]
+    fn a_buy_for_more_than_either_balance_holds_is_paid_out_of_both() {
+        let mut wallet = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
+        wallet.state.tokens.followed = true;
+        let descriptor = crate::token::tests::pooled();
+        let id = descriptor.id();
+        let market = Holding {
+            token: id,
+            state: TokenState::market(1_000_000 * 1_000_000, 0),
+            coins: descriptor.pool_coins,
+            daa_score: 0,
+            path: None,
+        };
+        wallet.state.tokens.known.insert(id, descriptor);
+        wallet.state.tokens.holdings.insert(TransactionOutpoint::new(Hash::from_u64_word(1), 0), market);
+
+        // 150,000 coins private, and 70,000 public in two pieces at two of its addresses
+        let mut leaf = [0; 32];
+        leaf[8] = 1;
+        let position = wallet.state.tree.append(&leaf, true).unwrap();
+        wallet.state.tree.set_anchor();
+        let held = OwnedNote { value: 150_000 * COIN, ..note(0, position) };
+        wallet.state.notes.insert(held.nullifier, held);
+        let owner_script = pay_to_address_script(&wallet.public_address());
+        let path = wallet.scripts[&owner_script];
+        let elsewhere = wallet.scripts.iter().find(|(_, other)| other.change).map(|(script, other)| (script.clone(), *other)).unwrap();
+        let piece = |amount: u64, script: &ScriptPublicKey, path| Utxo {
+            amount,
+            script_public_key: script.clone(),
+            daa_score: 0,
+            is_coinbase: false,
+            path,
+        };
+        wallet.state.utxos.insert(TransactionOutpoint::new(Hash::from_u64_word(2), 0), piece(50_000 * COIN, &owner_script, path));
+        wallet.state.utxos.insert(TransactionOutpoint::new(Hash::from_u64_word(3), 0), piece(20_000 * COIN, &elsewhere.0, elsewhere.1));
+        let balance = wallet.balance();
+        assert_eq!((balance.public_spendable, balance.private_spendable), (70_000 * COIN, 150_000 * COIN));
+
+        // What one side holds comes out of that side, as before
+        assert!(wallet.plan_buy(id, 60_000 * COIN, None, 1.0).unwrap().first.is_none());
+        let private = wallet.plan_buy(id, 140_000 * COIN, None, 1.0).unwrap();
+        assert_eq!(private.first.as_ref().map(|first| (first.source, first.amount > 140_000 * COIN)), Some((Source::Private, true)));
+
+        // More than either holds: both public pieces, and the rest brought out of the private side
+        for (coins, spare) in [(200_000 * COIN, FUEL), (219_990 * COIN, FUEL), (219_998 * COIN, 0)] {
+            let plan = wallet.plan_buy(id, coins, None, 1.0).unwrap_or_else(|err| panic!("a buy for {coins}: {err}"));
+            let first = plan.first.as_ref().expect("coins have to come first");
+            assert_eq!(first.source, Source::Private);
+            assert!(matches!(&first.destination, Destination::Public(address) if *address == wallet.public_address()));
+            assert_eq!(plan.utxos.len(), 3, "what came and the two public pieces");
+            assert_eq!(plan.utxos[0].0, COINS_TO_COME);
+            assert_eq!(plan.coins, (coins + CARRY) as i64);
+            // What came and the public coins pay the market, the coin under the dollars and the fee
+            assert_eq!(first.amount + 70_000 * COIN, coins + CARRY + plan.fee + plan.change);
+            assert!(plan.change.abs_diff(spare) < COIN / 100, "{} left of a buy for {coins}", plan.change);
+            assert!(first.amount + first.fee <= 150_000 * COIN);
+
+            // Once they came, the same buy is the forecast one and can be built
+            let mut after = Wallet::new(PHRASE, NetworkType::Simnet, wallet.state.clone()).unwrap();
+            after.state.notes.clear();
+            after.state.utxos.insert(TransactionOutpoint::new(Hash::from_u64_word(4), 0), piece(first.amount, &owner_script, path));
+            let buy = after.plan_buy(id, coins, None, 1.0).unwrap();
+            assert!(buy.first.is_none());
+            assert_eq!((buy.fee, buy.coins, buy.change, buy.utxos.len()), (plan.fee, plan.coins, plan.change, 3));
+            after.prepare_token(&buy).unwrap();
+        }
+
+        // More than the two hold says what they hold together
+        let short = wallet.plan_buy(id, 220_000 * COIN, None, 1.0).unwrap_err();
+        assert!(matches!(&short, Error::InsufficientFunds { available, .. } if available == "220000"), "{short}");
     }
 }

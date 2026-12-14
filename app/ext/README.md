@@ -29,8 +29,9 @@ from the keyboard at once.
 `storage` (which of popup and side panel the toolbar button opens), `unlimitedStorage` (the
 browser never throws the wallet's files away to make room), `sidePanel`, `offscreen` (the
 engine's page). Its pages run only the extension's own files and connect to nothing but the node
-named at build time, the test network's node where one was named too, and the server dollars come
-in and go out at (`../src/desks.ts`) (the manifest's content
+named at build time, the test network's node where one was named too, the server dollars come
+in and go out at, and Dahba's own server they report to while "Share diagnostics" is on in Settings
+(both in `../src/desks.ts`; what is reported and what never is: `../src/diagnostics.ts`) (the manifest's content
 security policy, written by `../vite.ext.config.ts`).
 One file, `site.ts`, is put into the pages of the sites the manifest names (the launchpad,
 purity.money) and into no other site: see "Websites" below.

@@ -17,13 +17,13 @@
 //!   again by handing the node that same transaction, never a new one for the same thing.
 //! - Its wallet is its own: nothing else spends from it.
 
-use dahba_wallet::{Destination, Error as WalletError, MarketStep, Source, State, Wallet};
+use dahba_wallet::{Error as WalletError, MarketStep, Source, State, Wallet};
 use kaspa_consensus_core::{
     network::NetworkType,
     tx::{Transaction, TransactionOutpoint},
 };
 use kaspa_hashes::Hash;
-use kaspa_rpc_core::{GetFixedPointResponse, api::rpc::RpcApi};
+use kaspa_rpc_core::{GetFixedPointResponse, RpcAddress, api::rpc::RpcApi};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -47,7 +47,7 @@ pub const LONGEST_REFERENCE: usize = 200;
 pub struct Ask {
     /// What it is for: one deposit, named the same way every time it is asked
     pub reference: String,
-    /// A public address of this network
+    /// An address of this network, public or private
     pub address: String,
     /// Of the token, in its smallest unit
     pub amount: u64,
@@ -311,6 +311,13 @@ pub struct Keeper {
     saved: Option<Instant>,
 }
 
+/// An address as the network writes it, public or private: both kinds are one kind of text (a
+/// private address is that text in its private version), so one address is one text however it
+/// was typed. None for what is no such text.
+fn as_written(text: &str) -> Option<String> {
+    RpcAddress::try_from(text.trim()).ok().map(|address| address.to_string())
+}
+
 impl Keeper {
     /// Opens the keeper's folder: the wallet as it last read the chain, and the book. A state
     /// that does not open is read again from the chain; a book that does not open is an error,
@@ -511,14 +518,18 @@ impl Keeper {
         if ask.amount > self.most {
             return Err(Refusal::TooMuch);
         }
-        let Ok(Destination::Public(to)) = self.wallet.parse_destination(&ask.address) else {
-            return Err(Refusal::Bad("That is not a public address of this network."));
+        // Public or private: what is handed to a private address goes into the token's private
+        // side, and the chain then names no receiver
+        let Ok(to) = self.wallet.parse_destination(&ask.address) else {
+            return Err(Refusal::Bad("That is not an address of this network."));
         };
-        if to == self.wallet.public_address() {
+        // As the network writes it: one address is one entry, however it was typed
+        let Some(address) = as_written(&ask.address) else {
+            return Err(Refusal::Bad("That is not an address of this network."));
+        };
+        if self.is_own(&address) {
             return Err(Refusal::Bad("That is the keeper's own address."));
         }
-        // As the wallet writes it: one address is one entry, however it was typed
-        let address = to.to_string();
         match self.book.handed.get(&ask.reference) {
             Some(entry) if entry.address != address || entry.amount != ask.amount || entry.coins != ask.coins => {
                 return Err(Refusal::Conflict);
@@ -540,13 +551,13 @@ impl Keeper {
         }
         let feerate = rpc.get_fee_estimate().await.map_err(|why| Refusal::Node(why.to_string()))?.priority_bucket.feerate;
         let (part, transaction) = if entry.token_tx.is_none() {
-            let plan = self.wallet.plan_token(self.token, Source::Public, Destination::Public(to), entry.amount, feerate)?;
+            let plan = self.wallet.plan_token(self.token, Source::Public, to, entry.amount, feerate)?;
             match &plan.first {
                 Some(first) => (Part::Ahead, self.wallet.build(first)?),
                 None => (Part::Token, self.wallet.build_token(&plan)?),
             }
         } else {
-            let plan = self.wallet.plan(Source::Public, Destination::Public(to), entry.coins, feerate)?;
+            let plan = self.wallet.plan(Source::Public, to, entry.coins, feerate)?;
             (Part::Coins, self.wallet.build(&plan)?)
         };
         self.hand(rpc, part, Some(&ask.reference), transaction, now).await?;
@@ -610,13 +621,18 @@ impl Keeper {
         was_there
     }
 
-    /// The address as the wallet writes it, for a public address of this network that the token
-    /// can be handed to; none for anything else. Asked before dollars are taken in for it.
+    /// The address as the wallet writes it, for an address of this network, public or private,
+    /// that the token can be handed to; none for anything else. Asked before dollars are taken in
+    /// for it.
     pub fn address(&self, text: &str) -> Option<String> {
-        match self.wallet.parse_destination(text) {
-            Ok(Destination::Public(to)) if to != self.wallet.public_address() => Some(to.to_string()),
-            _ => None,
-        }
+        self.wallet.parse_destination(text).ok()?;
+        let written = as_written(text)?;
+        (!self.is_own(&written)).then_some(written)
+    }
+
+    /// Whether the address, as the wallet writes it, is the one the keeper itself is paid at
+    fn is_own(&self, written: &str) -> bool {
+        written == self.wallet.public_address().to_string() || written == self.wallet.private_address()
     }
 
     /// The moves of the token's market that were read off the chain and not yet taken, oldest

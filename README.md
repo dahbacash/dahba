@@ -18,6 +18,16 @@ Mainnet has been running since December 5, 2026. There is a Testnet beside it, w
 | Block explorer | https://explorer.dahba.cash |
 | Nodes online | https://dahba.cash/nodes |
 | Run a node (guide, and the node for Linux) | https://dahba.cash/run-a-node |
+| Mine (the miner kit for Windows and Linux) | https://dahba.cash/mining |
+| White paper | https://dahba.cash/whitepaper |
+| Testnet coins | https://dahba.cash/faucet |
+
+| For | Read |
+|---|---|
+| Miners, and writers of mining software | [`docs/mining.md`](docs/mining.md) |
+| Exchanges: deposits, withdrawals, the signing tool | [`docs/exchanges.md`](docs/exchanges.md) |
+| Auditors and reviewers | [`docs/review.md`](docs/review.md) |
+| Reporting a security fault | [`SECURITY.md`](SECURITY.md) |
 
 ## What is in here
 
@@ -29,6 +39,11 @@ Mainnet has been running since December 5, 2026. There is a Testnet beside it, w
 | `wallet/dahba/` | The wallet engine: one seed phrase, public and private funds |
 | `app/` | The desktop app (node, wallet and miner in one window), the wallet for browsers and the Chrome extension |
 | `bridge/`, `miner/` | The pool bridge and the miner |
+| `signer/` | `dahba-signer`: addresses by number and offline signing, for exchanges |
+| `keeper/` | The keeper of the dollar token and of the market that trades coins for it |
+| `placer/` | Runs beside a node and writes what lets a new wallet start where the chain is |
+| `reader/` | Follows the markets of launched tokens: lists, trades, chart bars |
+| `docs/` | Guides for miners, exchanges and reviewers. The files about Kaspa's own networks are Kaspa's. |
 | `DESIGN.md` | How it works, what is done, what is not |
 
 Crates keep Kaspa's names (`kaspa-*`) so that upstream improvements keep merging cleanly.
@@ -39,6 +54,9 @@ Rust 1.92 or newer (from rustup), plus `protoc`. For the app also Node.js and `p
 
 ```
 cargo build --release --bin dahbad               # the node
+cargo build --release --bin stratum-bridge       # the mining bridge (a node with a mining port)
+cargo build --release -p dahba-signer            # the signing tool for exchanges
+cd miner && cargo build --release                # the miner
 cd app && pnpm install && pnpm tauri build       # the desktop app
 ```
 

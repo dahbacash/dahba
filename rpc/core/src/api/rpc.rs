@@ -282,6 +282,12 @@ pub trait RpcApi: Sync + Send + AnySync {
     ) -> RpcResult<GetWalletSkipResponse> {
         self.get_wallet_skip_call(None, GetWalletSkipRequest::new(start_hash, min_confirmation_count, true)).await
     }
+    /// Asks of the book of block rewards (`kaspa_consensus_core::wallet_book`): the question as
+    /// `encode_question` writes it, the answer as `encode_answer` does. A node knows it from API
+    /// revision 7.
+    async fn get_wallet_book(&self, question: Vec<u8>) -> RpcResult<Vec<u8>> {
+        Ok(self.get_wallet_skip_call(None, GetWalletSkipRequest::of_book(question)).await?.skip)
+    }
     async fn get_wallet_skip_call(
         &self,
         connection: Option<&DynRpcConnection>,

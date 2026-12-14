@@ -106,6 +106,9 @@ pub struct NoteTree {
 }
 
 impl NoteTree {
+    /// How many levels the tree has
+    pub const DEPTH: u8 = DEPTH;
+
     /// The tree of a block of the chain, from the right edge a node gives for it (its
     /// `get_shielded_frontier`): the position of the newest leaf (8 bytes, little endian), that leaf,
     /// then from the leaves up the root of every full subtree left of the leaf's path. A wallet
@@ -328,6 +331,145 @@ impl NoteTree {
         Some(position)
     }
 
+    /// Keeps the path of a leaf the tree has passed over, from here on like that of a note it
+    /// added itself: `beside`, from the leaves up, the node beside the leaf's path at each level
+    /// where that subtree is whole in a tree of this size. The others are still filling up, and
+    /// come as they do for every note: with the leaves that are added, and with a jump.
+    ///
+    /// `None`, with nothing changed, where the leaf is not in the tree, or a node that is whole
+    /// was not given or is no node.
+    pub fn keep(&mut self, position: u64, beside: &[Option<Node>]) -> Option<()> {
+        if position >= self.edge.size || beside.len() != DEPTH as usize {
+            return None;
+        }
+        let whole = |level: u8| (((position >> level) ^ 1) + 1) << level <= self.edge.size;
+        let roots: Vec<Option<MerkleHashOrchard>> = (0..DEPTH)
+            .map(|level| match whole(level) {
+                true => Some(Some(decode(beside[level as usize].as_ref()?)?)),
+                false => Some(None),
+            })
+            .collect::<Option<_>>()?;
+        for (level, root) in (0..DEPTH).zip(&roots) {
+            self.need(level, (position >> level) ^ 1, root.as_ref());
+        }
+        Some(())
+    }
+
+    /// Whether each of these leaves is in the tree as it is now, by the nodes a node gave
+    /// beside its path (as [`Self::keep`] takes them): what such nodes are held against before
+    /// they are kept. For each leaf its position, the leaf, and the nodes.
+    ///
+    /// All of them are worked up to the root together, a level at a time and on all cores: the
+    /// paths of leaves near each other meet a few levels up and are one path from there, so
+    /// many leaves cost little more than a few. Where they do not come to the root, one of
+    /// them is not the tree's, and each is worked up by itself to tell which.
+    pub fn lead_to_the_root(&self, leaves: &[(u64, Node, &[Option<Node>])]) -> Vec<bool> {
+        let size = self.edge.size;
+        // The root of the subtree that holds the newest leaf, by height: where a node beside a
+        // path is still filling up, it is that one
+        let mut filling: Vec<Option<MerkleHashOrchard>> = Vec::with_capacity(DEPTH as usize);
+        let mut root: Option<MerkleHashOrchard> = None;
+        for level in 0..DEPTH {
+            filling.push(root);
+            root = match (self.edge.waits_at(level), root) {
+                (true, right) => Some(combine(level, &self.edge.waiting_at(level), &right.unwrap_or_else(|| empty(level)))),
+                (false, Some(left)) => Some(combine(level, &left, &empty(level))),
+                (false, None) => None,
+            };
+        }
+        let Some(root) = root else { return vec![false; leaves.len()] };
+        let together = |which: &[usize]| -> bool {
+            // At each level the nodes on the leaves' paths, each once, in the tree's order, with
+            // a leaf whose path it is on
+            let mut nodes: Vec<(u64, MerkleHashOrchard, usize)> = Vec::with_capacity(which.len());
+            for &leaf in which {
+                let (position, node, beside) = &leaves[leaf];
+                let Some(node) = decode(node).filter(|_| *position < size && beside.len() == DEPTH as usize) else { return false };
+                nodes.push((*position, node, leaf));
+            }
+            nodes.sort_unstable_by_key(|node| node.0);
+            if nodes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return false;
+            }
+            for level in 0..DEPTH {
+                let parents: Vec<Option<Option<(u64, MerkleHashOrchard, usize)>>> = (0..nodes.len())
+                    .into_par_iter()
+                    .map(|at| {
+                        let (index, node, leaf) = &nodes[at];
+                        let beside_at = index ^ 1;
+                        // The node beside it is on another leaf's path: worked out here too
+                        let worked = match index & 1 {
+                            0 => nodes.get(at + 1),
+                            _ => at.checked_sub(1).and_then(|at| nodes.get(at)),
+                        }
+                        .filter(|other| other.0 == beside_at);
+                        let given = leaves[*leaf].2[level as usize].as_ref();
+                        let beside = if (beside_at + 1) << level <= size {
+                            // Whole: given, and where it was worked out as well, the same node
+                            let given = decode(given?)?;
+                            if worked.is_some_and(|worked| worked.1 != given) {
+                                return None;
+                            }
+                            given
+                        } else if let Some(worked) = worked {
+                            worked.1
+                        } else if beside_at << level >= size {
+                            empty(level)
+                        } else {
+                            filling[level as usize]?
+                        };
+                        Some(match (index & 1, worked.is_some()) {
+                            // The two make one parent: the left one makes it
+                            (1, true) => None,
+                            (1, false) => Some((index >> 1, combine(level, &beside, node), *leaf)),
+                            _ => Some((index >> 1, combine(level, node, &beside), *leaf)),
+                        })
+                    })
+                    .collect();
+                let Some(parents) = parents.into_iter().collect::<Option<Vec<_>>>() else { return false };
+                nodes = parents.into_iter().flatten().collect();
+            }
+            nodes.len() == 1 && nodes[0].1 == root
+        };
+        let all: Vec<usize> = (0..leaves.len()).collect();
+        if all.is_empty() || together(&all) {
+            return vec![true; leaves.len()];
+        }
+        all.iter().map(|leaf| together(&[*leaf])).collect()
+    }
+
+    /// Whether the path kept for the leaf at `position` leads from `leaf` to the root of the
+    /// tree as it is now: what a path handed to [`Self::keep`] is held against
+    pub fn leads_to_the_root(&self, position: u64, leaf: &Node) -> bool {
+        let (Some(mut node), Some(root)) = (decode(leaf), self.root()) else { return false };
+        if position >= self.edge.size {
+            return false;
+        }
+        for level in 0..DEPTH {
+            let index = (position >> level) ^ 1;
+            let (first, end) = (index << level, (index + 1) << level);
+            let beside = if end <= self.edge.size {
+                match self.siblings.get(&(level, index)).and_then(|sibling| sibling.root.as_ref()).and_then(decode) {
+                    Some(beside) => beside,
+                    None => return false,
+                }
+            } else if first >= self.edge.size {
+                empty(level)
+            } else {
+                match self.edge.newest_subtree_root(level) {
+                    Some(beside) => beside,
+                    None => return false,
+                }
+            };
+            node = match index & 1 {
+                // The node beside is the right one
+                1 => combine(level, &node, &beside),
+                _ => combine(level, &beside, &node),
+            };
+        }
+        node.to_bytes() == root
+    }
+
     /// Stops keeping the path of the note at `position` (it was spent)
     pub fn forget(&mut self, position: u64) {
         for level in 0..DEPTH {
@@ -472,6 +614,119 @@ mod tests {
     fn same(one: &NoteTree, other: &NoteTree) -> bool {
         let edge = |edge: &Edge| (edge.size, (0..DEPTH).filter(|&level| edge.waits_at(level)).map(|level| edge.waiting[level as usize]).collect::<Vec<_>>());
         edge(&one.edge) == edge(&other.edge) && edge(&one.anchor) == edge(&other.anchor) && one.siblings == other.siblings
+    }
+
+    /// A leaf the tree passed over, kept afterwards with the nodes a node's index has beside its
+    /// path, is kept as one the tree marked when it added it: the same nodes, and so the same
+    /// path, whatever came between and whatever comes after.
+    #[test]
+    fn a_path_kept_later_is_the_path_kept_from_the_start() {
+        let mut seed = 0x0bad_5eed_1234_5677u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..14 {
+            let count = 2 + next() % 90;
+            let leaves: Vec<Node> = (0..count).map(leaf).collect();
+            let roots = whole_subtrees(&leaves);
+            let own: Vec<u64> = (0..count).filter(|_| next() % 4 == 0 || round == 0).collect();
+            // The second tree learns of the notes before `at` when it has that many leaves
+            let at = 1 + next() % count;
+            let (mut from_start, mut later) = (NoteTree::default(), NoteTree::default());
+            let keep = |later: &mut NoteTree| {
+                let beside_of = |position: u64| -> Vec<Option<Node>> {
+                    (0..DEPTH)
+                        .map(|level| {
+                            let index = (position >> level) ^ 1;
+                            ((index + 1) << level <= at).then(|| roots[&(level, index)])
+                        })
+                        .collect()
+                };
+                // All of them together lead to the root; with a leaf or a node that is not the
+                // tree's among them, all but that one do
+                let earlier: Vec<u64> = own.iter().copied().filter(|position| *position < at).collect();
+                let beside: Vec<Vec<Option<Node>>> = earlier.iter().map(|position| beside_of(*position)).collect();
+                let together = |wrong_leaf: Option<usize>, beside: &[Vec<Option<Node>>]| -> Vec<bool> {
+                    let leaves: Vec<(u64, Node, &[Option<Node>])> = earlier
+                        .iter()
+                        .enumerate()
+                        .map(|(i, position)| (*position, if wrong_leaf == Some(i) { leaf(1_000 + position) } else { leaves[*position as usize] }, beside[i].as_slice()))
+                        .collect();
+                    later.lead_to_the_root(&leaves)
+                };
+                assert!(together(None, &beside).iter().all(|leads| *leads), "round {round}");
+                for wrong in 0..earlier.len() {
+                    let lead = together(Some(wrong), &beside);
+                    assert!(lead.iter().enumerate().all(|(i, leads)| *leads == (i != wrong)), "round {round}: wrong leaf {wrong}");
+                    if let Some(level) = (0..DEPTH as usize).find(|level| beside[wrong][*level].is_some()) {
+                        let mut other = beside.clone();
+                        other[wrong][level] = Some(leaf(2_000 + wrong as u64));
+                        let lead = together(None, &other);
+                        assert!(lead.iter().enumerate().all(|(i, leads)| *leads == (i != wrong)), "round {round}: wrong node {wrong}");
+                        other[wrong][level] = None;
+                        assert!(!together(None, &other)[wrong]);
+                    }
+                }
+                for &position in own.iter().filter(|position| **position < at) {
+                    let beside = beside_of(position);
+                    assert_eq!(later.keep(position, &beside), Some(()));
+                    assert!(later.leads_to_the_root(position, &leaves[position as usize]));
+                    assert!(!later.leads_to_the_root(position, &leaf(1_000 + position)));
+                }
+            };
+            for i in 0..count {
+                if i == at {
+                    keep(&mut later);
+                }
+                from_start.append(&leaves[i as usize], own.contains(&i));
+                later.append(&leaves[i as usize], own.contains(&i) && i >= at);
+                if next() % 5 == 0 {
+                    from_start.set_anchor();
+                    later.set_anchor();
+                }
+            }
+            if at == count {
+                keep(&mut later);
+            }
+            assert!(same(&from_start, &later), "round {round}: {count} leaves, kept at {at}");
+            for &position in &own {
+                assert!(later.leads_to_the_root(position, &leaves[position as usize]));
+                let (one, other) = (from_start.witness(position), later.witness(position));
+                assert_eq!(one.is_some(), other.is_some());
+                if let (Some(one), Some(other)) = (one, other) {
+                    let leaf = &leaves[position as usize];
+                    assert_eq!(root_of(&one, leaf), root_of(&other, leaf));
+                }
+            }
+        }
+
+        // Not a leaf the tree has, not a node for every level, a whole node missing, a node that is none
+        let leaves: Vec<Node> = (0..6).map(leaf).collect();
+        let roots = whole_subtrees(&leaves);
+        let mut tree = NoteTree::default();
+        leaves.iter().for_each(|leaf| assert!(tree.append(leaf, false).is_some()));
+        let beside: Vec<Option<Node>> = (0..DEPTH).map(|level| roots.get(&(level, (2u64 >> level) ^ 1)).copied()).collect();
+        let before = tree.clone();
+        assert_eq!(tree.keep(6, &beside), None);
+        assert_eq!(tree.keep(2, &beside[..31]), None);
+        let mut missing = beside.clone();
+        missing[1] = None;
+        assert_eq!(tree.keep(2, &missing), None);
+        let mut bad = beside.clone();
+        bad[0] = Some([0xff; 32]);
+        assert_eq!(tree.keep(2, &bad), None);
+        assert!(same(&tree, &before) && tree.kept() == 0);
+        assert_eq!(tree.keep(2, &beside), Some(()));
+        assert!(tree.leads_to_the_root(2, &leaves[2]));
+        // A node that is not the tree's is found by the root it leads to
+        let mut wrong = beside.clone();
+        wrong[1] = Some(leaf(77));
+        let mut other = before.clone();
+        assert_eq!(other.keep(2, &wrong), Some(()));
+        assert!(!other.leads_to_the_root(2, &leaves[2]));
     }
 
     /// A wallet that passes over stretches of leaves that hold no note of its own ends with the

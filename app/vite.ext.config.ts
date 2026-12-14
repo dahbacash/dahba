@@ -3,11 +3,18 @@ import react from "@vitejs/plugin-react";
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { version } from "./package.json";
-import { DESKS } from "./src/desks";
+import { DESKS, DIAGNOSTICS } from "./src/desks";
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 /** Where the built extension goes: `dist-ext`, or the folder a test names for a build of its own */
 const OUT = process.env.DAHBA_EXT_OUT || here("./dist-ext");
+
+/**
+ * The version the browser is told. Where newer screens go out without a new version,
+ * their number stands behind it, so the extension's card shows that they are
+ * loaded and the store takes the file as a newer one.
+ */
+const TOLD = Number(process.env.DAHBA_SCREENS) > 0 ? `${version}.${Number(process.env.DAHBA_SCREENS)}` : version;
 
 /** The sites that may ask the wallet to connect, as the browser's match patterns: the launchpad */
 const SITES = ["https://purity.money/*"];
@@ -26,7 +33,7 @@ export function manifest(nodes: string[], sites: string[] = []) {
     manifest_version: 3,
     name: "Dahba Wallet",
     short_name: "Dahba",
-    version,
+    version: TOLD,
     description: "The Dahba (DAH) wallet. Send and receive DAH with public or private transactions.",
     homepage_url: "https://dahba.cash",
     // The side panel can be opened from a press, and the engine's page can be asked about, from this version on
@@ -41,8 +48,9 @@ export function manifest(nodes: string[], sites: string[] = []) {
     // the hidden page the wallet engine runs in.
     permissions: ["storage", "unlimitedStorage", "sidePanel", "offscreen"],
     content_security_policy: {
-      // Only the extension's own files run or load, and its pages talk to nothing but the node
-      // and the desk dollars come in and go out at.
+      // Only the extension's own files run or load, and its pages talk to nothing but the node,
+      // the desk dollars come in and go out at, and the place they report to while "Share
+      // diagnostics" is on.
       // 'wasm-unsafe-eval' is what lets a page run WebAssembly at all; it allows no other code.
       extension_pages: [
         "default-src 'none'",
@@ -51,7 +59,7 @@ export function manifest(nodes: string[], sites: string[] = []) {
         "style-src 'self'",
         "img-src 'self' data:",
         "font-src 'self'",
-        ["connect-src 'self'", ...nodeOrigins, ...Object.values(DESKS)].join(" "),
+        ["connect-src 'self'", ...nodeOrigins, ...Object.values(DESKS), DIAGNOSTICS].join(" "),
         "base-uri 'none'",
         "form-action 'none'",
         "frame-ancestors 'none'",

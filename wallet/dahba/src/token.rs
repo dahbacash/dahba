@@ -1291,7 +1291,7 @@ pub(crate) mod tests {
     /// A token launched with a market beside its supply: ten billion of 6 decimals held by whoever
     /// hands them out, and a market of 500 million coins that starts at 0.0001 of the token a coin
     /// (it counts 50,000 tokens that are not there)
-    fn pooled() -> Descriptor {
+    pub(crate) fn pooled() -> Descriptor {
         Descriptor {
             supply: 10_000_000_000 * 1_000_000,
             launch_owner: owner_of(&address(5)),

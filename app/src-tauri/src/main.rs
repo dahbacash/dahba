@@ -8,11 +8,14 @@
 #[cfg(desktop)]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod card;
+mod earning;
 mod screens;
 mod server;
 
 use dahba_wallet::{
-    Destination, Forecast, Handed, Line, MAX_SPENDS, Market, MarketMove, Pace, Plan, Source, State, TokenPlan, TokenStep, Vault, Wallet,
+    Destination, Forecast, FromBoth, Handed, Line, MAX_SPENDS, Market, MarketMove, Pace, Plan, ProvenCoins, Source, State, TokenFrom, TokenPlan,
+    TokenStep, Vault,
+    Wallet,
     between_saves, format_amount, holds_the_chain_from, new_phrase, parse_amount, rest_after_combining, rest_after_refusals,
     token::{Descriptor, PLATFORM_FEE_BPS},
 };
@@ -243,8 +246,12 @@ const SERVER_ASKED_OF_OUR_BLOCKS_EVERY: Duration = Duration::from_secs(5);
 /// serves the mining, before the app says so in its log (`App::out_of_step`)
 const OUT_OF_STEP_AT_MOST: Duration = Duration::from_secs(3 * 60);
 /// Fetching the chain is two passes: the headers of all blocks, then the blocks. The window shows
-/// one figure for both, and this is the part of it the headers get: about the part of the time they take.
-const HEADERS_SHARE: f32 = 0.15;
+/// one figure for both, and this is the part of it the headers get: about the part of the time they
+/// take (measured on a node that was most of a day behind: 23 minutes of headers, 38 of blocks).
+const HEADERS_SHARE: f32 = 0.35;
+/// How many blocks a second the network makes, for a guess at how long the chain is by now where
+/// no node that has it can be asked: the age of this node's newest block times this
+const BLOCKS_A_SECOND: u64 = 10;
 /// How fast blocks arrive compared with headers, for the time left while only headers have come
 const BLOCKS_TO_HEADERS_SPEED: f64 = 0.5;
 /// The speed of fetching is taken over this long, so that the time left does not jump about
@@ -531,6 +538,9 @@ impl Node {
             .saturating_sub(args.outbound_target as i32)
             .max(64);
         let (core, rpc) = create_core(args, budget);
+        if FULL_SPEED_TAKEN.get() == Some(&false) {
+            warn!("The system did not take the app out of its saving of power: it may run slower while its window is out of sight");
+        }
         let workers = Mutex::new(Some(core.start()));
         Self { core, workers, rpc, joins, gone: Mutex::new(None) }
     }
@@ -544,6 +554,55 @@ impl Node {
         self.core.shutdown();
         if let Some(workers) = self.workers.lock().unwrap().take() {
             self.core.join(workers);
+        }
+    }
+}
+
+/// Keeps the app at its full speed while nobody looks at its window, from its start to its end.
+/// Both systems run a program slower once its window is out of sight, to save power, and the node
+/// in this app works the whole time: it takes in the network's blocks, and after a time away it
+/// fetches the ones it missed. Measured on a Mac with the window hidden, fetching from a node on
+/// the same computer: about 1,200 headers a second as the system left it, about 5,000 with this.
+/// The computer's own sleep is not held off by this; a mining does that (`awake`).
+fn full_speed_unseen() {
+    #[cfg(target_os = "macos")]
+    let taken = full_speed::begin();
+    #[cfg(windows)]
+    let taken = on_time::full_speed();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let taken = true;
+    let _ = FULL_SPEED_TAKEN.set(taken);
+}
+
+/// Whether the system took `full_speed_unseen`. Asked at the app's start, before there is a log,
+/// and said in the log once the node has one.
+static FULL_SPEED_TAKEN: OnceLock<bool> = OnceLock::new();
+
+/// A Mac: an activity the app tells the system of (`NSProcessInfo`), which takes it out of App Nap.
+#[cfg(target_os = "macos")]
+mod full_speed {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    /// `NSActivityUserInitiatedAllowingIdleSystemSleep`: work the user asked for, which is not to
+    /// be slowed or put off, on a computer that may still go to sleep when it is left alone
+    const ASKED_FOR: usize = 0x00FF_FFFF & !(1 << 20);
+
+    /// Whether the system took it. It holds until the app ends: what the system hands back is
+    /// kept and never given up.
+    pub fn begin() -> bool {
+        // SAFETY: both classes are in Foundation, which every Mac app has loaded; the selectors
+        // and the kinds of what goes in and comes out are the ones Foundation declares; the text
+        // ends in a zero byte and is copied by the call
+        unsafe {
+            let reason: Option<Retained<AnyObject>> =
+                msg_send![class!(NSString), stringWithUTF8String: c"The node keeps up with the network".as_ptr()];
+            let Some(reason) = reason else { return false };
+            let process: Option<Retained<AnyObject>> = msg_send![class!(NSProcessInfo), processInfo];
+            let Some(process) = process else { return false };
+            let activity: Option<Retained<AnyObject>> = msg_send![&*process, beginActivityWithOptions: ASKED_FOR, reason: &*reason];
+            activity.map(std::mem::forget).is_some()
         }
     }
 }
@@ -573,8 +632,9 @@ impl Drop for WaitsOnTime {
 
 /// Windows: ticks of 1 ms for this program (`timeBeginPeriod`). Windows 11 sets such a request
 /// aside for a program whose window nobody sees, and runs that program slower to save power; a
-/// computer left to mine is one whose window nobody sees. So the program is taken out of both for
-/// as long as it mines, and handed back to the system after.
+/// computer left to mine is one whose window nobody sees. The program is taken out of the slower
+/// running for as long as it is open (`full_speed`), since its node works the whole time, and out
+/// of the ticks set aside for as long as it mines.
 #[cfg(windows)]
 mod on_time {
     use std::ffi::c_void;
@@ -618,6 +678,11 @@ mod on_time {
         }
     }
 
+    /// The program is not run slower while its window is out of sight
+    pub fn full_speed() -> bool {
+        decides(EXECUTION_SPEED)
+    }
+
     pub fn begin() {
         // A Windows that does not know of ticks set aside turns the two together down
         if !decides(EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION) {
@@ -629,12 +694,13 @@ mod on_time {
         }
     }
 
+    /// The ticks go back to the system; the speed stays the program's own (`full_speed`)
     pub fn end() {
         // SAFETY: the number `begin` asked with
         unsafe {
             timeEndPeriod(TICK_MS);
         }
-        decides(0);
+        full_speed();
     }
 }
 
@@ -1090,6 +1156,20 @@ struct ActivityRow {
     private: bool,
     /// Milliseconds since the Unix epoch
     time: u64,
+    /// The ticker of the token the amount is of. Not there for the coin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset: Option<String>,
+    /// For a swap: what was paid for what came, which is the amount
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid: Option<Paid>,
+}
+
+/// What a swap paid: an amount, and the ticker of the token it is of where it is not the coin
+#[derive(Serialize)]
+struct Paid {
+    amount: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset: Option<String>,
 }
 
 impl From<Line> for ActivityRow {
@@ -1102,7 +1182,19 @@ impl From<Line> for ActivityRow {
             amount: format_amount(line.amount),
             private: line.private,
             time: line.time,
+            asset: None,
+            paid: None,
         }
+    }
+}
+
+impl ActivityRow {
+    /// A line of the whole history, which may be one of a token: its amounts as the wallet's
+    /// state writes them
+    fn of(state: &State, line: Line) -> Self {
+        let shown = state.shown(&line);
+        let paid = shown.paid.map(|(amount, asset)| Paid { amount, asset });
+        Self { amount: shown.amount, asset: shown.asset, paid, ..Self::from(line) }
     }
 }
 
@@ -1132,7 +1224,7 @@ const RECENT_PAYMENTS: usize = 200;
 
 fn history_rows(state: &State, kinds: &[String], limit: usize) -> Transactions {
     let (lines, more) = state.history_named(kinds, limit.clamp(1, TRANSACTIONS_AT_MOST));
-    Transactions { rows: lines.into_iter().map(ActivityRow::from).collect(), more }
+    Transactions { rows: lines.into_iter().map(|line| ActivityRow::of(state, line)).collect(), more }
 }
 
 #[derive(Serialize)]
@@ -1192,11 +1284,39 @@ struct Ahead {
     ended: AtomicBool,
 }
 
+/// A transaction of a token proven before its form is sent (see `App::token_prove_ahead`)
+struct TokenAhead {
+    plan: TokenPlan,
+    sealed: Mutex<Option<Transaction>>,
+    /// False once another took its place
+    wanted: AtomicBool,
+    /// No more comes: it is proven, or it was given up
+    ended: AtomicBool,
+}
+
+/// The coins bundle of a token's private payment, proven before its form is filled in (see
+/// `App::token_coins_ahead`)
+struct CoinsAhead {
+    /// The payment it was built on. Every payment that spends the same private coins takes it.
+    plan: TokenPlan,
+    proven: Mutex<Option<ProvenCoins>>,
+    /// No more comes: it is proven, or it was given up
+    ended: AtomicBool,
+}
+
 /// How many transactions one question about what the node holds is of, at most
 const MOST_ASKED_OF: usize = 20;
 
 fn ahead_key(from: &str, to: Option<&str>, amount: &str) -> String {
     format!("{from}\n{}\n{amount}", to.unwrap_or_default().trim())
+}
+
+/// A payment worked out for the screens: what leaves at once, and where the wallet's other balance
+/// has to send something over first, the payment that is worked out once that has come
+struct Paying {
+    both: FromBoth,
+    /// From where, to whom and how much, for a payment to an address
+    then: Option<(Source, Destination, u64)>,
 }
 
 fn total_of(plans: &[Plan]) -> (u64, u64) {
@@ -1300,14 +1420,18 @@ struct TokenRow {
     coins: String,
     fees: String,
     in_market: String,
-    /// What the wallet holds of it in public
+    /// What the wallet holds of it: its public and its private part together
     held: String,
+    /// The two parts of that
+    public: String,
+    private: String,
     /// The hash of more to know about the token; zeros for nothing
     extra: String,
 }
 
 impl TokenRow {
-    fn of(wallet: &Wallet, id: Hash, descriptor: &Descriptor, market: &Market, held: u64, network: NetworkType) -> Self {
+    fn of(wallet: &Wallet, id: Hash, descriptor: &Descriptor, market: &Market, held: (u64, u64), network: NetworkType) -> Self {
+        let (public, private) = held;
         let price = market.price(descriptor.decimals);
         let supply = descriptor.supply as f64 / 10f64.powi(i32::from(descriptor.decimals));
         let creator = wallet.creator_script(id).and_then(|script| extract_script_pub_key_address(&script, network.into()).ok());
@@ -1327,7 +1451,9 @@ impl TokenRow {
             coins: format_amount(market.reserve()),
             fees: format_amount(market.fees),
             in_market: descriptor.format(market.tokens),
-            held: descriptor.format(held),
+            held: descriptor.format(public.saturating_add(private)),
+            public: descriptor.format(public),
+            private: descriptor.format(private),
             extra: descriptor.extra.iter().map(|byte| format!("{byte:02x}")).collect(),
         }
     }
@@ -1391,7 +1517,7 @@ struct TokenQuote {
 /// What the wallet was asked to do with a token, from the first transaction of it to the last
 enum Intent {
     Trade { token: Hash, buy: bool, amount: u64 },
-    Pay { token: Hash, to: kaspa_addresses::Address, amount: u64, note: Vec<u8> },
+    Pay { token: Hash, from: TokenFrom, to: Destination, amount: u64, note: Vec<u8> },
 }
 
 /// How many times a trade is worked out again on a newer market when the one it was built on is
@@ -1533,27 +1659,34 @@ struct MiningProgress {
 struct Fetching {
     /// What was here at earlier moments: when, how many headers, how many blocks
     seen: std::collections::VecDeque<(Instant, u64, u64)>,
+    /// What was here when this fetching began: headers, blocks
+    from: Option<(u64, u64)>,
 }
 
 impl Fetching {
-    /// `length` is how many blocks there are to fetch, going by a node that has the chain. Without
-    /// one to ask, the headers this node has stand in for it once blocks arrive (the headers are
-    /// whole by then).
+    /// `length` is how many blocks the chain has by now, counted the way this node counts its own:
+    /// said by a node that has the chain, or guessed from the age of this node's newest block.
+    /// Without either nothing is said: the headers this node has are no measure, since a node far
+    /// behind is given them a stretch at a time and has all of each stretch long before the end.
+    ///
+    /// The part that is told is the part of what was MISSING when the fetching began. Measured
+    /// against the whole chain, a node that was away for some hours stands at 99% from the first
+    /// second to the last.
     fn measure(&mut self, now: Instant, headers: u64, blocks: u64, length: Option<u64>) -> (Option<f32>, Option<u32>) {
-        let length = match length {
-            Some(length) => length.max(headers),
-            None if blocks > 1 => headers,
-            None => return (None, None),
-        };
-        if length == 0 {
+        let Some(length) = length.map(|length| length.max(headers)).filter(|length| *length > 0) else {
             return (None, None);
-        }
+        };
         self.seen.push_back((now, headers, blocks));
         while self.seen.len() > 2 && self.seen.front().is_some_and(|first| now.duration_since(first.0) > FETCHING_SPEED_OVER) {
             self.seen.pop_front();
         }
-        let part = |count: u64| count.min(length) as f32 / length as f32;
-        let fetched = HEADERS_SHARE * part(headers) + (1.0 - HEADERS_SHARE) * part(blocks);
+        let (headers_from, blocks_from) = *self.from.get_or_insert((headers.min(length), blocks.min(length)));
+        // Nothing was missing: nothing is left of it
+        let part = |count: u64, from: u64| match length.saturating_sub(from) {
+            0 => 1.0,
+            missing => (count.clamp(from, length) - from) as f32 / missing as f32,
+        };
+        let fetched = HEADERS_SHARE * part(headers, headers_from) + (1.0 - HEADERS_SHARE) * part(blocks, blocks_from);
         let (then, headers_then, blocks_then) = *self.seen.front().expect("pushed above");
         let passed = now.duration_since(then).as_secs_f64();
         if passed < 5.0 {
@@ -1590,6 +1723,8 @@ struct Miner {
     /// As in `MiningStats`, which brings newer ones while mining
     network_hashrate: Option<u64>,
     difficulty: Option<f64>,
+    /// What a block pays, in coins, by the block this app last worked on. Not known before it has mined.
+    reward: Option<f64>,
     /// Whether the app is mining right now: a page loaded anew under it starts from this
     mining: bool,
     /// Whether mining with no end was going on when the app started again for a newer version:
@@ -1607,6 +1742,19 @@ struct MiningStats {
     /// The graphics card that mines, by its name; none while the processor does. A card that was
     /// picked takes over some seconds into a mining, and this says when.
     card: Option<String>,
+    /// What a block pays right now, in coins: the node writes it into every block it gives out to
+    /// be worked on, by the chain's rules for that block (`earning::block_pays`). The screens take
+    /// it from here and from nowhere else.
+    reward: Option<f64>,
+    /// The part of this mining's blocks that the chain pays, from 0 to 1: asked of the chain some
+    /// seconds after each block (`earning::Blocks`). Not known until enough were asked about.
+    kept: Option<f64>,
+    /// Blocks a second this mining can expect to find (`earning::finds`)
+    finds: f64,
+    /// Coins a second it can expect: those blocks, the part of them that is paid, and what a block
+    /// pays (`earning::expects`). The screens show this and work nothing out themselves. Not known
+    /// before the app has worked on a block.
+    earns: Option<f64>,
 }
 
 /// Whether the app that ran in this data folder before was mining with no end when it started
@@ -1739,6 +1887,11 @@ struct App {
     stopped_mining: Notify,
     /// How many times the work on a block was given up because a newer block had come
     gave_up_for_newer: AtomicU64,
+    /// What a block pays, in the smallest units, as the node wrote it into the block this app
+    /// last worked on (`earning::block_pays`). Zero until it has worked on one.
+    block_pays: AtomicU64,
+    /// The blocks of the mining that is going on, and what the chain made of them
+    blocks: Mutex<earning::Blocks>,
     /// The network's always-on node, which the app mines through while its own node fetches the
     /// chain. None on a network that is this app's own.
     server_address: Option<server::Address>,
@@ -1777,6 +1930,9 @@ struct App {
     last_combine: Mutex<Option<(Plan, Instant)>>,
     /// The payment the open form is of, proven while the form is still read (see [`Ahead`])
     ahead: Mutex<Option<Arc<Ahead>>>,
+    /// The same for the first transaction of a token's payment that takes a proof
+    token_ahead: Mutex<Option<Arc<TokenAhead>>>,
+    coins_ahead: Mutex<Option<Arc<CoinsAhead>>>,
     /// A payment is being sent: nothing is proven ahead meanwhile, least of all that payment again
     sending: AtomicBool,
     /// The payments handed to the node that the wallet has not read yet: the node says when the
@@ -1835,15 +1991,19 @@ impl App {
             stop_mining: Arc::new(AtomicBool::new(false)),
             stopped_mining: Notify::new(),
             gave_up_for_newer: AtomicU64::new(0),
-            // Only a node that finds the main network by itself: one that is given a node to stay
-            // with has a chain of its own to build on
+            block_pays: AtomicU64::new(0),
+            blocks: Mutex::new(earning::Blocks::default()),
             // Each public network has an always-on node of its own to ask. A miner's blocks reach
             // it through Tor one at a time, about six a second (December 5, 2026, on the test
             // network: nine a second were made, and the server was a minute behind), so the app
             // has to be able to ask whether they got there.
+            //
+            // A copy that is given one node to stay with asks it too. Its one line can be gone
+            // for long, and the chain it then lacks takes long to come in: without a node to ask
+            // it would mine nothing all that while, or go on alone on an end the network had left.
             server_address: match network {
-                NetworkType::Mainnet if node.joins => Some(server::MAIN_NETWORK),
-                NetworkType::Testnet if node.joins => Some(server::TEST_NETWORK),
+                NetworkType::Mainnet => Some(server::MAIN_NETWORK),
+                NetworkType::Testnet => Some(server::TEST_NETWORK),
                 _ => None,
             },
             server: Arc::new(AsyncMutex::new(None)),
@@ -1861,6 +2021,8 @@ impl App {
             combining: AtomicBool::new(false),
             last_combine: Mutex::new(None),
             ahead: Mutex::new(None),
+            token_ahead: Mutex::new(None),
+            coins_ahead: Mutex::new(None),
             sending: AtomicBool::new(false),
             handed: Mutex::new(Handed::default()),
             asks_password: AtomicBool::new(false),
@@ -2030,7 +2192,7 @@ impl App {
         if let Some((blue_score, bytes)) = session.wallet.settled(SETTLED_UNDER)
             && session.settled.is_none_or(|(written, ..)| blue_score > written)
         {
-            let _ = write_whole(&path, &session.vault.seal(bytes));
+            let _ = write_whole(&path, &session.vault.seal(&bytes.bytes()));
         }
     }
 
@@ -2098,7 +2260,11 @@ impl App {
             let _ = std::fs::remove_file(&path);
         }
         let vault = vault.clone();
-        wallet.go_back_to_saved(Box::new(move || std::fs::read(&path).ok().and_then(|file| vault.unseal(&file).ok())));
+        let read = move || {
+            let written = std::fs::read(&path).ok().and_then(|file| vault.unseal(&file).ok())?;
+            dahba_wallet::Kept::read(&written, &State::default()).map(Arc::new)
+        };
+        wallet.go_back_to_saved(Box::new(read));
     }
 
     /// Throws away the settled state that was written down when the wallet says it is of no
@@ -2126,14 +2292,14 @@ impl App {
     fn save_settled_if_due(&self, session: &mut Session) {
         let path = self.file_of(SETTLED_FILES);
         let Session { wallet, vault, settled, .. } = session;
-        let Some((blue_score, bytes)) = wallet.settled(SETTLED_UNDER) else { return };
+        let Some((blue_score, saved)) = wallet.settled(SETTLED_UNDER) else { return };
         let due = settled.is_none_or(|(written, at, (took, bytes))| {
             blue_score > written && at.elapsed() >= between_saves(SETTLED_INTERVAL, took, bytes.saturating_mul(2))
         });
         if due {
             let started = Instant::now();
-            if write_whole(&path, &vault.seal(bytes)).is_ok() {
-                *settled = Some((blue_score, Instant::now(), (started.elapsed(), bytes.len())));
+            if write_whole(&path, &vault.seal(&saved.bytes())).is_ok() {
+                *settled = Some((blue_score, Instant::now(), (started.elapsed(), saved.len())));
             }
         }
     }
@@ -2428,18 +2594,38 @@ impl App {
         wallet.plan_all(source, destination, amount, feerate).map_err(text)
     }
 
+    /// Works out a payment to an address as `plan` does, and what the wallet's other balance
+    /// sends over first where the one picked does not hold it (`Wallet::plan_from_both`). A move
+    /// between the wallet's own balances is out of the one it names alone.
+    async fn plan_both(&self, wallet: &Wallet, from: &str, to: Option<&str>, amount: &str) -> CommandResult<Paying> {
+        let Some(address) = to else {
+            let pays = self.plan(wallet, from, None, amount).await?;
+            return Ok(Paying { both: FromBoth { brings: vec![], pays, fee_then: 0, pays_then: 0 }, then: None });
+        };
+        let source = match from {
+            "public" => Source::Public,
+            "private" => Source::Private,
+            _ => return Err("Choose which balance to pay from.".into()),
+        };
+        let destination = wallet.parse_destination(address).map_err(text)?;
+        let amount = parse_amount(amount).ok_or("Enter an amount, with at most 8 decimals.")?;
+        let feerate = self.feerate().await?;
+        let both = wallet.plan_from_both(source, destination.clone(), amount, feerate).map_err(text)?;
+        Ok(Paying { both, then: Some((source, destination, amount)) })
+    }
+
     /// What a payment would cost, without sending it
     async fn quote(&self, from: String, to: Option<String>, amount: String) -> CommandResult<Quote> {
         let session = self.session.lock().await;
         let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
-        let plans = self.plan(wallet, &from, to.as_deref(), &amount).await?;
-        let (fee, amount) = total_of(&plans);
-        Ok(Quote {
-            transactions: plans.len(),
-            fee: format_amount(fee),
-            total: format_amount(amount.saturating_add(fee)),
-            to_private: plans.iter().any(|plan| matches!(plan.destination, Destination::Private(_))),
-        })
+        let Paying { both, then } = self.plan_both(wallet, &from, to.as_deref(), &amount).await?;
+        let fee = both.fee();
+        let amount = then.as_ref().map_or_else(|| total_of(&both.pays).1, |(_, _, amount)| *amount);
+        let to_private = match &then {
+            Some((_, destination, _)) => matches!(destination, Destination::Private(_)),
+            None => both.pays.iter().any(|plan| matches!(plan.destination, Destination::Private(_))),
+        };
+        Ok(Quote { transactions: both.transactions(), fee: format_amount(fee), total: format_amount(amount.saturating_add(fee)), to_private })
     }
 
     /// Builds one transaction of a payment and hands it to the node. The wallet is held only to
@@ -2502,6 +2688,10 @@ impl App {
         if let Some(ahead) = self.ahead.lock().unwrap().take() {
             ahead.wanted.store(false, Ordering::Relaxed);
         }
+        if let Some(ahead) = self.token_ahead.lock().unwrap().take() {
+            ahead.wanted.store(false, Ordering::Relaxed);
+        }
+        self.coins_ahead.lock().unwrap().take();
     }
 
     /// Proves the payment a form is of while the form is still being read, so that the press only
@@ -2516,7 +2706,12 @@ impl App {
         }
         let plans = {
             let session = self.session.lock().await;
-            self.plan(&session.as_ref().ok_or(LOCKED)?.wallet, &from, to.as_deref(), &amount).await?
+            let paying = self.plan_both(&session.as_ref().ok_or(LOCKED)?.wallet, &from, to.as_deref(), &amount).await?;
+            // A payment that waits for coins of the other balance is worked out when they came
+            if !paying.both.brings.is_empty() {
+                return Ok(());
+            }
+            paying.both.pays
         };
         let ahead = Arc::new(Ahead { key, plans, sealed: Mutex::new(vec![]), wanted: AtomicBool::new(true), ended: AtomicBool::new(false) });
         if let Some(before) = self.ahead.lock().unwrap().replace(ahead.clone()) {
@@ -2594,13 +2789,34 @@ impl App {
         fee: String,
         progress: impl Fn(SendProgress),
     ) -> CommandResult<String> {
-        let plans = {
+        let Paying { both, then } = {
             let session = self.session.lock().await;
-            self.plan(&session.as_ref().ok_or(LOCKED)?.wallet, &from, to.as_deref(), &amount).await?
+            self.plan_both(&session.as_ref().ok_or(LOCKED)?.wallet, &from, to.as_deref(), &amount).await?
         };
-        if parse_amount(&fee).is_none_or(|shown| total_of(&plans).0 > shown) {
+        if parse_amount(&fee).is_none_or(|shown| both.fee() > shown) {
             return Err("The network fee went up. Check the new fee and send again.".into());
         }
+        let forecast = both.transactions();
+        let after = |done: usize, total: usize, err: String| match done {
+            0 => err,
+            done => format!("{done} of {total} transactions were sent, then: {err}"),
+        };
+        // What the other balance sends over goes first, and the payment is worked out once the
+        // wallet can spend it
+        let brought = both.brings.len();
+        for (done, bring) in both.brings.iter().enumerate() {
+            let id = self.send_plan(bring, None).await.map_err(|err| after(done, forecast, err))?;
+            self.handed.lock().unwrap().handed(id, Instant::now());
+            progress(SendProgress { done: done.saturating_add(1), total: forecast });
+        }
+        let plans = match then.filter(|_| brought > 0) {
+            Some((source, destination, amount)) => {
+                self.landed(|wallet| both.brings.iter().all(|bring| wallet.has_landed(bring))).await.map_err(|err| after(brought, forecast, err))?;
+                self.plan_once_brought(source, destination, amount).await.map_err(|err| after(brought, forecast, err))?
+            }
+            None => both.pays,
+        };
+        let total = brought.saturating_add(plans.len());
         // What was proven ahead is used where it is of this very payment, out of the very same pieces
         let ahead = self.ahead.lock().unwrap().take().filter(|ahead| {
             let same = ahead.key == ahead_key(&from, to.as_deref(), &amount)
@@ -2612,20 +2828,35 @@ impl App {
             same
         });
         let mut first = None;
-        for (done, plan) in plans.iter().enumerate() {
+        for (index, plan) in plans.iter().enumerate() {
+            let done = brought.saturating_add(index);
             let sent = match &ahead {
-                Some(ahead) => self.send_ahead(ahead, done, plan).await,
+                Some(ahead) => self.send_ahead(ahead, index, plan).await,
                 None => self.send_plan(plan, None).await,
             };
-            let id = sent.map_err(|err| match done {
-                0 => err,
-                done => format!("{done} of {} transactions were sent, then: {err}", plans.len()),
-            })?;
+            let id = sent.map_err(|err| after(done, total, err))?;
             self.handed.lock().unwrap().handed(id, Instant::now());
             first.get_or_insert(id);
-            progress(SendProgress { done: done.saturating_add(1), total: plans.len() });
+            progress(SendProgress { done: done.saturating_add(1), total });
         }
         Ok(first.map(|id| id.to_string()).unwrap_or_default())
+    }
+
+    /// The payment itself, once what the wallet's other balance sent over can be spent: a private
+    /// piece a moment after its block, when the chain's tree covers it
+    async fn plan_once_brought(&self, source: Source, destination: Destination, amount: u64) -> CommandResult<Vec<Plan>> {
+        let came = Instant::now();
+        loop {
+            let feerate = self.feerate().await?;
+            let planned = {
+                let session = self.session.lock().await;
+                session.as_ref().ok_or(LOCKED)?.wallet.plan_all(source, destination.clone(), amount, feerate)
+            };
+            match planned {
+                Err(dahba_wallet::Error::InsufficientFunds { .. }) if came.elapsed() < STEP_PATIENCE => tokio::time::sleep(STEP_LOOKS_EVERY).await,
+                planned => return planned.map_err(text),
+            }
+        }
     }
 
     /// Turns the smallest pieces of the private balance into one, as many as one transaction can
@@ -2641,7 +2872,7 @@ impl App {
         let session = self.session.lock().await;
         let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
         let balances = wallet.token_balances();
-        let held = |id: Hash| balances.iter().find(|balance| balance.id == id).map_or(0, |balance| balance.public);
+        let held = |id: Hash| balances.iter().find(|balance| balance.id == id).map_or((0, 0), |balance| (balance.public, balance.private));
         let markets = wallet.markets();
         let tokens =
             markets.iter().map(|(id, descriptor, market)| TokenRow::of(wallet, *id, descriptor, market, held(*id), self.network));
@@ -2671,15 +2902,30 @@ impl App {
         Ok(Intent::Trade { token, buy: side == "buy", amount })
     }
 
-    /// What a payment of a token is of. It is paid to a public address, out of the public holdings.
-    async fn payment_of(&self, token: Hash, to: &str, amount: &str, note: Option<&str>) -> CommandResult<Intent> {
+    /// What a payment of a token is of. `from` names the part of the balance it is paid from,
+    /// "public" or "private". A payment to someone comes out of both parts as one: out of the part
+    /// named first, and what that lacks out of the other, brought over first; with no part named,
+    /// the public one first. Without `to` it goes to the wallet's own other part: a move, which is
+    /// out of the part it names and no more than that holds.
+    async fn payment_of(&self, token: Hash, from: Option<&str>, to: Option<&str>, amount: &str, note: Option<&str>) -> CommandResult<Intent> {
         let session = self.session.lock().await;
         let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
         let amount = wallet.token(token).and_then(|descriptor| descriptor.parse(amount)).ok_or("Enter an amount of the token.")?;
-        let Destination::Public(to) = wallet.parse_destination(to.trim()).map_err(text)? else {
-            return Err("Pay it to a public address.".into());
+        let to = to.map(str::trim).filter(|to| !to.is_empty());
+        let from = match (from, to.is_some()) {
+            (Some("public"), false) => TokenFrom::Public,
+            (Some("private"), false) => TokenFrom::Private,
+            (Some("public") | None, _) => TokenFrom::Either,
+            (Some("private"), true) => TokenFrom::PrivateFirst,
+            (Some(_), _) => return Err("Choose which balance to pay from.".into()),
         };
-        Ok(Intent::Pay { token, to, amount, note: note.unwrap_or_default().trim().as_bytes().to_vec() })
+        let to = match (to, from) {
+            (Some(to), _) => wallet.parse_destination(to).map_err(text)?,
+            (None, TokenFrom::Public) => wallet.own_token_destination(token, Source::Public),
+            (None, TokenFrom::Private) => wallet.own_token_destination(token, Source::Private),
+            (None, TokenFrom::Either | TokenFrom::PrivateFirst) => return Err("Enter an address.".into()),
+        };
+        Ok(Intent::Pay { token, from, to, amount, note: note.unwrap_or_default().trim().as_bytes().to_vec() })
     }
 
     /// What all of it comes to, on the market as the node has it this moment
@@ -2693,13 +2939,14 @@ impl App {
                 let newest = asking!(self, asked, |rpc| wallet.newest_market(rpc, *token).await).map_err(text)?;
                 wallet.forecast_trade(*token, *buy, *amount, newest.as_ref(), feerate)
             }
-            Intent::Pay { token, to, amount, note } => wallet.forecast_token_payment(*token, to, *amount, note, feerate),
+            Intent::Pay { token, from, to, amount, note } => wallet.forecast_token_payment(*token, *from, to, *amount, note, feerate),
         }
         .map_err(text)
     }
 
-    /// The transaction to send next on the way there
-    async fn next_step(&self, intent: &Intent) -> CommandResult<TokenStep> {
+    /// The transaction to send next on the way there. `made_public`: what a payment out of the
+    /// private part pays was made public for it, and it is paid out of the public part from here.
+    async fn next_step(&self, intent: &Intent, made_public: bool) -> CommandResult<TokenStep> {
         let feerate = self.feerate().await?;
         let asked = self.pays_through().await?;
         let session = self.session.lock().await;
@@ -2709,17 +2956,48 @@ impl App {
                 let newest = asking!(self, asked, |rpc| wallet.newest_market(rpc, *token).await).map_err(text)?;
                 wallet.next_trade_step(*token, *buy, *amount, newest.as_ref(), feerate)
             }
-            Intent::Pay { token, to, amount, note } => wallet.next_token_payment_step(*token, to, *amount, note, feerate),
+            Intent::Pay { token, from, to, amount, note } => {
+                let from = if made_public { TokenFrom::Public } else { *from };
+                wallet.next_token_payment_step(*token, from, to, *amount, note, feerate)
+            }
         }
         .map_err(text)
     }
 
     /// Builds a token's transaction and hands it to the node
     async fn send_token_plan(&self, plan: &TokenPlan) -> CommandResult<TransactionId> {
+        // One that was proven ahead goes as it is; where the node does not take that (it is of
+        // a moment ago), it is built and proven now, with the coins bundle that was proven ahead
+        // where there is one, and whole where the node does not take that either
+        if let Some(transaction) = self.proven_ahead(plan).await {
+            match self.session.lock().await.as_mut() {
+                Some(session) => session.wallet.reserve_token(plan),
+                None => return Err(LOCKED.into()),
+            }
+            if let Ok(id) = self.submit(&transaction).await {
+                self.coins_ahead.lock().unwrap().take_if(|ahead| ahead.plan.same_coins_as(plan));
+                return Ok(id);
+            }
+            if let Some(session) = self.session.lock().await.as_mut() {
+                session.wallet.release_token(plan);
+            }
+        }
+        if let Some(coins) = self.coins_for(plan).await {
+            // Used once: the coins it spends are gone with this payment
+            self.coins_ahead.lock().unwrap().take();
+            if let Ok(id) = self.build_and_hand(plan, Some(coins)).await {
+                return Ok(id);
+            }
+        }
+        self.build_and_hand(plan, None).await
+    }
+
+    /// Builds, proves and signs a token's transaction and hands it to the node
+    async fn build_and_hand(&self, plan: &TokenPlan, coins: Option<ProvenCoins>) -> CommandResult<TransactionId> {
         let unsealed = {
             let mut session = self.session.lock().await;
             let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
-            let unsealed = wallet.prepare_token(plan).map_err(text)?;
+            let unsealed = wallet.prepare_token_with(plan, coins.as_ref()).map_err(text)?;
             wallet.reserve_token(plan);
             unsealed
         };
@@ -2734,6 +3012,125 @@ impl App {
             session.wallet.release_token(plan);
         }
         sent
+    }
+
+    /// The smallest payment of a token there is, out of the part named: what the coins bundle of
+    /// any payment like it is proven on before the payment itself is known (`token_coins_ahead`).
+    /// To `to` where that is typed already; `to_come`: to an address still to be typed, taken as a
+    /// private one, which a payment out of the private part mostly goes to; neither: a move to the
+    /// wallet's own other part.
+    async fn smallest_payment_of(&self, token: Hash, from: Option<&str>, to: Option<&str>, to_come: bool) -> CommandResult<Intent> {
+        let smallest = {
+            let session = self.session.lock().await;
+            let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+            wallet.token(token).map(|descriptor| descriptor.format(1)).ok_or("Enter an amount of the token.")?
+        };
+        let to = to.map(str::trim).filter(|to| !to.is_empty());
+        if to.is_some() || !to_come {
+            return self.payment_of(token, from, to, &smallest, None).await;
+        }
+        let session = self.session.lock().await;
+        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let from = if from == Some("private") { TokenFrom::PrivateFirst } else { TokenFrom::Either };
+        Ok(Intent::Pay { token, from, to: wallet.own_token_destination(token, Source::Public), amount: 1, note: vec![] })
+    }
+
+    /// Proves the coins bundle of a token's private payment as soon as its form opens. Such a
+    /// payment carries two proofs, one for the token and one for the coins that pay its fee, and
+    /// the second is the same whomever the payment is to and whatever it is of: so it is made on
+    /// the smallest payment there is, while the address and the amount are typed. The payment
+    /// itself then has one proof left. As with `token_prove_ahead`, nothing is held back for it,
+    /// and nothing is said of a payment that cannot be worked out.
+    async fn token_coins_ahead(&self, token: Hash, from: Option<&str>, to: Option<&str>, to_come: bool) {
+        if self.sending.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(intent) = self.smallest_payment_of(token, from, to, to_come).await else { return };
+        let plan = match self.next_step(&intent, false).await {
+            Ok(TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan)) => plan,
+            _ => return,
+        };
+        if self.coins_ahead.lock().unwrap().as_ref().is_some_and(|ahead| ahead.plan.same_coins_as(&plan)) {
+            return;
+        }
+        let built = match self.session.lock().await.as_ref() {
+            Some(session) => session.wallet.prepare_coins(&plan).ok().flatten(),
+            None => None,
+        };
+        let Some(built) = built else { return };
+        let ahead = Arc::new(CoinsAhead { plan, proven: Mutex::new(None), ended: AtomicBool::new(false) });
+        *self.coins_ahead.lock().unwrap() = Some(ahead.clone());
+        let proven = tokio::task::spawn_blocking(move || built.prove()).await.ok().and_then(Result::ok);
+        *ahead.proven.lock().unwrap() = proven;
+        ahead.ended.store(true, Ordering::Relaxed);
+    }
+
+    /// The coins bundle that was proven ahead, where it is this plan's, once it is proven. One
+    /// that is on its way is waited for: what is left of it is less than making it anew.
+    async fn coins_for(&self, plan: &TokenPlan) -> Option<ProvenCoins> {
+        let ahead = self.coins_ahead.lock().unwrap().clone()?;
+        if !ahead.plan.same_coins_as(plan) {
+            return None;
+        }
+        loop {
+            let proven = ahead.proven.lock().unwrap().clone();
+            if proven.is_some() || ahead.ended.load(Ordering::Relaxed) {
+                return proven;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    /// Proves the first transaction of a token's payment while its form is still being read,
+    /// where that one takes a proof: a payment out of the private part, or into it. The press then
+    /// only has to send it. As with coins (`prove_ahead`), nothing is held back for it, and what
+    /// the chain has moved past is proven anew at the press.
+    async fn token_prove_ahead(&self, token: Hash, from: Option<&str>, to: Option<&str>, amount: &str, note: Option<&str>) -> CommandResult<()> {
+        if self.sending.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let intent = self.payment_of(token, from, to, amount, note).await?;
+        let plan = match self.next_step(&intent, false).await? {
+            TokenStep::Coins(_) => return Ok(()),
+            TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan) => plan,
+        };
+        if !plan.is_proven() || self.token_ahead.lock().unwrap().as_ref().is_some_and(|ahead| ahead.plan.same_as(&plan)) {
+            return Ok(());
+        }
+        let ahead = Arc::new(TokenAhead { plan, sealed: Mutex::new(None), wanted: AtomicBool::new(true), ended: AtomicBool::new(false) });
+        if let Some(before) = self.token_ahead.lock().unwrap().replace(ahead.clone()) {
+            before.wanted.store(false, Ordering::Relaxed);
+        }
+        let coins = self.coins_for(&ahead.plan).await;
+        let unsealed = match self.session.lock().await.as_ref() {
+            Some(session) => session.wallet.prepare_token_with(&ahead.plan, coins.as_ref()).ok(),
+            None => None,
+        };
+        let sealed = match unsealed {
+            Some(unsealed) => tokio::task::spawn_blocking(move || unsealed.seal(None)).await.ok().and_then(Result::ok),
+            None => None,
+        };
+        *ahead.sealed.lock().unwrap() = sealed;
+        ahead.ended.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The transaction of `plan` where it was proven ahead, once it is proven
+    async fn proven_ahead(&self, plan: &TokenPlan) -> Option<Transaction> {
+        let ahead = self.token_ahead.lock().unwrap().take()?;
+        if !ahead.plan.same_as(plan) {
+            ahead.wanted.store(false, Ordering::Relaxed);
+            return None;
+        }
+        loop {
+            if let Some(transaction) = ahead.sealed.lock().unwrap().clone() {
+                return Some(transaction);
+            }
+            if ahead.ended.load(Ordering::Relaxed) {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
     }
 
     /// Waits until the wallet has read the block a transaction it sent is in
@@ -2762,25 +3159,28 @@ impl App {
         least: Option<u64>,
         progress: impl Fn(SendProgress),
     ) -> CommandResult<(TransactionId, TokenPlan)> {
-        let (mut done, mut refused) = (0usize, 0usize);
+        let (mut done, mut refused, mut made_public) = (0usize, 0usize, false);
         let total = |done: usize| transactions.max(done.saturating_add(1));
         let after = |done: usize, err: String| match done {
             0 => err,
             done => format!("{done} of {} transactions were sent, then: {err}", total(done)),
         };
         loop {
-            match self.next_step(intent).await.map_err(|err| after(done, err))? {
+            match self.next_step(intent, made_public).await.map_err(|err| after(done, err))? {
                 TokenStep::Coins(plan) => {
                     self.send_plan(&plan, None).await.map_err(|err| after(done, err))?;
                     done = done.saturating_add(1);
                     progress(SendProgress { done, total: total(done) });
                     self.landed(|wallet| wallet.has_landed(&plan)).await.map_err(|err| after(done, err))?;
                 }
-                TokenStep::Gather(plan) => {
+                step @ (TokenStep::Gather(_) | TokenStep::Public(_)) => {
+                    let public = matches!(step, TokenStep::Public(_));
+                    let (TokenStep::Gather(plan) | TokenStep::Public(plan)) = step else { continue };
                     self.send_token_plan(&plan).await.map_err(|err| after(done, err))?;
                     done = done.saturating_add(1);
                     progress(SendProgress { done, total: total(done) });
                     self.landed(|wallet| wallet.has_landed_token(&plan)).await.map_err(|err| after(done, err))?;
+                    made_public |= public;
                 }
                 TokenStep::Last(plan) => {
                     let trade = match plan.market {
@@ -2854,8 +3254,8 @@ impl App {
         Ok(Traded { id: id.to_string(), tokens: plan.descriptor.format(trade.tokens), coins: format_amount(trade.coins) })
     }
 
-    async fn token_quote(&self, token: Hash, to: &str, amount: &str, note: Option<&str>) -> CommandResult<TokenQuote> {
-        let intent = self.payment_of(token, to, amount, note).await?;
+    async fn token_quote(&self, token: Hash, from: Option<&str>, to: Option<&str>, amount: &str, note: Option<&str>) -> CommandResult<TokenQuote> {
+        let intent = self.payment_of(token, from, to, amount, note).await?;
         let forecast = self.forecast(&intent).await?;
         Ok(TokenQuote {
             ticker: forecast.descriptor.ticker.clone(),
@@ -2865,17 +3265,19 @@ impl App {
         })
     }
 
-    /// Pays a token to a public address, with a note where there is one. Returns the payment's id.
+    /// Pays a token to an address of either kind, or moves it between the wallet's own two parts,
+    /// with a note where there is one. Returns the payment's id.
     async fn token_send(
         &self,
         token: Hash,
-        to: &str,
+        from: Option<&str>,
+        to: Option<&str>,
         amount: &str,
         note: Option<&str>,
         progress: impl Fn(SendProgress),
     ) -> CommandResult<String> {
         self.can_send().await?;
-        let intent = self.payment_of(token, to, amount, note).await?;
+        let intent = self.payment_of(token, from, to, amount, note).await?;
         let transactions = self.forecast(&intent).await?.transactions;
         Ok(self.carry_out(&intent, transactions, None, progress).await?.0.to_string())
     }
@@ -3047,6 +3449,7 @@ impl App {
             algorithm: "DahbaHeavyHash",
             network_hashrate,
             difficulty,
+            reward: self.reward(),
             mining: self.mining.load(Ordering::SeqCst),
             resumes: self.resumes.load(Ordering::SeqCst) && !self.mining.load(Ordering::SeqCst),
         }
@@ -3124,10 +3527,25 @@ impl App {
             second.tick().await;
             let mut last = (Instant::now(), self.hashes.load(Ordering::Relaxed));
             let (mut network_hashrate, mut difficulty, mut told) = (None, None, 0u32);
+            // This app's hashes a second over the last minute
+            let mut rates = std::collections::VecDeque::new();
+            // What the chain made of this mining's blocks is asked beside the mining, once a
+            // second: the mining does not wait for the answers
+            let measured = Mutex::new((None, None));
+            let asking = async {
+                let mut said = Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let answer = self.asks_of_its_blocks(&mut said).await;
+                    *measured.lock().unwrap() = answer;
+                }
+            };
+            tokio::pin!(asking);
             loop {
                 tokio::select! {
                     result = &mut work => break result,
                     _ = &mut notes, if !noted => noted = true,
+                    _ = &mut asking => {}
                     _ = second.tick() => {
                         let now = (Instant::now(), self.hashes.load(Ordering::Relaxed));
                         let hashrate = now.1.wrapping_sub(last.1) as f64 / now.0.duration_since(last.0).as_secs_f64().max(0.001);
@@ -3136,7 +3554,16 @@ impl App {
                             (network_hashrate, difficulty) = self.network_work().await;
                         }
                         told += 1;
-                        stats(MiningStats { hashrate, network_hashrate, difficulty, card: mining_card() });
+                        if rates.len() as u64 == earning::PACE_OVER.as_secs() {
+                            rates.pop_front();
+                        }
+                        rates.push_back(hashrate);
+                        let steady = rates.iter().sum::<f64>() / rates.len() as f64;
+                        let (kept, pace) = *measured.lock().unwrap();
+                        let finds = earning::finds(pace, steady, network_hashrate, BLOCKS_A_SECOND as f64);
+                        let pays = self.block_pays.load(Ordering::Relaxed);
+                        let earns = (pays > 0).then(|| earning::expects(finds, kept, pays, BLOCKS_A_SECOND as f64));
+                        stats(MiningStats { hashrate, network_hashrate, difficulty, card: mining_card(), reward: self.reward(), kept, finds, earns });
                     }
                 }
             }
@@ -3169,6 +3596,53 @@ impl App {
         (rate, rpc.get_block_dag_info().await.ok().map(|info| info.difficulty))
     }
 
+    /// What a block pays, in coins, by the block this app last worked on
+    fn reward(&self) -> Option<f64> {
+        Some(self.block_pays.load(Ordering::Relaxed)).filter(|pays| *pays > 0).map(earning::coins)
+    }
+
+    /// Notes what a block that was given out to be worked on pays its miner
+    fn notes_what_it_pays(&self, block: &kaspa_rpc_core::RpcRawBlock) {
+        if let Some(pays) = block.transactions.first().and_then(|coinbase| earning::block_pays(&coinbase.payload)) {
+            self.block_pays.store(pays, Ordering::Relaxed);
+        }
+    }
+
+    /// Asks the chain what it made of this mining's blocks that are some seconds old, and says
+    /// which part of the blocks found lately is paid, and how many blocks a second the mining
+    /// finds (`earning::Blocks`). A block that counts is paid; one that stood too far aside from
+    /// the others is in the chain and pays nothing.
+    async fn asks_of_its_blocks(&self, said: &mut Instant) -> (Option<f64>, Option<f64>) {
+        let rpc = &self.node.rpc;
+        let due = self.blocks.lock().unwrap().due(Instant::now());
+        for hash in due {
+            let held = match rpc.get_current_block_color(hash).await {
+                Ok(color) if color.blue => earning::Held::Paid,
+                Ok(_) => earning::Held::Aside,
+                // No block of the chain has taken it in, or this node does not have it at all
+                Err(_) => match rpc.get_block(hash, false).await {
+                    Ok(_) => earning::Held::NotYet,
+                    Err(_) => earning::Held::Unknown,
+                },
+            };
+            self.blocks.lock().unwrap().tell(Instant::now(), hash, held);
+        }
+        let mut blocks = self.blocks.lock().unwrap();
+        let (kept, pace) = (blocks.kept(Instant::now()), blocks.pace(Instant::now()));
+        if said.elapsed() >= Duration::from_secs(60) {
+            *said = Instant::now();
+            let (paid, aside) = blocks.so_far();
+            if paid + aside > 0 {
+                info!(
+                    "Of this mining's blocks the chain pays {paid} and left {aside} aside{}. A block pays {} coins",
+                    kept.map(|kept| format!(", {:.1}% paid of those found lately", kept * 100.0)).unwrap_or_default(),
+                    self.reward().unwrap_or_default()
+                );
+            }
+        }
+        (kept, pace)
+    }
+
     /// Stops the mining that is going on, if any. The work on its current block is given up.
     fn stop_mining(&self) {
         // A press on Stop is also the answer to a mining that was to start again
@@ -3189,6 +3663,7 @@ impl App {
         }
         let rewards = Arc::new(rewards);
         *self.rewards.lock().unwrap() = Some(rewards.clone());
+        *self.blocks.lock().unwrap() = earning::Blocks::beginning(Instant::now());
         let rpc = &self.node.rpc;
         // The node says when there is a newer block to build on. Work on an older one is then given
         // up: among other miners it would mostly end as a block beside theirs.
@@ -3280,16 +3755,18 @@ impl App {
             // A node that is given one node to stay with builds on what it has, however old: it
             // has nobody to wait for. Not while it is taking a longer chain from that
             // node, though (after the computer slept, or the connection was gone for a while): a
-            // block built on the old end meanwhile is dropped as soon as the rest is in.
+            // block built on the old end meanwhile is dropped as soon as the rest is in. And where
+            // there is a network's node to ask, not before that has said how far the chain goes,
+            // nor on an end that is far behind it: its one line can have been gone for hours, and
+            // between two stretches of a long fetch it takes nothing for a moment.
             let own = match self.node.joins {
                 true => !apart && !unheard && self.has_the_chain().await,
-                false => !self.takes_a_longer_chain().await,
+                false => !unheard && !self.takes_a_longer_chain().await,
             };
             let template = if own {
                 Some(rpc.get_block_template(rewards.next(), vec![]).await.map_err(text)?).filter(|template| {
-                    !self.node.joins
-                        || (template.is_synced
-                            && newest.is_none_or(|newest| template.block.header.daa_score + OWN_NODE_MAY_BE_BEHIND >= newest))
+                    (!self.node.joins || template.is_synced)
+                        && newest.is_none_or(|newest| template.block.header.daa_score + OWN_NODE_MAY_BE_BEHIND >= newest)
                 })
             } else {
                 None
@@ -3324,7 +3801,14 @@ impl App {
                             // A node counts from the oldest block it keeps, which is not the first of
                             // the chain once old blocks are left out; the chain is measured from there
                             let oldest = here.virtual_daa_score.saturating_sub(here.block_count);
-                            let length = newest.map(|newest: u64| newest.saturating_sub(oldest));
+                            // With no node to say how far the chain goes, the age of this node's
+                            // newest block does: the network makes ten blocks a second
+                            let length = match newest {
+                                Some(newest) => Some(newest.saturating_sub(oldest)),
+                                None => {
+                                    Self::tip_age(rpc.as_ref()).await.map(|age| here.block_count + age.as_secs() * BLOCKS_A_SECOND)
+                                }
+                            };
                             fetching.get_or_insert_default().measure(Instant::now(), here.header_count, here.block_count, length)
                         }
                         Err(_) => (None, None),
@@ -3346,6 +3830,7 @@ impl App {
             spent.template += asks.elapsed();
             let places = Instant::now();
             let mut block = template.block;
+            self.notes_what_it_pays(&block);
             // The node needs a moment to put a block it was just given under the next one. A block
             // built before that would only stand beside the last.
             let mut waited = 0;
@@ -3402,6 +3887,7 @@ impl App {
             found_at = Some(Instant::now());
             spent.blocks += 1;
             *found += 1;
+            self.blocks.lock().unwrap().found(Instant::now(), header.hash);
             // A set number of blocks is mined one on another, so wait until the node has taken this one in
             if blocks != 0 {
                 let mut waited = 0;
@@ -3540,6 +4026,7 @@ impl App {
             failed();
             return false;
         };
+        self.notes_what_it_pays(&block);
         let give_up = Arc::new(AtomicBool::new(false));
         let (unsolved, stop, hashes) = (header.clone(), give_up.clone(), self.hashes.clone());
         let mut search = tokio::task::spawn_blocking(move || find_nonce(&unsolved, &stop, &hashes));
@@ -3560,6 +4047,7 @@ impl App {
         match tokio::time::timeout(SERVER_ANSWERS_WITHIN, rpc.submit_block(block, false)).await {
             Ok(Ok(answer)) if answer.report.is_success() => {
                 *found += 1;
+                self.blocks.lock().unwrap().found(Instant::now(), header.hash);
             }
             // Among other miners a block can come too late to be taken
             Ok(Ok(_)) => {}
@@ -4364,20 +4852,54 @@ async fn swap(
 async fn token_quote(
     apps: tauri::State<'_, Running>,
     token: String,
-    to: String,
+    from: Option<String>,
+    to: Option<String>,
     amount: String,
     note: Option<String>,
 ) -> CommandResult<TokenQuote> {
     let app = apps.settled().await;
-    app.token_quote(token_id(&token)?, &to, &amount, note.as_deref()).await
+    app.token_quote(token_id(&token)?, from.as_deref(), to.as_deref(), &amount, note.as_deref()).await
 }
+
+#[tauri::command]
+async fn token_prove_ahead(
+    apps: tauri::State<'_, Running>,
+    token: String,
+    from: Option<String>,
+    to: Option<String>,
+    amount: String,
+    note: Option<String>,
+) -> CommandResult<()> {
+    let app = apps.settled().await;
+    app.token_prove_ahead(token_id(&token)?, from.as_deref(), to.as_deref(), &amount, note.as_deref()).await
+}
+
+/// `unaddressed`: the payment is to an address that is not typed yet
+#[tauri::command]
+async fn token_coins_ahead(
+    apps: tauri::State<'_, Running>,
+    token: String,
+    from: Option<String>,
+    to: Option<String>,
+    unaddressed: Option<bool>,
+) -> CommandResult<()> {
+    let app = apps.settled().await;
+    app.token_coins_ahead(token_id(&token)?, from.as_deref(), to.as_deref(), unaddressed == Some(true)).await;
+    Ok(())
+}
+
+/// The key private payments are proven with is built when this app starts: nothing is left to do
+/// when a form asks for it, as the screens do for the engine in a browser
+#[tauri::command]
+fn warm_up() {}
 
 #[tauri::command]
 async fn token_send(
     apps: tauri::State<'_, Running>,
     handle: AppHandle,
     token: String,
-    to: String,
+    from: Option<String>,
+    to: Option<String>,
     amount: String,
     note: Option<String>,
 ) -> CommandResult<String> {
@@ -4386,7 +4908,7 @@ async fn token_send(
         let _ = handle.emit(SEND_PROGRESS, progress);
         let _ = handle.emit(CHANGED, ());
     };
-    let sent = app.token_send(token_id(&token)?, &to, &amount, note.as_deref(), told).await;
+    let sent = app.token_send(token_id(&token)?, from.as_deref(), to.as_deref(), &amount, note.as_deref(), told).await;
     let _ = handle.emit(CHANGED, ());
     sent
 }
@@ -4766,6 +5288,42 @@ async fn explorer(apps: tauri::State<'_, Running>, id: String) -> CommandResult<
     open_in_browser(explorer_page(&id)?)
 }
 
+/// How much of the end of the node's log of warnings a report of something that failed carries
+const LOG_TAIL: u64 = 4000;
+
+/// The last warnings and errors the app's node wrote down, for the report of something that
+/// failed. The screens send it only while "Share diagnostics" is on in Settings, and take every
+/// address out first (`app/src/diagnostics.ts`). Empty where the node has written none.
+#[tauri::command]
+async fn log_tail(apps: tauri::State<'_, Running>) -> CommandResult<String> {
+    let app = apps.settled().await;
+    Ok(last_warnings(&app.dir.join("node")))
+}
+
+/// The end of `logs/dahba_err.log` of the network that wrote last, from its first whole line
+fn last_warnings(node_dir: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let newest = std::fs::read_dir(node_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("logs").join("dahba_err.log"))
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
+        .max_by_key(|(at, _)| *at);
+    let Some((_, path)) = newest else { return String::new() };
+    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    let length = file.metadata().map(|file| file.len()).unwrap_or(0);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(length.saturating_sub(LOG_TAIL))).is_err() || file.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    match text.find('\n') {
+        Some(end) if length > LOG_TAIL => text[end + 1..].to_string(),
+        _ => text.into_owned(),
+    }
+}
+
 /// The chart of the coin against the dollar, on Dahba's own site
 const CHART: &str = "https://dahba.cash/chart";
 
@@ -4960,6 +5518,8 @@ fn driven(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
             if payload.event() != tauri::webview::PageLoadEvent::Finished {
                 return;
             }
+            // A window a test drives is nobody's wallet: it reports nothing (`app/src/diagnostics.ts`)
+            let _ = webview.eval("try { localStorage.setItem('dahba.diagnostics-off', '1') } catch {}");
             if let Some(script) = std::env::var_os("DAHBA_E2E_SCRIPT").and_then(|path| std::fs::read_to_string(path).ok()) {
                 let _ = webview.eval(script.as_str());
             }
@@ -4993,6 +5553,7 @@ fn app_started() -> Instant {
 
 fn main() {
     app_started();
+    full_speed_unseen();
     #[cfg_attr(not(desktop), allow(unused_mut))]
     let mut context = tauri::generate_context!();
     // Newer screens that were taken before stand in front of the built-in ones (src/screens.rs)
@@ -5056,6 +5617,9 @@ fn main() {
             swap_quote,
             swap,
             token_quote,
+            token_prove_ahead,
+            token_coins_ahead,
+            warm_up,
             token_send,
             combine,
             set_auto_combine,
@@ -5074,7 +5638,8 @@ fn main() {
             install_update,
             touched,
             explorer,
-            chart
+            chart,
+            log_tail
         ])
         .build(context)
         .expect("the app starts")
@@ -5491,6 +6056,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What the Mining page is told a mining earns, held against what the wallet is paid in the end.
+    ///
+    /// The page's estimate stands on two figures, and both come from the chain (`earning`): what a
+    /// block pays, read from the block the app works on, and which of its blocks the chain pays.
+    /// Here a wallet mines on a real node with real work, and afterwards the coins it holds are
+    /// exactly its paid blocks times that figure. Whatever a later change of the rules does to
+    /// rewards (another size, another way of paying them out), this stops passing as soon as the
+    /// page would be told something else than the wallet gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_the_page_is_told_a_mining_earns_is_what_the_wallet_is_paid() {
+        let dir = std::env::temp_dir().join(format!("dahba-earning-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = Arc::new(App::start(dir.clone(), NetworkType::Devnet));
+        let follower = tokio::spawn({
+            let app = app.clone();
+            async move { app.follow_chain(|| ()).await }
+        });
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        let rpc = app.node.rpc.clone();
+        // Before it has worked on a block the app says nothing of what one pays: it makes no figure up
+        assert_eq!(app.miner().await.reward, None);
+
+        let figures = Arc::new(Mutex::new(Vec::new()));
+        let mining = tokio::spawn({
+            let (app, figures) = (app.clone(), figures.clone());
+            async move { app.mine_telling(0, |_| (), |stats| figures.lock().unwrap().push(stats)).await }
+        });
+        // Until the chain has been asked about enough of the blocks to say which part of them is
+        // paid, and the mining has run long enough to be measured by the blocks it finds
+        let patience = Instant::now();
+        while figures.lock().unwrap().last().is_none_or(|stats: &MiningStats| stats.kept.is_none() || stats.finds == 0.0) {
+            assert!(!mining.is_finished(), "mining ended by itself");
+            assert!(patience.elapsed() < Duration::from_secs(120), "the chain was never asked about this mining's blocks");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        app.stop_mining();
+        let found = tokio::time::timeout(Duration::from_secs(5), mining).await.expect("mining stops when told").unwrap().unwrap();
+        let figures = figures.lock().unwrap().clone();
+        let told = figures.last().unwrap();
+        // One miner alone: every block stands on the one before, and all of them are paid
+        assert_eq!(told.kept, Some(1.0), "{figures:?}");
+        let reward = told.reward.expect("what a block pays was told while mining");
+        assert!(figures.iter().all(|stats| stats.reward.is_none_or(|each| each == reward)), "{figures:?}");
+        assert_eq!(app.miner().await.reward, Some(reward), "the figure is gone once the mining is over");
+        let pays = (reward * 100_000_000.0).round() as u64;
+        assert!(pays > 0);
+
+        // A block is paid by the block after it, and a wallet holds the coins one block later:
+        // so some blocks from elsewhere follow, which pay somebody else
+        let other = Wallet::new(&new_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
+        for _ in 0..3 {
+            let mut block = rpc.get_block_template(other.next(), vec![]).await.unwrap().block;
+            assert_eq!(block.transactions.first().and_then(|coinbase| earning::block_pays(&coinbase.payload)), Some(pays));
+            let mut header: Header = (&block.header).try_into().unwrap();
+            let unsolved = header.clone();
+            let nonce = tokio::task::spawn_blocking(move || find_nonce(&unsolved, &AtomicBool::new(false), &AtomicU64::new(0)))
+                .await
+                .unwrap()
+                .unwrap();
+            header.nonce = nonce;
+            header.finalize();
+            block.header.nonce = nonce;
+            assert!(rpc.submit_block(block, false).await.unwrap().report.is_success());
+        }
+        // The chain is asked about the last blocks too, once they are old enough
+        tokio::time::sleep(earning::ASKED_AFTER).await;
+        let mut said = Instant::now();
+        while !app.blocks.lock().unwrap().due(Instant::now()).is_empty() {
+            app.asks_of_its_blocks(&mut said).await;
+        }
+        let (paid, aside) = app.blocks.lock().unwrap().so_far();
+        assert_eq!((paid, aside), (u64::from(found), 0), "{found} blocks found");
+
+        // What the wallet holds is what the page was told: its paid blocks, each at that figure
+        let patience = Instant::now();
+        let held = loop {
+            let overview = caught_up(&app).await;
+            let held = parse_amount(&overview.total).unwrap();
+            if held >= paid * pays || patience.elapsed() > Duration::from_secs(60) {
+                break held;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        println!("{found} blocks found, {paid} paid at {reward} coins, the wallet holds {}", earning::coins(held));
+        assert_eq!(held, paid * pays, "the wallet holds another sum than {paid} blocks at {reward} coins");
+        // What it was told to expect: the blocks it found a second, all of them paid, at that
+        // figure, and never more than the whole network is paid
+        // (this chain is too short for the network's hashes to be known, so before the blocks
+        // found are enough to go by, the mining is told to expect nothing rather than a guess)
+        for stats in &figures {
+            // Nothing is said of coins before the app has worked on a block
+            let Some(earns) = stats.earns else { continue };
+            assert!((0.0..=BLOCKS_A_SECOND as f64).contains(&stats.finds), "{stats:?}");
+            assert!((earns - stats.finds * stats.kept.unwrap_or(1.0) * reward).abs() < 1e-9, "{stats:?}");
+            assert!(earns <= BLOCKS_A_SECOND as f64 * reward, "{stats:?}");
+        }
+        assert!(told.finds > 0.0 && told.earns.unwrap() > 0.0, "{told:?}");
+        // Over the whole mining it found about what the last figure said it would
+        let took = figures.len() as f64;
+        println!("{:.2} blocks a second told at the end, {:.2} found over {took} s", told.finds, f64::from(found) / took);
+
+        follower.abort();
+        app.node.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The app's backend from first launch to a private payment, on its own built-in node.
     /// Creates proofs, so run it with `--release`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5884,6 +6556,45 @@ mod tests {
         assert!(apart_by(Some(false), false));
         // That node's own newest block has nothing above it yet
         assert!(!apart_by(None, true));
+    }
+
+    /// The figure under the mining button is the part of what was missing that has come in: a node
+    /// that was away for an hour of a chain that is days long does not begin at 99%.
+    #[test]
+    fn the_fetching_is_told_as_a_part_of_what_was_missing() {
+        let mut fetching = Fetching::default();
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        // Five million blocks here, 36,000 behind
+        let (here, length) = (5_000_000u64, 5_036_000u64);
+        assert_eq!(fetching.measure(at(0), here, here, Some(length)), (Some(0.0), None));
+        // All headers in, no block yet: the headers' part of the way
+        let (fetched, left) = fetching.measure(at(10), length, here, Some(length));
+        assert!((fetched.unwrap() - HEADERS_SHARE).abs() < 0.001, "{fetched:?}");
+        // No block has come: their speed is judged by the headers', 3,600 a second and half of that
+        assert_eq!(left, Some(20));
+        // Half of the blocks
+        let (fetched, left) = fetching.measure(at(20), length, here + 18_000, Some(length));
+        assert!((fetched.unwrap() - (HEADERS_SHARE + (1.0 - HEADERS_SHARE) / 2.0)).abs() < 0.001, "{fetched:?}");
+        assert_eq!(left, Some(20));
+        // The chain grew meanwhile: what is missing is counted to its end as it is now
+        let (fetched, _) = fetching.measure(at(30), length + 100, length, Some(length + 100));
+        assert!(fetched.unwrap() > 0.99 && fetched.unwrap() < 1.0, "{fetched:?}");
+        let (fetched, left) = fetching.measure(at(40), length + 200, length + 200, Some(length + 200));
+        assert!(fetched.unwrap() > 0.9999 && left == Some(0), "{fetched:?} {left:?}");
+    }
+
+    /// With nothing to say how long the chain is, no figure is told. The headers this node holds
+    /// are no measure: of a long way it is given a stretch at a time, and holds all of a stretch
+    /// long before the end ("99%, less than a minute left", for an hour).
+    #[test]
+    fn no_part_is_told_where_the_length_of_the_chain_is_not_known() {
+        let mut fetching = Fetching::default();
+        let start = Instant::now();
+        assert_eq!(fetching.measure(start, 700_000, 699_000, None), (None, None));
+        assert_eq!(fetching.measure(start + Duration::from_secs(10), 700_000, 699_900, None), (None, None));
+        // A node that was not behind at all
+        assert!(fetching.measure(start + Duration::from_secs(20), 700_000, 700_000, Some(700_000)).0.unwrap() > 0.9999);
     }
 
     #[test]
@@ -7008,6 +7719,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A copy of the app that is given a node to stay with (`peer.txt`) has that node back within
+    /// seconds of it being there again, however long it was away. (A node tries an address that
+    /// failed for long only every eight minutes, so with the node back it would still sit without
+    /// the network for minutes: "Getting the chain: 0%".) The other node is a `dahbad` in its own process:
+    /// `cargo build --release --bin dahbad`
+    /// `cargo test --release -p dahba-app -- the_named_node_is_found_again_within_seconds --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a second node in one test process, and more than a minute of waiting"]
+    async fn the_named_node_is_found_again_within_seconds() {
+        // Long enough that the waits between tries had grown past a minute before this change
+        const AWAY: Duration = Duration::from_secs(70);
+        const BACK_WITHIN: Duration = Duration::from_secs(10);
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let peer_port = free_port();
+        let base = std::env::temp_dir().join(format!("dahba-named-node-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, other_dir) = (base.join("app"), base.join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let bin = std::env::var_os("DAHBA_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release"))
+            .join("dahbad");
+        let start_other = || {
+            std::process::Command::new(&bin)
+                .args(["--devnet", "--nodnsseed", "--disable-upnp", "--nologfiles", "--nominingrpc", "--nogrpc"])
+                .arg(format!("--appdir={}", other_dir.display()))
+                .arg(format!("--listen=127.0.0.1:{peer_port}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap_or_else(|error| panic!("{} did not start: {error}", bin.display()))
+        };
+        let mut other = start_other();
+
+        std::fs::write(dir.join(PEER_FILE), format!("127.0.0.1:{peer_port}\n")).unwrap();
+        let app = Arc::new(App::start(dir.clone(), NetworkType::Devnet));
+        let rpc = app.node.rpc.clone();
+        let connected = || async { !rpc.get_connected_peer_info().await.unwrap().peer_info.is_empty() };
+        let start = Instant::now();
+        while !connected().await {
+            assert!(start.elapsed() < Duration::from_secs(60), "no connection to the named node after a minute");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        // The named node goes away, and stays away
+        other.kill().unwrap();
+        other.wait().unwrap();
+        let gone = Instant::now();
+        while connected().await {
+            assert!(gone.elapsed() < Duration::from_secs(30), "the app's node still counts the node that is gone as a peer");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(AWAY.saturating_sub(gone.elapsed())).await;
+        assert!(!connected().await);
+
+        // It is there again: counted from the moment its address takes a connection
+        let mut other = start_other();
+        let begun = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", peer_port)).is_err() {
+            assert!(begun.elapsed() < Duration::from_secs(60), "the named node did not come up again");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let back = Instant::now();
+        while !connected().await {
+            if back.elapsed() >= BACK_WITHIN {
+                let _ = other.kill();
+                let _ = other.wait();
+                panic!("no connection {} s after the named node was there again", BACK_WITHIN.as_secs());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!("connected again {:.1} s after the named node was there again", back.elapsed().as_secs_f32());
+
+        app.node.stop();
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A newcomer among others: the app's node finds the network through one node, as the main
     /// network's apps do through the seed name, and is asked to mine before that node can be
     /// reached. It does no work until it has the chain, says that it waits, and its first block
@@ -7352,6 +8143,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&node);
     }
 
+    #[test]
+    fn the_last_warnings_are_the_end_of_the_newest_log_from_a_whole_line() {
+        let node = std::env::temp_dir().join(format!("dahba-warnings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&node);
+        assert_eq!(last_warnings(&node), "", "no folder, no warnings");
+        let log = |network: &str| node.join(network).join("logs");
+        std::fs::create_dir_all(log("dahba-testnet-10")).unwrap();
+        std::fs::write(log("dahba-testnet-10").join("dahba_err.log"), "an older network's line\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::create_dir_all(log("dahba-mainnet")).unwrap();
+        std::fs::write(log("dahba-mainnet").join("dahba_err.log"), "short\n").unwrap();
+        assert_eq!(last_warnings(&node), "short\n", "a short log whole, of the network that wrote last");
+        let long: String = (0..400).map(|line| format!("warning number {line:04}\n")).collect();
+        std::fs::write(log("dahba-mainnet").join("dahba_err.log"), &long).unwrap();
+        let tail = last_warnings(&node);
+        assert!(tail.len() as u64 <= LOG_TAIL && tail.starts_with("warning number ") && tail.ends_with("warning number 0399\n"), "{tail}");
+        let _ = std::fs::remove_dir_all(&node);
+    }
+
     /// A wallet does not wait for this app's node to fetch the chain. While that node has nothing
     /// (its port for peers is not the one the app was given), a wallet restored from its phrase
     /// reads through a node that has the chain, over that node's wallet port: the screen shows what
@@ -7602,6 +8412,180 @@ mod tests {
         let _ = node.kill();
         let _ = node.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy that is given one node to stay with (`peer.txt`) and whose line to that node is gone
+    /// while the network goes on: it does not build on its old end, and it does not sit still. It
+    /// mines through the network's always-on node within seconds, and the window is told how far
+    /// its own node is. When the line is back it fetches what it lacks, still mining through that
+    /// node, and then mines on its own.
+    /// Needs `dahbad` built, and is run by itself: `cargo build --release --bin dahbad`, then
+    /// `cargo test --release -p dahba-app -- a_miner_with_one_peer_mines_through_the_networks_node_while_its_line_is_gone --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a second node in one test process"]
+    async fn a_miner_with_one_peer_mines_through_the_networks_node_while_its_line_is_gone() {
+        // More than the miner's node may be behind and still be built on
+        const THEIRS: u64 = 2 * OWN_NODE_MAY_BE_BEHIND;
+        const THROUGH_THEM: u32 = 40;
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (hidden_port, known_port, rpc_port, wallet_port) = (free_port(), free_port(), free_port(), free_port());
+        let base = std::env::temp_dir().join(format!("dahba-one-peer-through-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dir, other_dir) = (base.join("app"), base.join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let bin = std::env::var_os("DAHBA_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release"))
+            .join("dahbad");
+        let start_other = |peer_port: u16| {
+            std::process::Command::new(&bin)
+                .args(["--devnet", "--nodnsseed", "--disable-upnp", "--nologfiles", "--enable-unsynced-mining", "--utxoindex"])
+                .arg(format!("--appdir={}", other_dir.display()))
+                .arg(format!("--listen=127.0.0.1:{peer_port}"))
+                .arg(format!("--rpclisten=127.0.0.1:{rpc_port}"))
+                .arg(format!("--rpclisten-borsh=127.0.0.1:{wallet_port}"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap_or_else(|error| panic!("{} did not start: {error}", bin.display()))
+        };
+        let connect = || async {
+            let start = Instant::now();
+            loop {
+                match kaspa_grpc_client::GrpcClient::connect(format!("grpc://127.0.0.1:{rpc_port}")).await {
+                    Ok(client) => break client,
+                    Err(error) => assert!(start.elapsed() < Duration::from_secs(60), "the other node does not answer: {error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        // The network: a node with a chain the miner lacks, not reachable where the miner's line ends
+        let mut other = start_other(hidden_port);
+        let client = connect().await;
+        let their_rewards = Wallet::new(&new_phrase(12).unwrap(), NetworkType::Devnet, State::default()).unwrap().reward_addresses();
+        for _ in 0..THEIRS {
+            let mut block = client.get_block_template(their_rewards.next(), vec![]).await.unwrap().block;
+            let unsolved: Header = (&block.header).try_into().unwrap();
+            let (nonce, mut header) =
+                tokio::task::spawn_blocking(move || (find_nonce(&unsolved, &AtomicBool::new(false), &AtomicU64::new(0)), unsolved))
+                    .await
+                    .unwrap();
+            let nonce = nonce.expect("a nonce");
+            header.nonce = nonce;
+            header.finalize();
+            block.header.nonce = nonce;
+            assert!(client.submit_block(block, false).await.unwrap().report.is_success());
+            let start = Instant::now();
+            while client.get_block_dag_info().await.unwrap().sink != header.hash {
+                assert!(start.elapsed() < Duration::from_secs(10), "the other node did not take its block in");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        // The miner with one line, which is gone, and the network's node to ask
+        std::fs::write(dir.join(PEER_FILE), format!("127.0.0.1:{known_port}")).unwrap();
+        let node = Node::start(&dir, NetworkType::Devnet);
+        assert!(!node.joins);
+        let mut app = App::with_node(dir.clone(), NetworkType::Devnet, node);
+        app.server_address = Some(server::Address::Plain(format!("ws://127.0.0.1:{wallet_port}")));
+        let app = Arc::new(app);
+        let follower = tokio::spawn({
+            let app = app.clone();
+            async move { app.follow_chain(|| ()).await }
+        });
+        app.create_wallet(new_phrase(12).unwrap(), String::new()).await.unwrap();
+        let said: Arc<Mutex<Vec<(MiningProgress, Instant)>>> = Default::default();
+        let asked = Instant::now();
+        let mining = tokio::spawn({
+            let (app, said) = (app.clone(), said.clone());
+            async move { app.mine(0, |progress| said.lock().unwrap().push((progress, Instant::now()))).await }
+        });
+        let last = |said: &Arc<Mutex<Vec<(MiningProgress, Instant)>>>| said.lock().unwrap().last().map(|said| said.0.clone());
+
+        // It mines through the network's node, and builds nothing on its own end
+        let start = Instant::now();
+        while last(&said).is_none_or(|last| last.done < THROUGH_THEM) {
+            assert!(
+                start.elapsed() < Duration::from_secs(180),
+                "{:?} blocks through the network's node",
+                last(&said).map(|last| last.done)
+            );
+            assert!(!mining.is_finished(), "the mining ended by itself");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let through_them = last(&said).unwrap().done;
+        assert_eq!(app.node.rpc.get_block_count().await.unwrap().block_count, 0, "it built on its own old end");
+        assert!(client.get_block_dag_info().await.unwrap().block_count >= THEIRS + u64::from(through_them));
+        {
+            let said = said.lock().unwrap();
+            let first = said.iter().find(|said| said.0.done > 0).expect("it found a block");
+            println!(
+                "the first block through the network's node {:.2} s after mining was asked for",
+                first.1.duration_since(asked).as_secs_f64()
+            );
+            assert!(first.1.duration_since(asked) < Duration::from_secs(20), "the first block took long");
+            let working: Vec<_> = said.iter().filter(|said| !said.0.waiting).collect();
+            // What the window is told meanwhile: nothing of what is missing is here yet
+            assert!(
+                working.len() >= 2 && working.len() == said.len() && working.iter().all(|said| said.0.fetched == Some(0.0)),
+                "the fetching it told of: {:?}",
+                said.iter().map(|said| (said.0.waiting, said.0.done, said.0.fetched)).collect::<Vec<_>>()
+            );
+        }
+
+        // The line is back: the node the miner stays with answers where the line ends. The miner
+        // fetches the chain, with its own blocks in it, and goes on mining on its own node.
+        client.disconnect().await.unwrap();
+        assert!(std::process::Command::new("kill").args(["-INT", &other.id().to_string()]).status().unwrap().success());
+        other.wait().unwrap();
+        let mut other = start_other(known_port);
+        let client = connect().await;
+        let start = Instant::now();
+        let on_its_own = loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(300),
+                "the miner never mined on its own node: {:?}",
+                last(&said).map(|l| (l.waiting, l.done, l.fetched))
+            );
+            assert!(!mining.is_finished(), "the mining ended by itself");
+            if let Some(last) = last(&said).filter(|last| !last.waiting && last.fetched.is_none()) {
+                break last.done;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        // It went over once its own node was about as far as the other, not on a piece of the chain
+        let here = app.node.rpc.get_block_count().await.unwrap().block_count;
+        assert!(here + OWN_NODE_MAY_BE_BEHIND >= THEIRS + u64::from(through_them), "it mines on its own node at {here} blocks");
+        let start = Instant::now();
+        while last(&said).unwrap().done < on_its_own + 5 {
+            assert!(start.elapsed() < Duration::from_secs(120), "no block on its own node");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        app.stop_mining();
+        let found = mining.await.unwrap().unwrap();
+        // What it found stands on the one chain, in both nodes
+        let start = Instant::now();
+        loop {
+            let (ours, theirs) = (app.node.rpc.get_block_dag_info().await.unwrap(), client.get_block_dag_info().await.unwrap());
+            if ours.sink == theirs.sink && ours.block_count >= THEIRS + u64::from(through_them) + 5 {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{} blocks here, {} there, {found} found",
+                ours.block_count,
+                theirs.block_count
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        client.disconnect().await.unwrap();
+        follower.abort();
+        app.node.stop();
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A newcomer does not wait for the chain to mine. Until its own node has the chain it gets the
@@ -8182,6 +9166,8 @@ mod tests {
                     passing_bytes += answer.skip.len() as u64;
                 }
                 SyncAnswer::Skip(None) => println!("READ step {step}: the node did not say what to pass over"),
+                // The rest are counted nowhere here: block rewards read from the node's book, and a step that only waits
+                SyncAnswer::SkipWithRewards(..) | SyncAnswer::SkipOwing(_) | SyncAnswer::Reading => {}
             }
             let started = Instant::now();
             let (_, more) = wallet.sync_apply(&client, answer).await.unwrap();

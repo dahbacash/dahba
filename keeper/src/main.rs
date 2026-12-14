@@ -199,6 +199,8 @@ impl Shared {
             "handed_out": keeper.book.handed.len(),
             "requests": keeper.requests().len(),
             "fees_paid_at": keeper.book.fees_paid_at,
+            // The token is handed to a private address as well as to a public one
+            "hands_to_private": true,
         })
     }
 

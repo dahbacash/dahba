@@ -9,6 +9,7 @@
 //!   the proofs of many transactions together.
 //! - [`check_in_utxo_context`] and [`PoolHead`]: the pool's state rules.
 //! - [`reward`]: block rewards, which are born in the pool as notes.
+//! - [`mined`]: the nullifiers of many block rewards of one wallet, a batch at a time.
 //! - [`seal_transaction`]: the wallet-side step that proves and signs.
 //! - [`address`]: private addresses as text.
 //! - [`spending_key_from_seed`] and [`merkle_path`]: what a wallet needs to own and spend notes.
@@ -17,6 +18,7 @@
 
 pub mod address;
 pub mod encoding;
+pub mod mined;
 mod pool;
 pub mod reward;
 pub mod scan;
@@ -29,7 +31,10 @@ mod tests;
 pub use incrementalmerkletree;
 pub use orchard;
 pub use pool::{PoolError, PoolHead, check_in_utxo_context, empty_anchor, merkle_path};
-pub use tx::{PoolBundleToSeal, ShieldedTxError, check_in_isolation, check_structure, seal_pools_transaction, seal_transaction};
+pub use tx::{
+    BundleToSeal, PoolBundleToSeal, ProvenBundle, ShieldedTxError, check_in_isolation, check_structure, prove_bundle,
+    seal_pools_transaction, seal_transaction,
+};
 pub use verify::{VerifyError, verify_batch, verify_bundle, verifying_key};
 
 use orchard::bundle::{Authorized, BundleVersion};

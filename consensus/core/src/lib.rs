@@ -42,6 +42,7 @@ pub mod tx;
 pub mod utxo;
 pub mod wallet_chain;
 pub mod wallet_place;
+pub mod wallet_book;
 pub mod wallet_skip;
 
 /// Integer type for accumulated PoW of blue blocks. We expect no more than

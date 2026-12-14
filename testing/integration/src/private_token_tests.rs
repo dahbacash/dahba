@@ -178,7 +178,7 @@ impl Private {
                         let to_seal = bundles
                             .into_iter()
                             .zip(&keys)
-                            .map(|((pool, bundle), keys)| PoolBundleToSeal { pool, bundle, spend_keys: keys })
+                            .map(|((pool, bundle), keys)| PoolBundleToSeal { pool, bundle: bundle.into(), spend_keys: keys })
                             .collect();
                         seal_pools_transaction(tx, to_seal, proving_key).unwrap();
                     }

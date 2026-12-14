@@ -219,10 +219,11 @@ const place = (page, name) => page.locator(".sidebar .nav", { hasText: name }).c
 
 async function addresses(page) {
   await button(page, "Receive").click();
-  const kinds = page.locator(".dialog .segments button");
-  await kinds.nth(0).click();
+  // One address at a time: the public one, and at the Private switch the private one
+  const privately = page.locator(".dialog .private-line:not(.spare) .switch");
+  await privately.setChecked(false);
   const publicAddress = (await page.locator(".dialog .address").textContent()).trim();
-  await kinds.nth(1).click();
+  await privately.setChecked(true);
   const privateAddress = (await page.locator(".dialog .address").textContent()).trim();
   await page.locator(".dialog .close").click();
   return { publicAddress, privateAddress };
@@ -234,8 +235,9 @@ async function fill(page, { to, from, amount }) {
   const dialog = page.locator(".dialog");
   if (to) await dialog.getByPlaceholder("Address").fill(to);
   await dialog.getByPlaceholder("0").fill(String(amount));
-  // Send: the "From" pair. Move: the pair of directions, which starts with public to private.
-  await dialog.locator(".segments button").nth(from === "public" ? 0 : 1).click();
+  // Send: the Private switch. Move: the pair of directions, which starts with public to private.
+  if (to) await dialog.locator(".privacy .switch").setChecked(from === "private");
+  else await dialog.locator(".segments button").nth(from === "public" ? 0 : 1).click();
   // The window prices itself; the fee line fills in
   await until("a price for the payment", async () => (await dialog.locator(".lines .row").first().locator("span").nth(1).textContent()).trim() !== "", 30_000);
   await dialog.locator("form .btn.primary").click();
@@ -246,7 +248,9 @@ async function pay(page, payment) {
   const { to } = payment;
   const begun = Date.now();
   await fill(page, payment);
-  await button(page, "Done").waitFor({ timeout: 900_000 });
+  // The window says "Sending" or "Moving" from the press, while the payment is made behind it:
+  // what it says next is the node having it, or the form back with why not
+  await page.locator(".dialog .done h1", { hasNotText: /^(Sending|Moving)$/ }).waitFor({ timeout: 900_000 });
   // The node has it: the window says "On its way" until a block has it, then Sent or Moved
   await page.locator(".dialog h1", { hasText: to ? "Sent" : "Moved" }).waitFor({ timeout: 120_000 });
   if (!(await page.locator(".dialog .tick:not(.coming)").isVisible())) throw new Error("done without its tick");
@@ -434,7 +438,10 @@ try {
   await button(popup, "Unlock").waitFor({ timeout: 10_000 });
   await popup.keyboard.type(PASSWORD);
   await popup.keyboard.press("Enter");
-  await button(popup, "Send").waitFor({ timeout: 60_000 });
+  // Unlocked, the popup is on the place it was locked on: its address names the place
+  await popup.locator(".item", { hasText: "Lock wallet" }).waitFor({ timeout: 60_000 });
+  await place(popup, "Home");
+  await button(popup, "Send").waitFor({ timeout: 10_000 });
 
   // Her seed phrase in a fresh browser finds the same coins
   const again = await person("alice-restored");
@@ -476,7 +483,10 @@ try {
   await again.tab.getByText("Wrong password.").waitFor();
   await again.tab.locator(".secret input").fill(NEW_PASSWORD);
   await button(again.tab, "Unlock").click();
-  await button(again.tab, "Send").waitFor({ timeout: 60_000 });
+  // Unlocked, it is on Settings again, where it was locked
+  await again.tab.locator(".item", { hasText: "Lock wallet" }).waitFor({ timeout: 60_000 });
+  await place(again.tab, "Home");
+  await button(again.tab, "Send").waitFor({ timeout: 10_000 });
   log("a forgotten password: from the popup to the tab, and the seed phrase under a new one brought the coins back");
 
   // Last, what the toolbar button opens. These open a real side panel and a real popup in her browser.

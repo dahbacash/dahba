@@ -227,6 +227,12 @@ pub trait ConsensusApi: Send + Sync {
         unimplemented!()
     }
 
+    /// What a wallet asks of the book of block rewards (see [`crate::wallet_book`]): the
+    /// question and the answer as that module writes them
+    fn get_wallet_book(&self, question: Vec<u8>) -> ConsensusResult<Vec<u8>> {
+        unimplemented!()
+    }
+
     /// Brings the tree kept for wallets (see [`crate::wallet_skip`]) up to the chain, for a few
     /// seconds at most. Whether it is level with the chain now; `None` on a node that keeps
     /// none, because no wallet ever asked it to pass over.

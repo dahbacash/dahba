@@ -293,6 +293,11 @@ impl Keys {
         MiningKey::new(self.receiving_key.clone())
     }
 
+    /// What finds this wallet's block rewards in a node's book of them
+    pub fn book(&self) -> crate::book::Book {
+        crate::book::Book::new(self.receiving_key.clone(), self.viewing_key.clone())
+    }
+
     /// The keys that find this wallet's notes on the chain: payments in, and its own change
     pub fn incoming_viewing_keys(&self) -> [IncomingViewingKey; 2] {
         [self.viewing_key.to_ivk(Scope::External), self.viewing_key.to_ivk(Scope::Internal)]

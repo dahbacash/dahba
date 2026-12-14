@@ -10,6 +10,10 @@
 // chain then says. Also: Cancel, a trade whose price ran past its limit, a page that is not
 // connected, a locked wallet, and that a connected page is told when something changed.
 // The stratum bridge must be built with the feature `rkstratum_cpu_miner`.
+// With `dahba-reader` built beside them, the reader follows the same network, and the test checks
+// that it hands out the token, its trades, its chart and each trade on its push line as it lands.
+// E2E_AFTER=<a module> names more to try while the network still runs: its default export is
+// called with { alice, bob, gem, reader (its address, if it runs), check, log, shot, until }.
 // Everything it starts it stops, and its files live in $E2E_DIR (default: a new temp folder).
 
 import { spawn, execFileSync } from "node:child_process";
@@ -29,7 +33,8 @@ const dir = process.env.E2E_DIR ?? mkdtempSync(path.join(tmpdir(), "dahba-market
 const shots = process.env.E2E_SHOTS ?? path.join(dir, "shots");
 const extension = path.join(dir, "extension");
 // Not the ports of `e2e.mjs`: both may run on one machine
-const PORTS = { p2p: 46811, grpc: 46810, borsh: 47810, stratum: 45755, prom: 42314 };
+const PORTS = { p2p: 46811, grpc: 46810, borsh: 47810, stratum: 45755, prom: 42314, reader: 48093 };
+const READER = `http://127.0.0.1:${PORTS.reader}`;
 const NODE = `ws://127.0.0.1:${PORTS.borsh}`;
 const PASSWORD = "correct horse battery";
 
@@ -54,9 +59,9 @@ const units = (text) => {
   return BigInt(whole + fraction.padEnd(8, "0"));
 };
 
-function start(name, command, args) {
+function start(name, command, args, env = {}) {
   const out = openSync(path.join(dir, `${name}.log`), "a");
-  const child = spawn("nice", ["-n", "10", command, ...args], { cwd: dir, stdio: ["ignore", out, out] });
+  const child = spawn("nice", ["-n", "10", command, ...args], { cwd: dir, stdio: ["ignore", out, out], env: { ...process.env, ...env } });
   started.push({ name, child });
   return child;
 }
@@ -178,6 +183,30 @@ async function shot(page, label) {
   log("screenshot", file);
 }
 
+/** What the reader answers at a path */
+const reads = (pathname) => fetch(READER + pathname).then((answer) => answer.json());
+
+/** Listens on the reader's push line: every event it says, as { event, data } */
+function listen() {
+  const said = [];
+  const request = http.get(`${READER}/live`, (response) => {
+    let kept = "";
+    response.setEncoding("utf8");
+    response.on("data", (chunk) => {
+      kept += chunk;
+      for (let end = kept.indexOf("\n\n"); end >= 0; end = kept.indexOf("\n\n")) {
+        const lines = kept.slice(0, end).split("\n");
+        kept = kept.slice(end + 2);
+        const event = lines.find((line) => line.startsWith("event: "))?.slice(7);
+        const data = lines.find((line) => line.startsWith("data: "))?.slice(6);
+        if (event && data) said.push({ event, data: JSON.parse(data), at: Date.now() });
+      }
+    });
+  });
+  request.on("error", () => undefined);
+  return { said, close: () => request.destroy() };
+}
+
 /** The token as the page reads it from the wallet, or nothing while the wallet has not read of it */
 async function token(who, id) {
   const answer = await site(who, "() => Dahba.tokens()");
@@ -206,6 +235,11 @@ try {
     "--appdir", path.join(dir, "node"), `--listen=127.0.0.1:${PORTS.p2p}`, `--rpclisten=127.0.0.1:${PORTS.grpc}`, `--rpclisten-borsh=127.0.0.1:${PORTS.borsh}`,
   ]);
   await sleep(5000);
+  // The reader, if it was built: it follows the network from here on
+  const reader = existsSync(path.join(bin, "dahba-reader"));
+  if (reader) start("reader", path.join(bin, "dahba-reader"), [], { READER_NETWORK: "devnet", READER_NODE: NODE, READER_DIR: path.join(dir, "reader"), READER_LISTEN: `127.0.0.1:${PORTS.reader}` });
+  else log("no dahba-reader beside the node: the reader is not tried");
+  const line = reader && (await until("the reader's door", () => reads("/health").then((said) => said.ok && listen(), () => false), 60_000));
 
   // Alice will launch. Blocks are mined to her first: every reward is a private coin of hers.
   const alice = await person("alice", SITE);
@@ -280,6 +314,7 @@ try {
   check("its lines add up to its total", Math.abs(["Kept in the market", "Your first buy", "Refundable deposit", "Network fee"].reduce((sum, name) => sum + number((shown?.[name] ?? "0").replace(" DAH", "")), 0) - number(price.value.total)) < 1e-6);
   check("Launch: the page gets the token's id", answer.ok && /^[0-9a-f]{64}$/.test(answer.value.token));
   const gem = answer.value.token;
+  const trades = [];
   check("the window closed at the press", !alice.context.pages().some((page) => page.url().includes("/approve.html")));
   const mine = await until("alice's wallet to read of her token", async () => {
     const now = await token(alice, gem);
@@ -317,6 +352,7 @@ try {
   log("the window showed", JSON.stringify(shown), "and the page got", JSON.stringify(answer));
   check("the window shows the buy's cost, line by line", shown?.["You get"] === `${number(buyPrice.value.tokens).toLocaleString("en-US", { maximumFractionDigits: 8 })} GEM` && shown.Buy === `${buyPrice.value.traded} DAH` && shown["Trade fee"] === `${buyPrice.value.market_fee} DAH` && shown["Refundable deposit"] === "1 DAH" && shown.Total === `${buyPrice.value.total} DAH`);
   check("Buy: the page gets what was bought", answer.ok && answer.value.tokens === buyPrice.value.tokens && answer.value.coins === "100");
+  trades.push({ id: answer.value.id, side: "buy", tokens: buyPrice.value.tokens, coins: buyPrice.value.coins, at: Date.now() });
   await until("bob's tokens", async () => (await token(bob, gem))?.held === buyPrice.value.tokens);
   await until("bob's coins to settle", async () => {
     const now = await overview(bob);
@@ -343,6 +379,7 @@ try {
   log("the window showed", JSON.stringify(shown), "and the page got", JSON.stringify(answer));
   check("the window shows what the sale brings", shown?.["You receive"] === `${salePrice.value.total} DAH` && shown.Sale === `${salePrice.value.traded} DAH`);
   check("Sell: the page gets what was sold", answer.ok && answer.value.coins === salePrice.value.coins);
+  trades.push({ id: answer.value.id, side: "sell", tokens: half, coins: salePrice.value.coins, at: Date.now() });
   await until("alice's tokens to go", async () => {
     const now = await token(alice, gem);
     return now && units(now.held) === units(mine.held) - units(half);
@@ -371,6 +408,37 @@ try {
   });
   const got = number((await overview(alice)).public) - number(beforePayout.public);
   check("the creator was paid her part, less the network fee she paid", Math.abs(got - (number(owed.value.creator) - number(owed.value.network_fee))) < 1e-6);
+
+  // The reader followed all of it with no wallet of anybody's: the token, its trades, its chart
+  if (reader) {
+    const paidOut = await token(alice, gem);
+    const listed = await until("the reader to read of the payout", async () => {
+      const said = await reads("/tokens");
+      return said.tokens.length === 1 && said.tokens[0].fees === "0" && said;
+    }, 60_000);
+    const row = listed.tokens[0];
+    log("the reader's row", JSON.stringify(row));
+    check("the reader lists the token as the wallet reads it", row.id === gem && row.ticker === "GEM" && row.name === "Gem" && row.creator === alice.address && row.creator_fee === 2 && row.platform_fee === 1 && Math.abs(row.price - paidOut.price) < 1e-12 && row.coins === paidOut.coins && row.in_market === paidOut.in_market);
+    const told = (await reads(`/trades?token=${gem}&most=10`)).trades;
+    log("the reader's trades", JSON.stringify(told));
+    // Newest first: her sale, his buy, her own first buy
+    check("the reader has the three trades, newest first, and no payout among them", told.length === 3 && told[0].side === "sell" && told[1].side === "buy" && told[2].side === "buy" && told[0].id === trades[1].id && told[1].id === trades[0].id);
+    // A trade's coins are what its trader paid the market or got from it, its fee in them
+    check("each trade is what the wallet priced: the tokens, and the coins paid or received", units(told[0].tokens) === units(trades[1].tokens) && Math.abs(number(told[0].coins) - number(trades[1].coins)) < 1e-6 && units(told[1].tokens) === units(trades[0].tokens) && Math.abs(number(told[1].coins) - number(trades[0].coins)) < 1e-6 && units(told[2].tokens) === units(price.value.buy.tokens) && Math.abs(number(told[2].coins) - number(price.value.buy.coins)) < 1e-6);
+    check("a day's figures count them", row.trades_day === 3 && Math.abs(number(row.volume_day) - told.reduce((sum, one) => sum + number(one.coins), 0)) < 1e-6 && Math.abs(row.price_day_ago - 2500 / 1e9) < 1e-12);
+    const now = Math.floor(Date.now() / 1000);
+    const bars = await reads(`/chart/history?symbol=${gem}&resolution=1&from=${now - 86_400}&to=${now + 60}&countback=300`);
+    log("the reader's bars", JSON.stringify(bars));
+    check("the chart has bars that end at the price now", bars.s === "ok" && bars.t.length >= 1 && Math.abs(bars.c.at(-1) - row.price) < 1e-12 && Math.abs(bars.v.reduce((sum, one) => sum + one, 0) - number(row.volume_day)) < 1e-6);
+    const symbol = await reads(`/chart/symbols?symbol=${gem}`);
+    check("the chart names the token", symbol.name === "GEM/DAH" && symbol.ticker === gem);
+    const pushed = line.said.filter((one) => one.event === "trade");
+    log("the push line said", line.said.map((one) => one.event).join(" "));
+    check("each trade was said on the push line as it landed", pushed.length === 3 && pushed[1].data.id === trades[0].id && pushed[2].data.id === trades[1].id && line.said.some((one) => one.event === "token" && one.data.id === gem));
+    for (const [n, one] of trades.entries()) log(`the reader said trade ${n + 1} ${((pushed[n + 1]?.at - one.at) / 1000).toFixed(1)}s after the wallet's window closed`);
+    line.close();
+  }
+  if (process.env.E2E_AFTER) await (await import(path.resolve(process.env.E2E_AFTER))).default({ alice, bob, gem, reader: reader ? READER : "", check, log, shot, until });
 
   // A locked wallet: the page reads nothing, asks her to open it, and reads again
   await ask(alice.tab, "lock");

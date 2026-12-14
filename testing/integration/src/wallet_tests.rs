@@ -330,7 +330,7 @@ async fn wallet_goes_back_a_little_when_blocks_leave_the_chain() {
     // stands on blocks that are about to leave the chain, and the state it wrote down from deeper
     // in the chain, the one the wallet put aside five blocks ago
     let closed = bincode::serialize(&alice.state).unwrap();
-    let (settled_at, settled) = alice.settled(5).map(|(at, saved)| (at, saved.to_vec())).expect("a state from five blocks under the newest");
+    let (settled_at, settled) = alice.settled(5).map(|(at, saved)| (at, saved.bytes())).expect("a state from five blocks under the newest");
     assert_eq!(settled_at + 5, alice.state.blue_score);
     assert!(alice.settled(6).is_none(), "nothing was put aside deeper than that");
     mine_privately(&client2, &blank, 12).await;
@@ -352,7 +352,7 @@ async fn wallet_goes_back_a_little_when_blocks_leave_the_chain() {
     // With it, it goes back to that state and reads on, and ends where a wallet that reads the
     // whole chain ends
     let mut with = opened();
-    let written = settled.clone();
+    let written = with.saved(&settled).expect("what was written down is a state");
     with.go_back_to_saved(Box::new(move || Some(written.clone())));
     assert_eq!(with.sync_step(&client1).await.unwrap(), (true, true));
     assert_eq!(with.state.cursor, common, "back to what was written down, not to the first block");
@@ -364,7 +364,7 @@ async fn wallet_goes_back_a_little_when_blocks_leave_the_chain() {
     // A written down state the wallet stands on already is of no use to it when its block is
     // not the chain's: it says so, once, and reads the chain from its first block
     let mut on_it = Wallet::new(&alice_phrase, NetworkType::Simnet, bincode::deserialize(&settled).unwrap()).unwrap();
-    let written = settled.clone();
+    let written = on_it.saved(&settled).expect("what was written down is a state");
     on_it.go_back_to_saved(Box::new(move || Some(written.clone())));
     on_it.state.cursor = Some(Hash::from_u64_word(9));
     assert_eq!(on_it.sync_step(&client1).await.unwrap(), (true, true));
@@ -376,6 +376,8 @@ async fn wallet_goes_back_a_little_when_blocks_leave_the_chain() {
     // And one that reads back nothing, or what is no state, is no state to go back to
     for nothing in [None, Some(vec![7u8; 40])] {
         let mut wallet = opened();
+        let nothing = nothing.and_then(|written: Vec<u8>| wallet.saved(&written));
+        assert!(nothing.is_none());
         wallet.go_back_to_saved(Box::new(move || nothing.clone()));
         assert_eq!(wallet.sync_step(&client1).await.unwrap(), (true, true));
         assert!(wallet.state.cursor.is_none() && wallet.saved_is_stale());
@@ -836,6 +838,641 @@ async fn nodes_share_the_places_wallets_leave() {
     first.shutdown();
 }
 
+/// A wallet that mined does not read every block either: it passes over the blocks that hold
+/// rewards and nothing else, and takes the rewards of those from the node's book of them
+/// (`kaspa_consensus_core::wallet_book`), each address held against its key. Held against a
+/// wallet of the same phrase that reads every block, over a chain that pays a reward with every
+/// block and then adds them up: the same funds to the coin, the same history, the same tree.
+/// What it found it only counts, and makes into notes with the tree's nodes around them: the
+/// same notes then, with paths that prove a payment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_takes_its_rewards_from_the_book() {
+    use kaspa_consensus_core::config::params::ForkActivation;
+    kaspa_core::log::try_init_logger("INFO");
+    const ADDED_UP_FROM: u64 = 420;
+    const PAYOUT_EVERY: u64 = 30;
+    let params_path = std::env::temp_dir().join(format!("dahba-book-{}.json", std::process::id()));
+    let params = serde_json::json!({
+        "public_rewards": false,
+        "pooled_rewards_activation": ForkActivation::new(ADDED_UP_FROM),
+        "reward_payout_interval": PAYOUT_EVERY,
+    });
+    std::fs::write(&params_path, params.to_string()).unwrap();
+    let args = Args { override_params_file: Some(params_path.to_string_lossy().to_string()), ..args() };
+    let mut kaspad = Daemon::new_random_with_args(args, 10);
+    let client = kaspad.start().await;
+
+    let open = |phrase: &str, state: State| Wallet::new_without_tokens(phrase, NetworkType::Simnet, state).unwrap();
+    let (dana_phrase, erin_phrase) = (new_phrase(12).unwrap(), new_phrase(12).unwrap());
+    // Reads every block: what the chain holds for Dana
+    let mut whole = open(&dana_phrase, State::default());
+    let erin = open(&erin_phrase, State::default());
+    let nobody = open(&new_phrase(12).unwrap(), State::default());
+    let (dana_rewards, erin_rewards, blank) = (whole.reward_addresses(), erin.reward_addresses(), nobody.reward_addresses());
+
+    // A reward with every block, to an address of its own: Dana's among Erin's and nobody's
+    for _ in 0..4 {
+        mine_privately(&client, &dana_rewards, 6).await;
+        mine_privately(&client, &erin_rewards, 7).await;
+        mine_privately(&client, &blank, 15).await;
+    }
+    mine_privately(&client, &blank, REWARD_ANCHOR_INTERVAL).await;
+    whole.sync(&client).await.unwrap();
+    assert_eq!(whole.state.notes.len(), 24);
+    let feerate = client.get_fee_estimate().await.unwrap().priority_bucket.feerate;
+    // She pays Erin out of them: a payment in the stretch spends coins of the stretch
+    let reward = whole.balance().private / 24;
+    let to_erin = whole.parse_destination(&erin.private_address()).unwrap();
+    let plan = whole.plan(Source::Private, to_erin.clone(), 2 * reward + reward / 2, feerate).unwrap();
+    whole.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    // The same address in several blocks, as a miner names one for an hour
+    let kept = dana_rewards.next();
+    mine(&client, &[], &kept, 9).await;
+    mine_privately(&client, &erin_rewards, 30).await;
+    // On into the blocks whose rewards are added up and paid every so often, one coin an address
+    let now = client.get_block_dag_info().await.unwrap().virtual_daa_score;
+    mine_privately(&client, &blank, ADDED_UP_FROM.saturating_sub(now) + 5).await;
+    for _ in 0..3 {
+        mine(&client, &[], &kept, 8).await;
+        mine_privately(&client, &dana_rewards, 3).await;
+        mine_privately(&client, &erin_rewards, PAYOUT_EVERY).await;
+    }
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+    whole.sync(&client).await.unwrap();
+    assert_eq!(whole.passed_over(), 0);
+    assert!(whole.state.notes.len() > 30, "{} notes", whole.state.notes.len());
+
+    // The node reads the rewards of the chain it has when it is first asked for the book
+    let nothing = kaspa_consensus_core::wallet_book::BookQuestion::Nodes { high: SIMNET_PARAMS.genesis.hash, level: 8, parts: Vec::new() };
+    let nothing = kaspa_consensus_core::wallet_book::encode_question(&nothing);
+    wait_for(50, 200, || async { client.get_wallet_book(nothing.clone()).await.is_ok() }, "the node has no book of rewards").await;
+
+    let held = |wallet: &Wallet| -> HashSet<[u8; 32]> {
+        wallet.state.notes.keys().chain(wallet.state.dormant.nullifiers()).copied().collect()
+    };
+    let lines = |wallet: &Wallet| {
+        let mut lines: Vec<_> = wallet.state.activity.iter().map(|line| (line.daa_score, line.transaction_id, line.time, line.private)).collect();
+        lines.sort_unstable();
+        lines
+    };
+    let same = |one: &Wallet, other: &Wallet| {
+        assert_eq!(one.state.cursor, other.state.cursor);
+        assert_eq!((one.balance().private, one.balance().public), (other.balance().private, other.balance().public));
+        assert_eq!((one.state.tree.size(), one.state.tree.anchored()), (other.state.tree.size(), other.state.tree.anchored()));
+        assert_eq!(one.state.tree.root(), other.state.tree.root());
+        assert_eq!(held(one), held(other));
+        assert_eq!(lines(one), lines(other));
+        assert_eq!(*one.state.payments, *other.state.payments);
+        assert_eq!((one.state.blue_score, one.state.daa_score), (other.state.blue_score, other.state.daa_score));
+    };
+    let wake = async |wallet: &mut Wallet| {
+        let mut woken = 0;
+        while let Some(question) = wallet.wake_question() {
+            let answer = Wallet::wake_ask(&client, &question).await.expect("the node gives what wakes them");
+            let now = wallet.wake_apply(answer);
+            assert!(now > 0, "nothing woken of {} counted", wallet.counted_only());
+            woken += now;
+        }
+        woken
+    };
+
+    // The same phrase, its rewards taken from the book
+    let mut booked = open(&dana_phrase, State::default());
+    booked.read_rewards_from_book(true);
+    booked.sync(&client).await.unwrap();
+    let leaves = booked.state.tree.size();
+    assert!(booked.passed_over() > 400 && booked.passed_over() < leaves, "{} of {leaves} leaves passed over", booked.passed_over());
+    assert!(booked.mined());
+    same(&booked, &whole);
+    let counted = booked.counted_only();
+    assert!(counted > 25, "{counted} counted of {}", held(&booked).len());
+    let counted_coins: HashSet<[u8; 32]> = booked.state.dormant.nullifiers().copied().collect();
+    // What it counts it cannot pay with yet; the rest it can
+    assert!(booked.balance().private_spendable < whole.balance().private_spendable);
+
+    // Woken: every coin a note, with the path the wallet that read every block has for it
+    assert_eq!(wake(&mut booked).await, counted);
+    assert_eq!(booked.counted_only(), 0);
+    same(&booked, &whole);
+    assert_eq!(booked.state.notes.keys().collect::<HashSet<_>>(), whole.state.notes.keys().collect::<HashSet<_>>());
+    assert_eq!(booked.balance(), whole.balance());
+    assert_eq!(booked.private_pieces(), whole.private_pieces());
+
+    // It pays with as many of them as one payment takes
+    let mut erin = erin;
+    erin.sync(&client).await.unwrap();
+    let before = erin.balance().private;
+    // As much of an amount as one payment carries
+    let carried = |wallet: &Wallet, amount: u64| match wallet.plan(Source::Private, to_erin.clone(), amount, feerate) {
+        Err(dahba_wallet::Error::TooManyPieces { most, .. }) => dahba_wallet::parse_amount(&most).expect("an amount"),
+        _ => amount,
+    };
+    let amount = carried(&booked, booked.balance().private_spendable);
+    assert!(amount < booked.balance().private_spendable, "one payment takes every piece");
+    let plan = booked.plan(Source::Private, to_erin.clone(), amount, feerate).unwrap();
+    booked.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    for wallet in [&mut erin, &mut booked, &mut whole] {
+        wallet.sync(&client).await.unwrap();
+    }
+    assert_eq!(erin.balance().private, before + amount, "the payment proven with the paths from the node went through");
+    let paid_with = counted_coins.iter().filter(|coin| !booked.state.notes.contains_key(*coin)).count();
+    assert!(paid_with > 0, "none of the coins it had counted paid");
+    same(&booked, &whole);
+    assert_eq!(booked.balance(), whole.balance());
+
+    // Away, and mined meanwhile. Opened again with what it had saved: the coins it held have
+    // paths that ended at the old tree's edge, the new ones are counted and woken.
+    mine(&client, &[], &dana_rewards.next(), PAYOUT_EVERY).await;
+    mine_privately(&client, &erin_rewards, 2 * PAYOUT_EVERY).await;
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+    let mut reopened = open(&dana_phrase, booked.state.clone());
+    reopened.read_rewards_from_book(true);
+    reopened.sync(&client).await.unwrap();
+    whole.sync(&client).await.unwrap();
+    assert!(reopened.passed_over() > 0);
+    same(&reopened, &whole);
+    assert!(reopened.counted_only() > 0);
+    wake(&mut reopened).await;
+    assert_eq!(reopened.balance(), whole.balance());
+    // Erin mined meanwhile
+    erin.sync(&client).await.unwrap();
+    let before = erin.balance().private;
+    let amount = carried(&reopened, reopened.balance().private_spendable / 2);
+    let plan = reopened.plan(Source::Private, to_erin.clone(), amount, feerate).unwrap();
+    reopened.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    for wallet in [&mut erin, &mut reopened, &mut whole] {
+        wallet.sync(&client).await.unwrap();
+    }
+    assert_eq!(erin.balance().private, before + amount);
+    same(&reopened, &whole);
+
+    // The same phrase typed in anew, the whole chain a stretch it takes at once: its payments
+    // first, and the rewards read from the book after, the newest first. Coins the payments
+    // above spent are not counted again.
+    let mut owing = open(&dana_phrase, State::default());
+    owing.read_rewards_from_book(true);
+    owing.owe_rewards_from(1);
+    while owing.sync_step(&client).await.unwrap().1 {}
+    assert_eq!(owing.state.cursor, whole.state.cursor);
+    assert_eq!(owing.owed_part(), Some(0.0));
+    assert!(!owing.mined() && owing.counted_only() == 0, "nothing of the book is read yet");
+    assert!(owing.balance().private < whole.balance().private);
+    // What it leaves with a node says which rewards it has yet to read: another wallet of the
+    // phrase opens it and reads on where this one was
+    let place = owing.place().unwrap_or_else(|why| panic!("a wallet that has rewards yet to find leaves a place too: {why:?}"));
+    let mut placed = open(&dana_phrase, State::default());
+    let state = placed.open_place(&place.sealed).expect("the phrase opens it");
+    assert!(state.owed.0.is_some() && state.blue_score < owing.state.blue_score);
+    placed.take_place(state);
+    let mut slices = 0;
+    while let Some(question) = owing.fill_question() {
+        let answer = Wallet::fill_ask(&client, &question).await;
+        assert!(!answer.is_nothing(), "the node gave nothing of its book");
+        owing.fill_apply(answer);
+        slices += 1;
+        assert!(slices < 1000, "the book is never read to its end");
+    }
+    assert_eq!(owing.owed_part(), None);
+    assert!(owing.mined() && owing.counted_only() > 0);
+    assert_eq!(owing.balance().private, whole.balance().private);
+    assert_eq!(lines(&owing), lines(&whole));
+    // What it leaves now holds the coins it counts, and what makes each a coin to pay with
+    let counting = owing.place().unwrap_or_else(|why| panic!("a wallet that counts coins leaves a place too: {why:?}"));
+    let mut counted = open(&dana_phrase, State::default());
+    let state = counted.open_place(&counting.sealed).expect("the phrase opens it");
+    counted.take_place(state);
+    wake(&mut owing).await;
+    assert_eq!(owing.counted_only(), 0);
+    same(&owing, &whole);
+    assert_eq!(owing.balance(), whole.balance());
+    // The wallets that read on from its places end where it does: the one that had every
+    // reward yet to read, and the one that had them counted
+    for (wallet, what) in [(&mut placed, "rewards to read"), (&mut counted, "coins counted")] {
+        wallet.sync(&client).await.unwrap();
+        assert_eq!(wallet.owed_part(), None, "{what}");
+        assert_eq!(wallet.balance().private, whole.balance().private, "{what}");
+        wake(wallet).await;
+        assert_eq!(wallet.counted_only(), 0, "{what}");
+        same(wallet, &whole);
+        assert_eq!(wallet.balance(), whole.balance(), "{what}");
+    }
+    // And it follows the chain from there like any wallet that takes its rewards from the book
+    mine(&client, &[], &dana_rewards.next(), 2 * PAYOUT_EVERY).await;
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+    for wallet in [&mut owing, &mut whole] {
+        wallet.sync(&client).await.unwrap();
+    }
+    wake(&mut owing).await;
+    same(&owing, &whole);
+    assert_eq!(owing.balance(), whole.balance());
+    erin.sync(&client).await.unwrap();
+    let before = erin.balance().private;
+    let amount = carried(&owing, owing.balance().private_spendable / 3);
+    let plan = owing.plan(Source::Private, to_erin.clone(), amount, feerate).unwrap();
+    owing.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    for wallet in [&mut erin, &mut owing, &mut whole] {
+        wallet.sync(&client).await.unwrap();
+    }
+    assert_eq!(erin.balance().private, before + amount);
+    same(&owing, &whole);
+
+    // A phrase typed into an app that cannot know it mined: the wallet shown passes over and
+    // shows the payments at once, the second one behind it takes the rewards from the book,
+    // and what it finds shows in the balance before it is taken over
+    let mut shown = open(&dana_phrase, State::default());
+    let mut behind = shown.beside(shown.state.clone());
+    shown.pass_over_rewards(true);
+    shown.keep_spends(Some(Default::default()));
+    shown.sync(&client).await.unwrap();
+    assert!(!shown.mined());
+    behind.read_rewards_from_book(true);
+    behind.keep_up_with(&shown);
+    behind.sync(&client).await.unwrap();
+    assert!(behind.passed_over() > 0 && behind.mined());
+    assert_eq!(shown.balance().private + shown.found_beside(&behind).unwrap(), whole.balance().private);
+    shown.take_from(behind);
+    shown.pass_over_rewards(false);
+    shown.keep_spends(None);
+    whole.sync(&client).await.unwrap();
+    shown.sync(&client).await.unwrap();
+    same(&shown, &whole);
+    wake(&mut shown).await;
+    assert_eq!(shown.balance(), whole.balance());
+
+    // A phrase that never mined finds nothing in the book, and is where a wallet is that reads every block
+    let mut never = open(&new_phrase(12).unwrap(), State::default());
+    never.read_rewards_from_book(true);
+    never.sync(&client).await.unwrap();
+    assert!(never.passed_over() > 0 && !never.mined());
+    assert_eq!((never.balance().private, never.counted_only()), (0, 0));
+    assert_eq!((never.state.tree.size(), never.state.tree.root()), (whole.state.tree.size(), whole.state.tree.root()));
+    assert!(never.wake_question().is_none());
+
+    client.disconnect().await.unwrap();
+    kaspad.shutdown();
+    let _ = std::fs::remove_file(params_path);
+}
+
+/// The book over several chunks of chain: a chain of BOOK_BLOCKS blocks (default 40,000), each
+/// with a reward to an address of its own, one in forty Dana's, and at the end rewards added
+/// up. A wallet that reads every block against one that takes the chain at once and its
+/// rewards from the book after, and one that takes a later stretch with its rewards. Slow
+/// (the chain is mined first), so run by name:
+/// `cargo test --release -p kaspa-testing-integration book_over_many_chunks -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "mines a long chain first, run by name"]
+async fn book_over_many_chunks() {
+    kaspa_core::log::try_init_logger("WARN");
+    let blocks: u64 = std::env::var("BOOK_BLOCKS").ok().and_then(|blocks| blocks.parse().ok()).unwrap_or(40_000);
+    const PAYOUT_EVERY: u64 = 600;
+    let added_up_from = blocks - 3_000;
+    let params_path = std::env::temp_dir().join(format!("dahba-book-chunks-{}.json", std::process::id()));
+    let params = serde_json::json!({
+        "public_rewards": false,
+        "pooled_rewards_activation": kaspa_consensus_core::config::params::ForkActivation::new(added_up_from),
+        "reward_payout_interval": PAYOUT_EVERY,
+    });
+    std::fs::write(&params_path, params.to_string()).unwrap();
+    let args = Args { override_params_file: Some(params_path.to_string_lossy().to_string()), ..args() };
+    let mut kaspad = Daemon::new_random_with_args(args, 10);
+    let client = kaspad.start().await;
+    let open = |phrase: &str, state: State| Wallet::new_without_tokens(phrase, NetworkType::Simnet, state).unwrap();
+    let (dana_phrase, erin_phrase) = (new_phrase(12).unwrap(), new_phrase(12).unwrap());
+    let mut whole = open(&dana_phrase, State::default());
+    let mut erin = open(&erin_phrase, State::default());
+    let nobody = open(&new_phrase(12).unwrap(), State::default());
+    let (dana_rewards, blank) = (whole.reward_addresses(), nobody.reward_addresses());
+    let began = Instant::now();
+    let at = || format!("{:7.1}s", began.elapsed().as_secs_f64());
+
+    // Addresses made ahead, on all cores: making one is most of what a block costs here
+    let mut mined = 0u64;
+    let mut later: Option<State> = None;
+    while mined < blocks {
+        let batch = 4_000.min(blocks - mined);
+        let (dana, others) = (dana_rewards.many(batch as usize / 40), blank.many(batch as usize));
+        for (number, address) in others.iter().enumerate() {
+            // Dana's come in runs and alone: some buckets of a chunk's list hold several, most none
+            let own = (number % 40 == 7 || (number / 100) % 9 == 4 && number % 100 < 3).then(|| dana.get(number / 40)).flatten();
+            mine(&client, &[], own.unwrap_or(address), 1).await;
+        }
+        mined += batch;
+        println!("{} {mined} blocks", at());
+        // A wallet that was open at two thirds of the chain, and comes back at its end
+        if later.is_none() && mined >= blocks * 2 / 3 {
+            let mut early = open(&dana_phrase, State::default());
+            early.sync(&client).await.unwrap();
+            later = Some(early.state.clone());
+        }
+    }
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+    whole.sync(&client).await.unwrap();
+    println!("{} every block read: {} notes, private {}", at(), whole.state.notes.len(), format_amount(whole.balance().private));
+    // She pays Erin: coins of the stretch spent within it
+    let feerate = client.get_fee_estimate().await.unwrap().priority_bucket.feerate;
+    let to_erin = whole.parse_destination(&erin.private_address()).unwrap();
+    for _ in 0..3 {
+        let amount = whole.balance().private_spendable / 50;
+        let plan = whole.plan(Source::Private, to_erin.clone(), amount, feerate).unwrap();
+        whole.send(&client, &plan).await.unwrap();
+        mine_privately(&client, &blank, 3).await;
+        whole.sync(&client).await.unwrap();
+    }
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+    whole.sync(&client).await.unwrap();
+    erin.sync(&client).await.unwrap();
+    assert!(erin.balance().private > 0);
+
+    let held = |wallet: &Wallet| -> HashSet<[u8; 32]> { wallet.state.notes.keys().chain(wallet.state.dormant.nullifiers()).copied().collect() };
+    let lines = |wallet: &Wallet| {
+        let mut lines: Vec<_> = wallet.state.activity.iter().map(|line| (line.daa_score, line.transaction_id, line.time, line.private)).collect();
+        lines.sort_unstable();
+        lines
+    };
+    let same = |one: &Wallet, other: &Wallet| {
+        assert_eq!(one.state.cursor, other.state.cursor);
+        assert_eq!((one.balance().private, one.balance().public), (other.balance().private, other.balance().public));
+        assert_eq!((one.state.tree.size(), one.state.tree.root()), (other.state.tree.size(), other.state.tree.root()));
+        assert_eq!(held(one), held(other));
+        assert_eq!(lines(one), lines(other));
+        assert_eq!(*one.state.payments, *other.state.payments);
+    };
+
+    // The whole chain at once, the rewards after, newest first
+    let read = Instant::now();
+    let mut owing = open(&dana_phrase, State::default());
+    owing.read_rewards_from_book(true);
+    owing.owe_rewards_from(1);
+    while owing.sync_step(&client).await.unwrap().1 {}
+    println!("{} payments in {:.2}s; owes {:?}", at(), read.elapsed().as_secs_f64(), owing.owed_part());
+    assert_eq!(owing.state.cursor, whole.state.cursor);
+    // The node reads the chain into its book when it is first asked: the wallet has its
+    // payments meanwhile, and until the book is there it is told so
+    let asked = Instant::now();
+    let question = owing.fill_question().expect("it owes itself the rewards");
+    // A node that is still reading the chain into its book says so, which is not the "no" of a
+    // node without one: the wallet asks again and does not take the long way
+    let says = Wallet::book_says(&client, SIMNET_PARAMS.genesis.hash).await;
+    assert_ne!(says, dahba_wallet::BookSays::No, "a node with a book says that it has one");
+    println!("{} the book at the first question: {says:?}, {}", at(), if Wallet::fill_ask(&client, &question).await.is_nothing() { "nothing given yet" } else { "given" });
+    wait_for(50, 2400, || async { Wallet::book_answers(&client, SIMNET_PARAMS.genesis.hash).await }, "the node has no book of rewards").await;
+    println!("{} the node made its book in {:.2}s", at(), asked.elapsed().as_secs_f64());
+    let read = Instant::now();
+    let (mut slices, mut parts) = (0, Vec::new());
+    while let Some(question) = owing.fill_question() {
+        let answer = Wallet::fill_ask(&client, &question).await;
+        assert!(!answer.is_nothing(), "the node gave nothing of its book");
+        owing.fill_apply(answer);
+        slices += 1;
+        parts.extend(owing.owed_part());
+        assert!(slices < 100_000, "the book is never read to its end");
+    }
+    println!("{} the book in {slices} slices, {:.2}s: {} counted; parts {:?}", at(), read.elapsed().as_secs_f64(), owing.counted_only(), parts.iter().step_by(parts.len() / 12 + 1).collect::<Vec<_>>());
+    assert!(parts.windows(2).all(|pair| pair[0] <= pair[1]), "the part read goes back: {parts:?}");
+    assert_eq!(owing.balance().private, whole.balance().private);
+    let woke = Instant::now();
+    let mut woken = 0;
+    while let Some(question) = owing.wake_question() {
+        let answer = Wallet::wake_ask(&client, &question).await.expect("the node gives what wakes them");
+        let now = owing.wake_apply(answer);
+        assert!(now > 0, "nothing woken of {} counted", owing.counted_only());
+        woken += now;
+    }
+    println!("{} {woken} woken in {:.2}s", at(), woke.elapsed().as_secs_f64());
+    same(&owing, &whole);
+    assert_eq!(owing.balance(), whole.balance());
+
+    // Away since two thirds of the chain: the rest with its rewards at once
+    let mut back = open(&dana_phrase, later.expect("kept at two thirds"));
+    back.read_rewards_from_book(true);
+    back.owe_rewards_from(u64::MAX);
+    let read = Instant::now();
+    back.sync(&client).await.unwrap();
+    println!("{} back after a third of the chain in {:.2}s: {} leaves passed over", at(), read.elapsed().as_secs_f64(), back.passed_over());
+    assert!(back.passed_over() > 0 && back.owed_part().is_none());
+    assert_eq!(back.balance().private, whole.balance().private);
+    while let Some(question) = back.wake_question() {
+        let answer = Wallet::wake_ask(&client, &question).await.expect("the node gives what wakes them");
+        assert!(back.wake_apply(answer) > 0);
+    }
+    same(&back, &whole);
+    assert_eq!(back.balance(), whole.balance());
+
+    // Both pay with coins they woke
+    for wallet in [&mut owing, &mut back] {
+        // The other one of the same phrase may have paid meanwhile
+        wallet.sync(&client).await.unwrap();
+        erin.sync(&client).await.unwrap();
+        let before = erin.balance().private;
+        let amount = wallet.balance().private_spendable / 100;
+        let plan = wallet.plan(Source::Private, to_erin.clone(), amount, feerate).unwrap();
+        wallet.send(&client, &plan).await.unwrap();
+        mine_privately(&client, &blank, 3).await;
+        erin.sync(&client).await.unwrap();
+        assert_eq!(erin.balance().private, before + amount);
+    }
+    client.disconnect().await.unwrap();
+    kaspad.shutdown();
+    let _ = std::fs::remove_file(params_path);
+}
+
+/// Times a phrase typed in anew against a running node that has the book of block rewards. A
+/// measurement, not a test:
+/// `DAHBA_NODE=grpc://127.0.0.1:26110 DAHBA_PHRASE=... cargo test --release -p kaspa-testing-integration book_on_a_running_node -- --ignored --nocapture`
+/// The phrase is read from the environment and never printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement, run by name against a running node"]
+async fn book_on_a_running_node() {
+    let (Ok(node), Ok(phrase)) = (std::env::var("DAHBA_NODE"), std::env::var("DAHBA_PHRASE")) else { panic!("DAHBA_NODE and DAHBA_PHRASE") };
+    // The wallet port of a node (ws:// or wss://, what a browser wallet connects to), or its gRPC port
+    if node.starts_with("ws") {
+        use kaspa_wrpc_client::{
+            KaspaRpcClient, WrpcEncoding,
+            client::{ConnectOptions, ConnectStrategy},
+        };
+        let network = kaspa_consensus_core::network::NetworkId::new(NetworkType::Mainnet);
+        let client = KaspaRpcClient::new(WrpcEncoding::Borsh, Some(node.as_str()), None, Some(network), None).unwrap();
+        let options = ConnectOptions { block_async_connect: true, strategy: ConnectStrategy::Fallback, ..Default::default() };
+        client.connect(Some(options)).await.unwrap();
+        time_a_phrase(&client, &phrase).await;
+        let _ = client.disconnect().await;
+        return;
+    }
+    let client = GrpcClient::connect_with_args(
+        kaspa_rpc_core::notify::mode::NotificationMode::Direct,
+        node,
+        None,
+        false,
+        None,
+        false,
+        Some(500_000),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    time_a_phrase(&client, &phrase).await;
+}
+
+/// What `book_on_a_running_node` times, against any node a wallet can ask
+async fn time_a_phrase(client: &impl RpcApi, phrase: &str) {
+    let node = client.get_server_info().await.unwrap();
+    println!("the node: API {}.{}, synced {}", node.rpc_api_version, node.rpc_api_revision, node.is_synced);
+    let began = Instant::now();
+    let at = || format!("{:7.1}s", began.elapsed().as_secs_f64());
+    let mut wallet = Wallet::new_without_tokens(phrase, NetworkType::Mainnet, State::default()).unwrap();
+    wallet.read_rewards_from_book(true);
+    // Every step is a question to the node and its answer applied: how long each took, how many
+    // of them moved the wallet up the chain, and how far it was every few seconds
+    let (mut steps, mut still, mut said, mut slowest) = (0, 0, Instant::now(), Duration::ZERO);
+    let mut took = Vec::new();
+    loop {
+        let (was, asked) = (wallet.state.blue_score, Instant::now());
+        let (_, more) = wallet.sync_step(client).await.unwrap();
+        steps += 1;
+        took.push(asked.elapsed());
+        slowest = slowest.max(asked.elapsed());
+        if wallet.state.blue_score == was {
+            still += 1;
+        }
+        if said.elapsed() >= Duration::from_secs(5) {
+            said = Instant::now();
+            println!("{} step {steps}: blue score {}, {} leaves, {} steps stood still, slowest {:.2}s", at(), wallet.state.blue_score, wallet.state.tree.size(), still, slowest.as_secs_f64());
+        }
+        if !more {
+            break;
+        }
+    }
+    took.sort();
+    let middle = took[took.len() / 2].as_secs_f64();
+    println!(
+        "{} payments read in {steps} steps ({still} stood still; a step took {middle:.3}s in the middle, {:.2}s at most): blue score {}, {} leaves, {} notes, owes {:?}",
+        at(),
+        slowest.as_secs_f64(),
+        wallet.state.blue_score,
+        wallet.state.tree.size(),
+        wallet.state.notes.len(),
+        wallet.owed_part()
+    );
+    let (mut slices, mut said, mut nothing) = (0, Instant::now(), 0);
+    while let Some(question) = wallet.fill_question() {
+        let answer = Wallet::fill_ask(client, &question).await;
+        if answer.is_nothing() {
+            nothing += 1;
+            println!("{} the node gave nothing ({:?}); waiting", at(), Wallet::book_says(client, wallet.first_block()).await);
+            // A node that is reading the chain into its book takes minutes; one without a book never answers
+            if nothing >= 900 {
+                println!("{} given up", at());
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        nothing = 0;
+        wallet.fill_apply(answer);
+        slices += 1;
+        if said.elapsed() >= Duration::from_secs(5) || wallet.fill_question().is_none() {
+            said = Instant::now();
+            let owed = wallet.state.owed.as_ref().map(|owed| (owed.read_from, owed.held, owed.addresses, owed.spent.len()));
+            println!("{} slice {slices}: {} counted, {:?} of the book, {owed:?}", at(), wallet.counted_only(), wallet.owed_part());
+        }
+    }
+    println!("{} book read: {} counted coins, {} mined lines, private {}", at(), wallet.counted_only(), wallet.state.activity.len(), format_amount(wallet.balance().private));
+    // The chain went on meanwhile, and the block the wallet stood on may have left it: it reads
+    // on before it asks for the tree around its coins, and again where the node gave nothing
+    let (mut woken, mut failed) = (0, 0);
+    while failed < 5 {
+        let owed_before = wallet.state.owed.as_ref().map(|owed| (owed.read_from, owed.payments.len(), owed.spent.len()));
+        let stood = wallet.state.blue_score;
+        let mut read = 0;
+        loop {
+            let more = wallet.sync_step(client).await.unwrap().1;
+            read += 1;
+            let owed = wallet.state.owed.as_ref().map(|owed| (owed.read_from, owed.payments.len(), owed.spent.len()));
+            if owed != owed_before || !more {
+                let (now, back) = (wallet.state.blue_score, wallet.stepped_back().iter().map(|step| (step.from, step.to)).collect::<Vec<_>>());
+                println!("{} read on, step {read}: blue score {stood} to {now}, owed {owed_before:?} to {owed:?}, stepped back {back:?}", at());
+            }
+            if !more {
+                break;
+            }
+        }
+        let Some(question) = wallet.wake_question() else { break };
+        let now = match Wallet::wake_ask(client, &question).await {
+            Some(answer) => wallet.wake_apply(answer),
+            None => 0,
+        };
+        if now == 0 {
+            failed += 1;
+            println!("{} nothing woken of {} this time", at(), wallet.counted_only());
+            continue;
+        }
+        woken += now;
+    }
+    let balance = wallet.balance();
+    println!("{} woken {woken}: {} notes, {} counted, private {} of which {} can be paid with", at(), wallet.state.notes.len(), wallet.counted_only(), format_amount(balance.private), format_amount(balance.private_spendable));
+    println!("{} the tree is the chain's: {:?}", at(), wallet.tree_is_the_chains_now(client).await);
+    println!("state: {} bytes", bincode::serialize(&wallet.state).map(|bytes| bytes.len()).unwrap_or(0));
+    // What of it is large, and whether a wallet of the phrase can leave it with a node
+    fn size<T: serde::Serialize>(of: &T) -> usize {
+        bincode::serialize(of).map(|bytes| bytes.len()).unwrap_or(0)
+    }
+    let state = &wallet.state;
+    println!(
+        "  of it: utxos {}, notes {} ({}), tree {}, activity {} ({}), keys {}, payments {} ({}), tokens {}, counted {}, owed {}, made {} ({})",
+        size(&state.utxos),
+        size(&state.notes),
+        state.notes.len(),
+        size(&state.tree),
+        size(&state.activity),
+        state.activity.len(),
+        size(&state.hash_based_keys),
+        size(&state.payments),
+        state.payments.len(),
+        size(&state.tokens),
+        size(&state.dormant),
+        size(&state.owed),
+        size(&state.made),
+        state.made.len()
+    );
+    // As a wallet that stays open: it reads on, finds again what a block that left the chain took
+    // from it, and leaves its place once what it found stands deep enough
+    let ready = Instant::now();
+    let mut said = None;
+    loop {
+        while wallet.sync_step(client).await.unwrap().1 {}
+        while let Some(question) = wallet.fill_question() {
+            let answer = Wallet::fill_ask(client, &question).await;
+            if answer.is_nothing() {
+                break;
+            }
+            wallet.fill_apply(answer);
+        }
+        match wallet.place() {
+            Ok(place) => {
+                println!("{} it leaves a place of {} bytes, {:.1}s after its coins were ready", at(), place.sealed.len(), ready.elapsed().as_secs_f64());
+                break;
+            }
+            Err(why) if ready.elapsed() > Duration::from_secs(180) => {
+                println!("{} it leaves no place after three minutes: {why:?}", at());
+                break;
+            }
+            Err(why) => {
+                if said.as_ref() != Some(&why) {
+                    println!("{} no place yet: {why:?}", at());
+                    said = Some(why);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+    let balance = wallet.balance();
+    println!("{} in the end: {} notes, {} counted, owes {:?}, private {}", at(), wallet.state.notes.len(), wallet.counted_only(), wallet.owed_part(), format_amount(balance.private));
+}
+
 /// A wallet that no block reward can be for does not read the blocks that hold rewards and nothing
 /// else. It asks the node for the others, and for what takes its tree past the rest
 /// (`get_wallet_skip`). Held against a wallet of the same phrase that reads every block: the same
@@ -1082,9 +1719,9 @@ async fn wallet_passes_over_blocks_that_hold_nothing_for_it() {
     assert_eq!((shown.balance().private, shown.state.tree.root()), (held, dave.state.tree.root()));
     // What it can pay with is the notes it keeps
     assert!(shown.balance().private_spendable < held && shown.balance().private_spendable > 0);
-    // No place is left by a wallet that only counts some of its coins: a wallet of before would
-    // read on from it without them
-    assert_eq!(shown.place().err(), Some(NoPlace::TooLarge));
+    // It leaves a place like any wallet, with the coins it counts (see
+    // `wallet_takes_its_rewards_from_the_book`): not yet, with nothing put aside that deep
+    assert_eq!(shown.place().err(), Some(NoPlace::NotNow));
 
     // Dave combines and pays again in the other app, out of coins this one only counts, and
     // mines on. Both read on, and hold the same.

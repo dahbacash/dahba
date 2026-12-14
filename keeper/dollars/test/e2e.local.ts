@@ -27,7 +27,10 @@ import { Keys, TREASURY } from "../src/keys.ts";
 const root = path.resolve(import.meta.dirname, "../../..");
 const bin = process.env.DAHBA_BIN ?? path.join(root, "target/release");
 const dir = process.env.E2E_DIR ?? mkdtempSync(path.join(tmpdir(), "dahba-dollars-e2e-"));
-const PORTS = { p2p: 46931, grpc: 46930, borsh: 47930, stratum: 45875, prom: 42434, keeper: 18091, door: 18092, solana: 18899, faucet: 19900, anvil: 18545, hand: 18094 };
+// Two of these run on one computer at once where each has ports of its own: E2E_PORTS=<number>
+// moves every port of this one up by that much
+const MOVED = Number(process.env.E2E_PORTS ?? 0) || 0;
+const PORTS = { p2p: 46931 + MOVED, grpc: 46930 + MOVED, borsh: 47930 + MOVED, stratum: 45875 + MOVED, prom: 42434 + MOVED, keeper: 18091 + MOVED, door: 18092 + MOVED, solana: 18899 + MOVED, faucet: 19900 + MOVED, anvil: 18545 + MOVED, hand: 18094 + MOVED };
 const NODE = `ws://127.0.0.1:${PORTS.borsh}`;
 const DOOR = `http://127.0.0.1:${PORTS.door}`;
 const USDC: Address = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
@@ -78,7 +81,9 @@ log("files in", dir);
 start("node", path.join(bin, "dahbad"), [
   "--devnet", "--utxoindex", "--enable-unsynced-mining", "--nodnsseed", "--disable-upnp", "--yes", "--nologfiles", "--ram-scale=0.3",
   "--appdir", path.join(dir, "node"), `--listen=127.0.0.1:${PORTS.p2p}`, `--rpclisten=127.0.0.1:${PORTS.grpc}`, `--rpclisten-borsh=127.0.0.1:${PORTS.borsh}`,
-]);
+  // The one node signs its blocks as final, with the key every network made for a test has (LOCAL_FIXED_POINT_SECRET):
+  // a payout to another chain waits for a block that is signed so, and no node that does not sign ever says one is
+], { DAHBAD_FIXED_POINT_SECRET: "46".repeat(32) });
 const keeperAddress = await says("dahba-keeper", ["new-phrase", "keeper.phrase"], { KEEPER_NETWORK: "devnet" });
 const keeperEnv = { KEEPER_PHRASE: phraseIn("keeper.phrase"), KEEPER_NETWORK: "devnet", KEEPER_NODE: NODE };
 const holderOf = (file: string) => ({ HOLDER_PHRASE: phraseIn(file), HOLDER_NODE: NODE });
@@ -115,7 +120,7 @@ log("the keeper is", keeperAddress, "and the miner pays it");
 // holds the usual ones, and this one then does not start
 start("solana", "solana-test-validator", [
   "--ledger", path.join(dir, "solana"), "--rpc-port", String(PORTS.solana), "--faucet-port", String(PORTS.faucet),
-  "--bind-address", "127.0.0.1", "--gossip-port", "18910", "--dynamic-port-range", "18911-18940", "--quiet", "--reset",
+  "--bind-address", "127.0.0.1", "--gossip-port", String(18910 + MOVED), "--dynamic-port-range", `${18911 + MOVED}-${18940 + MOVED}`, "--quiet", "--reset",
 ]);
 start("anvil", "anvil", ["--fork-url", process.env.BASE_RPC ?? "https://mainnet.base.org", "--port", String(PORTS.anvil), "--block-time", "1", "--silent"]);
 await says("dahba-keeper", ["new-phrase", "holder.phrase"], { KEEPER_NETWORK: "devnet" });
@@ -224,8 +229,8 @@ log("swapped 5 USDC for coins:", JSON.stringify(trade), "bar:", JSON.stringify(b
 
 // 7. Dollars out on both chains: the token goes back to the keeper with a note
 const [toSolana, toBase] = [Keypair.generate().publicKey.toBase58(), privateKeyToAccount(generatePrivateKey()).address];
-const feeSolana = await ask(`/payout-fee?to=${toSolana}`);
-const feeBase = await ask(`/payout-fee?to=${toBase}`);
+const feeSolana = await ask(`/payout-fee?chain=solana&to=${toSolana}`);
+const feeBase = await ask(`/payout-fee?chain=base&to=${toBase}`);
 assert.deepEqual([feeSolana.chain, feeSolana.fee, feeSolana.note, feeBase.chain, feeBase.fee, feeBase.note], ["solana", "600000", `solana:${toSolana}`, "base", "100000", `base:${toBase}`]);
 const outSolana = await holder("holder.phrase", token, "send", keeperAddress, String(10n * USD), feeSolana.note);
 const outBase = await holder("holder.phrase", token, "send", keeperAddress, String(12n * USD), feeBase.note);

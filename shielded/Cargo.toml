@@ -16,6 +16,13 @@ kaspa-hashes.workspace = true
 nonempty = "0.11"
 # orchard's own default features, less `multicore`, which is added below
 orchard = { version = "0.16", default-features = false, features = ["circuit", "std", "zeroize"] }
+# What orchard makes a note's commitment and nullifier from, in the versions it is on: the
+# nullifiers of many block rewards are made from the same parts, a batch at a time (`mined`)
+blake2b_simd = { version = "1", default-features = false }
+pasta_curves = { version = "0.6", features = ["glv"] }
+poseidon = { package = "halo2_poseidon", version = "0.2" }
+sinsemilla = "0.2"
+zcash_spec = "0.2.1"
 # orchard 0.16 is on rand 0.10; the rest of the workspace is on rand 0.8.
 rand = { version = "0.10", default-features = false, features = ["std", "sys_rng"] }
 thiserror.workspace = true

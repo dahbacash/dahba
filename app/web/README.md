@@ -12,6 +12,13 @@ own: it talks to a Dahba node over a WebSocket (wRPC, Borsh encoding).
   encrypted with the password.
 - `../../wallet/web` is the engine: the wallet of the desktop app (`wallet/dahba`) and the node's
   wRPC client, built as WebAssembly.
+- `tabs.ts` keeps the engine to one tab at a time. Two tabs would be two engines over the same
+  saved wallet, each writing over the other's files. The tab that is looked at runs the wallet:
+  it asks the tab that has it to let go, which finishes the work its screens asked for (a payment
+  being proven, a swap; `READS` in `bridge.ts` names what is no work), saves, stops its engine and says "Dahba is open in another tab" with a "Use here"
+  button. A tab that does not answer has the lock taken from it after two seconds. The worker
+  guards every write a second time (`OWNER` in `files.ts`). The extension has one engine page by
+  design and uses none of this.
 - `web.css` is the phone layout.
 
 ## Build
@@ -30,7 +37,7 @@ Without `web/pkg-threads` the page still works, on one core.
 must be served with (the format Cloudflare Pages and Netlify read):
 
 - A content security policy under which only the site's own files run and the page connects to
-  nothing but its node and the server dollars come in and go out at (`../src/desks.ts`). No third-party script, font or counter is loaded, and none can be.
+  nothing but its node, the server dollars come in and go out at, and Dahba's own server it reports to while "Share diagnostics" is on in Settings (both in `../src/desks.ts`; what is reported and what never is: `../src/diagnostics.ts`). No third-party script, font or counter is loaded, and none can be.
 - Cross-origin isolation (the two `Cross-Origin-…-Policy` headers). With it the browser lets the
   page share memory between workers, and proofs use several cores. Without it, or in a browser
   that refuses (an app's built-in browser on Android, for one), the page runs the one-core engine.
@@ -50,7 +57,22 @@ pnpm web:dev       # http://localhost:1430/web.html?network=devnet&node=ws://127
 pnpm web:preview   # the built page with the real headers, http://localhost:1431/web.html
 DAHBA_BIN=../target/release node web/e2e.mjs [chromium|webkit] [--single]
 DAHBA_BIN=../target/release node web/e2e-network.mjs   # the "Testnet" switch, in a real browser
+node web/habits.mjs                                    # what a browser's user expects of a page
+node e2e/pressable.mjs                                 # nothing lies over a button, on every place and window
+node e2e/estimate.mjs                                  # what the Mining page says a mining earns stays within what the chain pays
 ```
+
+`e2e.mjs` also opens the wallet in a second tab: one engine runs, "Use here" brings it back, a
+payment sent from one tab is finished before the other takes over, and a tab opened behind
+another leaves it alone.
+
+`habits.mjs` is run before the web wallet or the extension goes out, also when only the screens
+changed. The screens were made for the desktop window first, and a desktop window has no Back
+button, no password keeper, no phone keyboard and no offer to translate the page. The test checks
+in real browsers, on the stand-in backend and in under a minute, that text is marked with the
+mouse, that Back and Forward go between the wallet's places and close a window, that a refresh
+keeps the place, that the boxes tell a browser what they hold, that a short or zoomed window cuts
+nothing off. A new box to type into, link, place, window or thing to press gets its check there.
 
 `e2e.mjs` is the whole thing on a throwaway dev network: it starts a node and a miner, builds and
 serves the page, and drives real browsers through making a wallet, mining to it, the four kinds

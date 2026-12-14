@@ -13,7 +13,8 @@ use kaspa_consensus_core::{
 };
 use kaspa_hashes::Hash;
 use orchard::{
-    builder::{BuildError, UnauthorizedBundle},
+    Bundle, Proof,
+    builder::{BuildError, InProgress, Unauthorized, UnauthorizedBundle},
     circuit::ProvingKey,
     keys::SpendAuthorizingKey,
 };
@@ -99,16 +100,55 @@ pub fn seal_transaction(
     Ok(())
 }
 
+/// A bundle whose proof is made and whose signatures are still to come. The proof says nothing of
+/// the transaction it goes into, the signatures do: so a bundle can be proven before the rest of
+/// its transaction is known.
+pub type ProvenBundle = Bundle<InProgress<Proof, Unauthorized>, i64>;
+
+/// Proves a bundle: the slow part of sealing it.
+pub fn prove_bundle(bundle: UnauthorizedBundle<i64>, proving_key: &ProvingKey) -> Result<ProvenBundle, BuildError> {
+    bundle.create_proof(proving_key, rng())
+}
+
+/// A bundle on its way into a transaction: as it was built, or proven already ([`prove_bundle`])
+pub enum BundleToSeal {
+    Built(UnauthorizedBundle<i64>),
+    Proven(ProvenBundle),
+}
+
+impl From<UnauthorizedBundle<i64>> for BundleToSeal {
+    fn from(bundle: UnauthorizedBundle<i64>) -> Self {
+        Self::Built(bundle)
+    }
+}
+
+impl BundleToSeal {
+    fn encode_unauthorized(&self) -> Vec<u8> {
+        match self {
+            Self::Built(bundle) => encode_unauthorized(bundle),
+            Self::Proven(bundle) => encode_unauthorized(bundle),
+        }
+    }
+
+    fn proven(self, proving_key: &ProvingKey) -> Result<ProvenBundle, BuildError> {
+        match self {
+            Self::Built(bundle) => prove_bundle(bundle, proving_key),
+            Self::Proven(bundle) => Ok(bundle),
+        }
+    }
+}
+
 /// One bundle of a transaction that carries a list: the pool it is for (zeroes for the coin's own, a
 /// token's covenant id for that token's), and the keys that sign its spends.
 pub struct PoolBundleToSeal<'a> {
     pub pool: Hash,
-    pub bundle: UnauthorizedBundle<i64>,
+    pub bundle: BundleToSeal,
     pub spend_keys: &'a [SpendAuthorizingKey],
 }
 
 /// [`seal_transaction`] for a transaction that carries a list of bundles, each for a pool of its own.
-/// Puts them in the order the layout asks for; no pool may come twice.
+/// Puts them in the order the layout asks for; no pool may come twice. A bundle that comes proven
+/// already is only signed.
 pub fn seal_pools_transaction(
     tx: &mut Transaction,
     mut bundles: Vec<PoolBundleToSeal>,
@@ -125,11 +165,11 @@ pub fn seal_pools_transaction(
         payload
     };
     tx.subnetwork_id = SUBNETWORK_ID_SHIELDED_POOLS;
-    tx.payload = payload(bundles.iter().map(|bundle| encode_unauthorized(&bundle.bundle)).collect());
+    tx.payload = payload(bundles.iter().map(|bundle| bundle.bundle.encode_unauthorized()).collect());
     let sighash = shielded_sighash(tx, &pool_bundles(tx).expect("just encoded, each pool once")).as_bytes();
     let mut encoded = Vec::with_capacity(bundles.len());
     for bundle in bundles {
-        let proven = bundle.bundle.create_proof(proving_key, rng())?;
+        let proven = bundle.bundle.proven(proving_key)?;
         encoded.push(encode(&proven.apply_signatures(rng(), sighash, bundle.spend_keys)?));
     }
     tx.payload = payload(encoded);

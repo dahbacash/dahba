@@ -271,6 +271,8 @@ impl RpcCoreService {
     fn keep_wallet_tree(&self) {
         /// How often a tree that is level is brought up to the blocks that came since
         const LOOKS_EVERY: Duration = Duration::from_secs(1);
+        /// How long it rests between two steps of bringing a tree up that is behind
+        const RESTS_FOR: Duration = Duration::from_millis(50);
         let (manager, shutdown) = (self.consensus_manager.clone(), self.shutdown.listener.clone());
         tokio::spawn(async move {
             // Since when the tree is behind, where it is
@@ -291,6 +293,10 @@ impl RpcCoreService {
                         if shutdown.is_triggered() {
                             return;
                         }
+                        // A breath between two steps: the questions of wallets get the index,
+                        // and the node's own work its share of the processors, while the
+                        // rewards of a whole chain are read (minutes, once)
+                        tokio::time::sleep(RESTS_FOR).await;
                         continue;
                     }
                     Ok(Some(true)) => {
@@ -644,6 +650,11 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
         // A node that is itself still fetching the chain has no chain to tell of yet
         if session.async_is_consensus_in_transitional_ibd_state().await {
             return Err(RpcError::ConsensusInTransitionalIbdState);
+        }
+        // A question of the book of block rewards, which is kept beside the tree
+        if !request.book.is_empty() {
+            let skip = session.async_get_wallet_book(request.book).await?;
+            return Ok(GetWalletSkipResponse { removed: false, skip });
         }
         // A tree that is behind is told so (`STILL_BEING_MADE`); the node brings it up meanwhile
         // (`keep_wallet_tree`), the first of all from the question that begins it

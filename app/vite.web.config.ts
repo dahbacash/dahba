@@ -3,7 +3,7 @@ import react from "@vitejs/plugin-react";
 import { copyFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { version } from "./package.json";
-import { DESKS } from "./src/desks";
+import { DESKS, DIAGNOSTICS } from "./src/desks";
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
@@ -16,8 +16,8 @@ export function headers(nodes: string[], desks: string[] = Object.values(DESKS))
   const nodeOrigins = nodes.filter(Boolean).map((node) => new URL(node).origin.replace(/^http/, "ws"));
   return {
     // Only this site's own files run or load, and the page talks to nothing but its node (and
-    // the test network's, where the page was built with one) and the desk dollars come in and go
-    // out at.
+    // the test network's, where the page was built with one), the desk dollars come in and go
+    // out at, and the place it reports to while "Share diagnostics" is on.
     // 'wasm-unsafe-eval' is what lets a page run WebAssembly at all; it allows no other code.
     "Content-Security-Policy": [
       "default-src 'none'",
@@ -26,7 +26,7 @@ export function headers(nodes: string[], desks: string[] = Object.values(DESKS))
       "style-src 'self'",
       "img-src 'self' data:",
       "font-src 'self'",
-      ["connect-src 'self'", ...nodeOrigins, ...desks].join(" "),
+      ["connect-src 'self'", ...nodeOrigins, ...desks, DIAGNOSTICS].join(" "),
       "manifest-src 'self'",
       "base-uri 'none'",
       "form-action 'none'",

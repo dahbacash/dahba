@@ -63,6 +63,11 @@ pub enum DatabaseStorePrefixes {
     WalletTreeNumbers = 46,
     WalletTreeHolding = 47,
     WalletTreeTip = 48,
+    /// The block rewards of each chain block, beside the tree (`wallet_book`)
+    WalletTreeRewards = 49,
+    WalletTreeRewardsTip = 51,
+    /// What a wallet is told of each whole chunk of those rewards, made once
+    WalletTreeRewardChunks = 52,
 
     // ---- Retention Period Root ----
     RetentionPeriodRoot = 50,

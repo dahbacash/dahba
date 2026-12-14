@@ -710,6 +710,11 @@ payments: public to public, public to private, private to private, private to
 public. What is on disk is encrypted with the password (Argon2id,
 XChaCha20-Poly1305).
 
+The apps make a wallet with 12 words and restore from 12 words only (`SEED_WORDS` in
+`app/src/api.ts`): one length, so the words on the setup screen are the wallet's words. Going back
+from that screen and coming again shows the same words. The engine itself still reads 24, which a
+wallet made before this keeps opening with.
+
 - **New seed phrases** take their random bytes straight from the operating
   system's generator (`OsRng`), with no generator of our own in between and no
   weaker source to fall back on: if the system cannot give them, no phrase is
@@ -890,7 +895,8 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   template). A block built before that would stand on an old piece of the
   chain, and a fresh node's own first blocks are refused outright (the launch
   list). Only a copy that is given one node to stay with (`peer.txt`)
-  mines on whatever it has.
+  mines on whatever it has, unless the network's
+  always-on node says the chain goes more than a hundred blocks further.
 - **Mining does not wait for the chain.** Fetching the chain takes a new
   machine minutes, and more with every day the chain grows (measured on the
   first day: half an hour for 215,000 blocks through Tor). Until its own node
@@ -908,9 +914,18 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   node as before and tries the server again every five seconds; the line
   under the button reads "Looking for the network", then "Catching up with
   the network". Either way the line says how far the fetching is and about
-  how long it still takes (`Fetching::measure`: headers are a seventh of the
-  way, the speed is the one of the last half minute). The moment its own node
-  has the chain the app mines on that and closes the connection to the server.
+  how long it still takes (`Fetching::measure`: headers are a third of the
+  way, the speed is the one of the last half minute). The figure is the part
+  of what was missing when the fetching began, not of the whole chain: against
+  the whole chain a node that was away for some hours reads 99% from the first
+  second to the last. How long the chain
+  is comes from the network's node; where that cannot be asked, from the age
+  of the node's own newest block at ten blocks a second; the headers the node
+  holds are never the measure, since it is given them a stretch at a time. The
+  moment its own node has the chain the app mines on that and closes the
+  connection to the server. A copy that is given one node to stay with
+  (`peer.txt`) mines through the network's node in the same way while a longer
+  chain comes in over its one line.
 - **The wallet does not wait for the chain either.** A node that was away has
   to fetch what it missed before it is with the network again: a computer that
   slept an hour, an app that was closed for a day, a first start (hours by now
@@ -933,8 +948,9 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   address of the computer: from which block a wallet reads, the wallet's
   public addresses (their funds are asked for by address), and the payments
   it sends. Which private payments are the wallet's it cannot tell: the
-  wallet tries its keys on every one itself. A copy that is given one
-  node to stay with (`peer.txt`) has no such node to ask and reads its own.
+  wallet tries its keys on every one itself. A copy that is given one node
+  to stay with (`peer.txt`) does the same; its connection to the network's
+  node is a direct one, as its one line is.
   Test: `a_wallet_reads_through_the_network_while_its_node_fetches`.
 - **A miner that hears of the others' blocks too late does not go on alone.** Every
   app is connected to the others through the same few nodes that can be
@@ -960,7 +976,9 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   stopped taking in the others' blocks. If the node cannot be reached or is
   behind itself, there is nothing to go by and the app's own node is trusted,
   so a network without that node still mines.
-  A copy that is given one node to stay with (`peer.txt`) asks nobody.
+  A copy that is given one node to stay with (`peer.txt`) asks too, and is
+  held to the hundred blocks; whether its blocks are in the chain does not
+  decide where it mines.
 - **An app whose node stays out of step goes on mining through the network's
   node, and does not start itself again.** While the network's node serves the
   mining and the app's own node has neither had the chain nor fetched it for
@@ -1033,6 +1051,36 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   `powercfg /requests` shows), macOS through `caffeinate` tied to the app. The
   screen may still turn off. A machine that fell asleep dropped off the
   network and found nothing until somebody woke it.
+- **The app runs at its full speed while nobody looks at its window**
+  (`full_speed_unseen`, from its start to its end, mining or not). Both
+  systems run a program slower once its window is out of sight, and the node
+  works the whole time. On a Mac that slowing (App Nap) is most of a long
+  catching up: 515 headers and 330 blocks a second with the window out of
+  sight, where the same machine takes in what the network's node gives, about
+  1,250 headers and 950 blocks a second, with the window in front. Hidden and fetching from
+  a node on the same computer it took in about 1,200 headers a second as the
+  system left it and about 5,000 once told. The Mac is told through an
+  activity of `NSProcessInfo` that still lets the computer sleep when it is
+  left alone; Windows is told that the program decides on its own speed
+  (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`), which a mining had asked for
+  before and now the whole app does. The Windows part is not measured.
+- **The note commitments of block rewards are worked out ahead**
+  (`work_out_rewards_ahead`, `RewardsAhead`). A commitment takes most of a
+  millisecond, and the blocks of a chain are accepted one after another on a
+  single thread, which is what bounds a node that catches up: the network's
+  node hands over 990 blocks in under two tenths of a second, and the node
+  that fetches needs most of a second to accept them. Four tenths of that
+  thread's time went into the commitments while most cores stood idle. They
+  follow from the coinbase transaction alone, so they are worked out on the
+  block pool as soon as the body of its block is valid, and the block that
+  accepts it finds them: 1,630 blocks a second where there were 1,024, over
+  85,000 blocks of the main network on a twelve-core Mac. The record holds
+  8,192 transactions at most, belongs to the process and is no part of any
+  state; what is not in it is worked out on the spot. Tried and left out,
+  since they changed nothing there: a larger share of memory (`ram_scale`
+  1.0), a read cache of 128 MB and of 512 MB for the database, and working
+  out two or three commitments of one transaction side by side (most pay
+  one).
 - A node asks a peer for the blocks of the chain 990 at a time
   (`BODIES_BATCH_SIZE`), not 99 as Kaspa does: through Tor every question
   costs most of a second, and 99 blocks a question capped a newcomer at about
@@ -1059,6 +1107,40 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
   a minute, then after twice as long each time, up to ten minutes: one timing
   is 400 ms, and a card that is busy in that moment (a computer that just
   started) must not leave the app on its processor until it is closed.
+- **What a mining earns.** The Mining page says what a mining can expect a
+  minute, an hour and a day, in coins and in dollars. The figure is measured
+  from the chain and from nothing else (`app/src-tauri/src/earning.rs`),
+  because three times it was far off when it was worked out from something
+  beside the chain: from hashes a second (where a block takes a moment to
+  find, every miner's hashes come to about the network's), from the wallet's
+  newest reward as "what a block pays" (once rewards were added up and paid
+  out every 6,000 blocks, that is a payout of thousands of blocks), and from
+  blocks the chain later left aside.
+  - What a block pays is read off the block the app works on: the node
+    writes it into every block it gives a miner, by the rules in force for
+    that block (`block_pays`). No table of rewards and no wallet row is
+    asked, so a change of the rules cannot leave a stale figure behind.
+  - Which of the app's blocks are paid is asked of the chain ten seconds
+    after each (`Blocks`, the node's `get_current_block_color`): a block that
+    stood too far aside is in the chain and pays nothing. The part that is
+    paid is taken over the last five minutes and written to the log once a
+    minute.
+  - The blocks a second a mining finds are counted over the last minute; a
+    mining that finds a block now and then goes by its part of the network's
+    hashes instead (`finds`). Coins a second are those blocks, the part that
+    is paid, and what a block pays (`expects`), never more than ten blocks a
+    second at that pay: no mining is told to earn more than all miners
+    together.
+  - The app tells the screens these figures once a second (`mining-stats`:
+    `reward`, `kept`, `finds`, `earns`) and the screens show them. Only for a
+    program that does not tell them (0.2.57 and older) do the screens work
+    an estimate out, from the blocks found and the reward of the rules in
+    force, which then stands in the screens.
+  - What holds it: `what_the_page_is_told_a_mining_earns_is_what_the_wallet_is_paid`
+    mines on a real node and compares the figures with the coins the wallet
+    holds afterwards, to the smallest unit; `node app/e2e/estimate.mjs`
+    checks the screens' part on the stand-in and runs before every release
+    and every screens pack.
 - While blocks arrive the wallet reads thirty blocks (three seconds) behind
   the newest one (`Wallet::stay_behind`). With many miners the newest blocks
   of the chain change places all the time, and a wallet that has read a block
@@ -1216,6 +1298,46 @@ a minute for the built-in screens; opened again, the app is not offered the
 dropped pack. The unit tests beside the code refuse a changed pack, a pack
 for another version and a pack signed with another key.
 
+## What the apps report
+
+Random people run the apps on machines nobody here has seen, and a problem one
+of them meets can only be fixed if it can be looked up. So every app (Mac,
+Windows, the wallet in a browser, the extension) has a switch in Settings,
+"Share diagnostics", on until it is switched off. While it is on the app posts
+short reports to one server of Dahba's own (`app/src/diagnostics.ts`; the
+address is in `app/src/desks.ts`, and each build's policy names it as the one
+more place its pages may talk to).
+
+- **What is told.** That the app was opened (once a day), its version, the
+  system, the language, the time zone and the network. Each thing done for the
+  person as one row: a payment, a move, a swap, a combining, a wallet made or
+  restored, an update, a switch of network, how long reading the chain took;
+  whether it went through, how long it took, and what the app said when it
+  failed. Every command that fails, the same failure at most once in ten
+  minutes with a count. Errors of the page itself. Mining as a start, a stop
+  and one line a day while it runs, never a row per block. On a computer, the
+  end of the node's log of warnings goes with a failure.
+- **What is never told.** The seed phrase, a password, a key, a balance. The
+  amount and the receiver of a payment that touches the private balance: such
+  a payment is told as made or failed, with its transaction, and no more, and
+  the figures in what the wallet said about it are taken out. A payment between
+  public addresses is on the chain for anyone, and is told as it is there.
+  Addresses and internet addresses inside error words and log lines are
+  replaced before anything is sent.
+- **Who it is.** There are no accounts. Each install makes a random code of
+  ten letters the first time it reports, the support code Settings show, and
+  reports under it. Somebody who asks for help reads the code out.
+- **The server** keeps the country and the provider's name of the connection a
+  report came on, and not its address: only the address scrambled with a key
+  that is written down nowhere, to tell several installs on one connection.
+  Reports are deleted after 90 days; the counts of a day are kept.
+- **Nothing depends on it.** A report waits a few seconds for others, is sent
+  once, and is dropped if it cannot be. Switched off, nothing is sent and
+  nothing is kept to be sent later. The screens run for development or driven
+  by a test report nowhere.
+- **Tested** by `app/web/diagnostics.mjs`, which runs the screens in a browser
+  against a server of its own and reads every word that was sent.
+
 ## Wallet in a browser
 
 The same wallet as a web page, for a phone or a computer (`app/web`,
@@ -1230,7 +1352,8 @@ of its own and no mining: it talks to a Dahba node over a WebSocket.
   stand on the bottom edge.
 - **Where the keys are.** The engine runs in a worker of the page. The seed
   phrase and the keys never leave it; the page gets what the screens show.
-  Nothing is sent anywhere but transactions to the node.
+  Nothing is sent anywhere but transactions to the node, and what "Share
+  diagnostics" reports while it is on (see "What the apps report").
 - **Randomness.** A new seed phrase is made from the browser's
   `crypto.getRandomValues` and nothing else (the same `new_phrase` as the
   desktop app, through `getrandom`). There is no fallback: where the browser
@@ -1243,8 +1366,9 @@ of its own and no mining: it talks to a Dahba node over a WebSocket.
   read by anyone who gets at the browser's files. Reloading the page locks the
   wallet.
 - **The page's policy.** It is served with a content security policy under
-  which only its own files run, and it connects to nothing but its node; no
-  third-party script, font or counter. The node and the network are fixed when
+  which only its own files run, and it connects to nothing but its node, the
+  desk dollars come in and go out at, and the place it reports to while "Share
+  diagnostics" is on; no third-party script, font or counter. The node and the network are fixed when
   the page is built, so a link cannot point a wallet at another node.
 - **Proofs.** With cross-origin isolation (two headers the host sends) the
   browser lets the page share memory between workers, and proofs are made on
@@ -1277,6 +1401,30 @@ browser profile with the same balance.
   background combining is being proven waits for it: 18 to 21 seconds instead
   of 3 in these runs. Combining holds off for a minute after a payment was
   priced or sent.
+- What a private payment waits for is its proof, and most of that is made
+  before the press. The key proofs are made with is built when a form that can
+  pay privately opens, on the other workers (about five seconds on eight,
+  once for as long as the page is open). The payment is proven once its form
+  has stood unchanged for 0.7 seconds (`prove_ahead`, `token_prove_ahead`).
+  And of the two proofs a token's private payment carries, one for the token
+  and one for the coins that pay its fee, the second is made when the form
+  opens (`token_coins_ahead`): it is the same whomever the payment is to and
+  whatever it is of, so it is proven on the smallest payment there is, and the
+  payment has one proof left once it is typed. Measured on the released page
+  with the computer busy: one proof took 4.4 s on eight workers, 7.3 s on
+  three and 13.2 s on one; a payment pressed fifteen seconds after it was
+  typed left 0.1 s after the press. A private payment of dollars that is one
+  transaction, in the whole-way test with a miner on the same computer: 10.1 s
+  pressed the moment a page was loaded, 6.6 s pressed the moment it was priced
+  with the key built, 0.5 s pressed ten seconds after it was priced.
+- No proof is started on the workers while the key is being built there
+  (`key`): a worker that builds the key takes other work while it waits for
+  its parts, and a proof it took would wait for the key that same worker is
+  in the middle of building, for good. Every proof waits for the building to
+  end first; a public payment has no proof and does not wait.
+- A browser may tell a page fewer cores than the processor has (Brave tells a
+  number between two and the true one). The engine starts four workers at
+  least, and eight at most.
 - A day of chain is 864,000 blocks. The reading times are from a chain of
   60,000 blocks (20,000 for one core) with one reward each and nothing else,
   made on a local test network without proof of work; blocks with payments in
@@ -2060,10 +2208,10 @@ seconds.
   (see "Finding the network"). It is one name under one team's hands. Names run
   by others, and seed servers that hand out the addresses of nodes they have
   seen, come when there are nodes that take connections.
-- **Graphics-card miner on a PC.** The miner runs on a Mac's graphics chip. It
-  has not been built or run on Windows or Linux, nor on an NVIDIA or AMD card,
-  so its speed there is not known. No CUDA version (OpenCL runs on NVIDIA cards
-  too). The node and the bridge have not been built on Windows either.
+- **Graphics-card speeds.** The miner and the bridge are built for Windows x64
+  and Linux x64 (the miner kit, `docs/mining.md`), and the miner runs on a
+  Mac's graphics chip. Hash rates of NVIDIA and AMD cards are not measured
+  yet. No CUDA version (OpenCL runs on NVIDIA cards too).
 - **More of Tor.** A measurement of a whole network of nodes over Tor, and
   onion names in the code for a node to start from when no open node answers.
 - **Combining for large miners.** The app's background combining keeps up
@@ -2139,6 +2287,27 @@ seconds.
   this themselves, in the browser or the app's own storage (`app/src/onway.ts`),
   so it is the same in every app; the wallet engine is not asked. One that no
   block took in a day is dropped from the list.
+- **A payment that is being made.** Send and Move do not hold their window while
+  the payment is made (a private one is seconds of proving in a browser). At the
+  press the window turns into its end screen, says "Sending" or "Moving" with
+  the ring turning, and can be closed; then "On its way", then "Sent", and from
+  one to the next only the ring, the word and the id change. The transactions
+  carry a row for it from the press ("Sending"), kept in memory alone
+  (`makingNow` in `app/src/onway.ts`). Turned down with the window open, the
+  form is back as it was filled in, with the reason, which stays until the form
+  is changed. Turned down with the window closed, the row says "Not sent" and
+  why. The web wallet makes a payment in the page that was pressed, so that
+  page asks before it is left while one is being made; the extension makes it in
+  its hidden page and the desktop app in its program, where the desktop app does
+  not take newer screens meanwhile. What pays out of the wallet is made one
+  after the other (`inTurn` in `app/src/api.ts`): two made at once could pick
+  the same funds. Added December 13, 2026; before it a private payment of
+  dollars held the Send button for 0.5 to 10 seconds.
+- **A window keeps the shape it opened with.** What the wallet holds of dollars
+  can come a moment after the app opened. Send, Move and Receive opened before
+  that stay without the coin pick until they are opened again: taken on in the
+  open window, its row made Move 66px taller under the hand (found by the
+  Windows window test on December 13, 2026).
 - **Relay right after sync.** In the pruning-sync test, a transaction submitted
   to the node that had just finished syncing reached its own mempool but was not
   passed on to its peer within five seconds. Both nodes accept the transaction

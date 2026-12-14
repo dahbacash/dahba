@@ -1,26 +1,35 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as call } from "@tauri-apps/api/core";
+import { watched } from "./diagnostics";
+
+/** Every command goes through here, so that what was done and what failed can be told (see `diagnostics.ts`) */
+const invoke = watched(call);
 
 /** `has_password`: whether opening the wallet takes a password. One without a password opens by itself. */
 /** `replaces`: whether a wallet can be put in the place of the one that is here. A program before 0.2.25 does not say. */
 export type Status = { has_wallet: boolean; unlocked: boolean; has_password: boolean; replaces?: boolean };
 
-/** How many words a new seed phrase can have */
-export const WORD_COUNTS = [12, 24] as const;
-export type WordCount = (typeof WORD_COUNTS)[number];
+/** How many words a seed phrase has: the one length a wallet is made with and restored from */
+export const SEED_WORDS = 12;
 
 /** The kinds of line the wallet's history has, by the names the list is asked for by */
-export const KINDS = ["sent", "sent_privately", "received", "received_privately", "moved_to_private", "moved_to_public", "mined", "combined"] as const;
+export const KINDS = ["sent", "sent_privately", "received", "received_privately", "moved_to_private", "moved_to_public", "mined", "combined", "swapped"] as const;
 export type Kind = (typeof KINDS)[number];
 
-/** `kind` is what happened in the words shown, `type` the name of that kind (one of `KINDS`, or one of a later version) */
+/**
+ * `kind` is what happened in the words shown, `type` the name of that kind (one of `KINDS`, or one
+ * of a later version). `asset`: the ticker of the token the amount is of; the coin where there is
+ * none. A swap (`direction` "swap") has what came as its amount and what was paid for it in `paid`.
+ */
 export type ActivityRow = {
   id: string;
   kind: string;
   type: string;
-  direction: "in" | "out" | "move";
+  direction: "in" | "out" | "move" | "swap";
   amount: string;
   private: boolean;
   time: number;
+  asset?: string;
+  paid?: { amount: string; asset?: string };
 };
 
 export type Overview = {
@@ -75,6 +84,8 @@ export type Miner = {
   algorithm: string;
   network_hashrate: number | null;
   difficulty: number | null;
+  /** What one block pays, in coins, by the block this app last worked on: null before it has mined. An app up to 0.2.57 does not say. */
+  reward?: number | null;
   /** Whether the app is mining right now. An app before 0.2.12 does not say. */
   mining?: boolean;
   /** Whether mining with no end was going on when the app started again for a newer version of itself: it is then started again, once */
@@ -83,7 +94,22 @@ export type Miner = {
 
 /** Told once a second while mining: hashes a second of this app and of all miners together, and the next block's difficulty */
 /** `card`: the graphics card that mines, by its name; null while the processor does */
-export type MiningStats = { hashrate: number; network_hashrate: number | null; difficulty: number | null; card?: string | null };
+/**
+ * What a mining earns, measured by the program from the chain itself (`earning.rs` there). An app up to 0.2.57 says none of it.
+ * `reward`: what one block pays right now, in coins, read off the block the app works on.
+ * `kept`: the part of this mining's blocks that the chain pays, 0 to 1; null until enough were asked about.
+ * `finds`: blocks a second the mining can expect to find. `earns`: coins a second it can expect; null before it has worked on a block.
+ */
+export type MiningStats = {
+  hashrate: number;
+  network_hashrate: number | null;
+  difficulty: number | null;
+  card?: string | null;
+  reward?: number | null;
+  kept?: number | null;
+  finds?: number | null;
+  earns?: number | null;
+};
 
 /** A large count in three figures and a letter: 3.42 M, 18.7 k. The letter is "" under a thousand. */
 export function scaled(value: number): [string, string] {
@@ -124,8 +150,11 @@ export type TokenRow = {
   /** The coins that trade in its market, and the tokens in it */
   coins: string;
   in_market: string;
-  /** What the wallet holds of it */
+  /** What the wallet holds of it: its public and its private part together */
   held: string;
+  /** The two parts of that. An engine from before tokens had a private side in the apps says neither: all it holds is public. */
+  public?: string;
+  private?: string;
 };
 
 export type Tokens = {
@@ -168,15 +197,32 @@ export type Traded = { id: string; tokens: string; coins: string };
 export type TokenQuote = { ticker: string; network_fee: string; transactions: number; under: string };
 
 export type Swap = { token: string; side: Side; amount: string };
-/** `note`: a few words that go with the payment, in the open */
-export type TokenPayment = { token: string; to: string; amount: string; note?: string };
+/**
+ * `from`: the part of the balance it is paid from. Left out, the public part, and the private one
+ * made public first for what that lacks. `to` left out (with `from`) means the wallet's own other
+ * part: a move. `note`: a few words that go with the payment, in the open.
+ */
+export type TokenPayment = { token: string; from?: Balance; to?: string; amount: string; note?: string };
 
 /** `to` left out means the wallet's own other balance. */
 export type Payment = { from: Balance; to?: string; amount: string };
 
+/**
+ * What pays out of the wallet is made one after the other. A payment is made behind its window,
+ * which can be closed and the next one pressed while the first is still being proven: the wallet
+ * picks what a payment is paid from when it makes it, and two made at once could pick the same,
+ * of which the node takes one.
+ */
+let turn: Promise<unknown> = Promise.resolve();
+function inTurn<T>(make: () => Promise<T>): Promise<T> {
+  const mine = turn.then(make, make);
+  turn = mine.catch(() => undefined);
+  return mine;
+}
+
 export const api = {
   status: () => invoke<Status>("status"),
-  newSeedPhrase: (words: WordCount) => invoke<string>("new_seed_phrase", { words }),
+  newSeedPhrase: () => invoke<string>("new_seed_phrase", { words: SEED_WORDS }),
   /** An empty password makes a wallet which opens without one */
   /** `replace`: in the place of the wallet that is here, which is gone then (a password that was forgotten) */
   createWallet: (phrase: string, password: string, replace = false) => invoke<void>("create_wallet", replace ? { phrase, password, replace } : { phrase, password }),
@@ -200,16 +246,32 @@ export const api = {
    * proof stays in the app until the payment is sent. An app from before this knows no such call.
    */
   proveAhead: (payment: Payment) => invoke<void>("prove_ahead", payment),
-  send: (payment: Payment, fee: string) => invoke<string>("send", { ...payment, fee }),
+  send: (payment: Payment, fee: string) => inTurn(() => invoke<string>("send", { ...payment, fee })),
   /** The tokens that trade, and what the wallet holds of each */
   tokens: () => invoke<Tokens>("tokens"),
   /** A buy's amount is in coins, all it pays; a sale's is in tokens */
   swapQuote: (swap: Swap) => invoke<SwapQuote>("swap_quote", swap),
   /** `least`: the least it may bring for it to go out, tokens for a buy and coins for a sale */
-  swap: (swap: Swap, least: string) => invoke<Traded>("swap", { ...swap, least }),
+  swap: (swap: Swap, least: string) => inTurn(() => invoke<Traded>("swap", { ...swap, least })),
   tokenQuote: (payment: TokenPayment) => invoke<TokenQuote>("token_quote", payment),
   /** Pays a token to a public address. Resolves to the payment's id. */
-  tokenSend: (payment: TokenPayment) => invoke<string>("token_send", payment),
+  /** Proves the payment while its form is read, where it takes a proof. An app from before has no such call. */
+  tokenProveAhead: (payment: TokenPayment) => invoke<void>("token_prove_ahead", payment),
+  /**
+   * Has the coins of a token's private payment proven before the payment is typed: the proof of
+   * the coins that pay its fee is the same whomever it is to, so the payment itself then waits for
+   * one proof where it would wait for two. `to`: the address, once one is typed; `unaddressed`:
+   * none is typed yet; neither: a move to the wallet's own other balance. An app from before this
+   * knows no such call.
+   */
+  tokenCoinsAhead: (payment: { token: string; from?: Balance; to?: string; unaddressed?: boolean }) => invoke<void>("token_coins_ahead", payment),
+  /**
+   * Has the key private payments are proven with built, where it is not yet, so that the first
+   * private payment does not wait for it: asked when a form that can pay privately opens. An app
+   * from before this knows no such call.
+   */
+  warmUp: () => invoke<void>("warm_up"),
+  tokenSend: (payment: TokenPayment) => inTurn(() => invoke<string>("token_send", payment)),
   /** Turns the smallest pieces of the private balance into one, as many as one payment can use */
   combine: () => invoke<Combined>("combine"),
   setAutoCombine: (on: boolean) => invoke<void>("set_auto_combine", { on }),

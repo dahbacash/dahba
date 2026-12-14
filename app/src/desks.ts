@@ -6,3 +6,10 @@
 export const DESKS: Record<string, string> = {
   Mainnet: "https://dex.dahba.cash",
 };
+
+/**
+ * Where the app reports what it did and what failed, while "Share diagnostics" is on in Settings
+ * (see `diagnostics.ts`). The builds read it as they read the desks: it is the one more place a page
+ * may talk to.
+ */
+export const DIAGNOSTICS = "https://diagnostics.dahba.cash";

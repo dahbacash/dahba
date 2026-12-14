@@ -8,6 +8,7 @@
 import { StrictMode, useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { TICKER, api, pretty, type Status } from "../src/api";
+import { Button } from "../src/button";
 import logo from "../src/logo.svg";
 import "../src/styles.css";
 import "../web/web.css";
@@ -315,12 +316,7 @@ function Approve() {
           </label>
           <div className="foot">
             <p className={`note ${error ? "error" : ""}`}>{error}</p>
-            <div className={`bar ${busy ? "running" : "idle"}`}>
-              <i />
-            </div>
-            <button className="btn primary wide big" disabled={busy}>
-              Unlock
-            </button>
+            <Button busy={busy}>Unlock</Button>
           </div>
         </form>
       </div>

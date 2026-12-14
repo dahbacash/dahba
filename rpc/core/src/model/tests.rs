@@ -1677,7 +1677,7 @@ mod mockery {
 
     impl Mock for GetWalletSkipRequest {
         fn mock() -> Self {
-            GetWalletSkipRequest { start_hash: mock(), min_confirmation_count: mock(), short: true }
+            GetWalletSkipRequest { start_hash: mock(), min_confirmation_count: mock(), short: true, book: vec![mock(), mock(), mock()] }
         }
     }
 

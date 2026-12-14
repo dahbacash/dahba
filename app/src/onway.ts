@@ -10,8 +10,13 @@ import type { Balance } from "./api";
  * `own`: moved to the wallet's other balance. `id`: the transaction, as the activity will name it.
  * `lost`: long after it was sent it is in no block and the node does not hold it any more. It was
  * not sent: nothing of it left the wallet. It stays in the list to say so.
+ * `asset`: the ticker of what was paid, where it was not coins.
+ * `making`: the wallet is still making it (its proof is most of that), behind a window that said so
+ * at the press and may be closed by now. It has no transaction yet, so its `id` is a made-up one
+ * (`isMadeUp`). Known to this page alone and never written down: a page loaded anew makes nothing.
+ * One that could not be made becomes `lost`, with `why`, and keeps its made-up id.
  */
-export type OnWay = { id: string; amount: string; from: Balance; own: boolean; time: number; lost?: boolean };
+export type OnWay = { id: string; amount: string; from: Balance; own: boolean; time: number; lost?: boolean; asset?: string; making?: boolean; why?: string };
 
 const KEY = "dahba.onway";
 /** The network the kept payments were sent on, as the wallet names it */
@@ -22,7 +27,7 @@ const FORGET_AFTER = 24 * 3600_000;
 function kept(): OnWay[] {
   try {
     const list: unknown = JSON.parse(localStorage.getItem(KEY) ?? "[]");
-    return Array.isArray(list) ? list.filter((entry) => typeof entry?.id === "string" && typeof entry?.amount === "string") : [];
+    return Array.isArray(list) ? list.filter((entry) => typeof entry?.id === "string" && typeof entry?.amount === "string" && !entry.making) : [];
   } catch {
     return [];
   }
@@ -34,7 +39,7 @@ const watchers = new Set<() => void>();
 function keep(next: OnWay[]) {
   list = next;
   try {
-    localStorage.setItem(KEY, JSON.stringify(next));
+    localStorage.setItem(KEY, JSON.stringify(next.filter((entry) => !entry.making)));
   } catch {
     // It is then known until the wallet is closed
   }
@@ -45,7 +50,7 @@ function keep(next: OnWay[]) {
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event: StorageEvent) => {
     if (event.key !== KEY) return;
-    list = kept();
+    list = [...list.filter((entry) => entry.making), ...kept()];
     for (const watcher of watchers) watcher();
   });
 }
@@ -61,6 +66,32 @@ export const onWayNow = () => list;
 export function sentNow(entry: OnWay) {
   if (!list.some((known) => known.id === entry.id)) keep([entry, ...list]);
 }
+
+const MADE_UP = "making-";
+let made = 0;
+/** Whether this names no transaction: a payment that is being made, or one that could not be */
+export const isMadeUp = (id: string) => id.startsWith(MADE_UP);
+
+/** A payment the wallet begins to make at a press. Answers the name it goes by until it is made. */
+export function makingNow(entry: Omit<OnWay, "id" | "making" | "lost" | "why">): string {
+  const id = `${MADE_UP}${Date.now()}-${++made}`;
+  keep([{ ...entry, id, making: true }, ...list]);
+  return id;
+}
+
+/** It was made and the node has it: it goes on as `sent`, where the list follows it to its block */
+export function madeNow(making: string, sent?: OnWay) {
+  const rest = list.filter((entry) => entry.id !== making);
+  keep(sent && !rest.some((known) => known.id === sent.id) ? [sent, ...rest] : rest);
+}
+
+/** It could not be made, and nobody was at its window to be told: the list says it was not sent, and why */
+export function notMadeNow(making: string, why: string) {
+  keep(list.map((entry) => (entry.id === making ? { ...entry, making: false, lost: true, why } : entry)));
+}
+
+/** Whether the wallet is making a payment this moment */
+export const makingAny = () => list.some((entry) => entry.making);
 
 /** Of what was sent, what is still coming, given the transactions the activity shows */
 export function stillOnWay(all: OnWay[], landed: ReadonlySet<string>, now = Date.now()): OnWay[] {

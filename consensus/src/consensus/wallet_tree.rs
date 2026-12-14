@@ -14,17 +14,23 @@ use kaspa_consensus_core::{
     shielded::{REWARD_ANCHOR_INTERVAL, is_shielded_reward, payload_bundles},
     subnets::SUBNETWORK_ID_COINBASE,
     tx::Transaction,
+    wallet_book::{
+        self, BYTES_AN_ANSWER as BOOK_BYTES_AN_ANSWER, BookAddresses, BookAnswer, BookBlock, BookCoinbase, BookLines, BookNodes, BookQuestion,
+        BookReward, CHUNK, ChunkAddresses, KeptReward, KeptRewards, LINES_WITH_ADDRESSES, PART_LEVEL_LEAST, PART_LEVEL_MOST, SHORT_ADDRESS_SIZE, chunk_of, short_address,
+    },
     wallet_chain::WalletChainBlock,
     wallet_skip::{
-        STILL_BEING_MADE, TreeNode, WalletSkip, WalletSkipEnd, WalletSkipShort, WalletSkipShortStep, WalletSkipStep, WalletSkipTree,
+        STILL_BEING_MADE, TREE_DEPTH, TreeNode, WalletSkip, WalletSkipEnd, WalletSkipShort, WalletSkipShortStep, WalletSkipStep, WalletSkipTree,
         encode, encode_short, leave_proofs_out, shorten_payments, waited_for,
     },
 };
+use kaspa_core::{debug, info};
 use kaspa_database::prelude::{StoreError, StoreResultExt};
 use kaspa_hashes::Hash;
 use rayon::prelude::*;
 use std::{
-    sync::Arc,
+    collections::HashMap,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -50,6 +56,31 @@ const BYTES_AN_ANSWER: usize = 1024 * 1024;
 /// The same for an answer in the short form, whose payments are a sixth of the bytes: as many
 /// bytes of them, in more blocks. A browser's wallet reads such an answer in half a second.
 const STEPS_A_SHORT_ANSWER: usize = 4096;
+
+/// How long one look spends on reading the rewards of blocks the tree has and the book has not
+/// (`follow_wallet_book`): a node brought up to date reads those of the whole chain, minutes of
+/// work, a little at a time, so that wallets that pass over are answered between
+const BOOK_FOLLOWS_FOR: Duration = Duration::from_millis(150);
+
+/// How many chain blocks' rewards are read and kept in one write
+const BOOK_BLOCKS_AT_A_TIME: u64 = 512;
+
+/// A book this many chain blocks behind the tree is one that is being made, of the whole chain:
+/// the node's log says how far it is, this often
+const BOOK_BEING_MADE: u64 = 20_000;
+const BOOK_SAYS_EVERY: Duration = Duration::from_secs(10);
+/// When the log last said so: `None` once it has said the book is whole
+static BOOK_SAID: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How many chunks the addresses of one answer are of at most: chunks with next to nothing in
+/// them, as all are since rewards are added up
+/// How long one question counts the addresses of the chunks it does not give
+const BOOK_COUNTS_FOR: Duration = Duration::from_millis(100);
+/// How long one question for addresses reads chunks, once it has one: other wallets wait for
+/// the index meanwhile (`WAITS_FOR`). What is told of a whole chunk is made once and kept
+/// (`book_chunk`), so only the first questions a node gets come near this.
+const BOOK_ANSWERS_FOR: Duration = Duration::from_millis(100);
+const BOOK_CHUNKS_AN_ANSWER: usize = 4096;
 
 const NOT_LEVEL: ConsensusError = ConsensusError::General(STILL_BEING_MADE);
 const NOT_THE_CHAINS: ConsensusError = ConsensusError::General("the tree kept for wallets is not the chain's");
@@ -77,6 +108,35 @@ fn leaves_of(block: &WalletChainBlock) -> (bool, Vec<TreeNode>) {
         }
     }
     (holds, leaves)
+}
+
+/// The rewards a chain block pays, as the book keeps them: for each, which of the block's
+/// leaves is its own, counted as [`leaves_of`] orders them. `None` for a block that pays none.
+fn rewards_of(block: &WalletChainBlock) -> Option<KeptRewards> {
+    let mut leaf = 0u32;
+    let mut coinbases = Vec::new();
+    for transaction in &block.transactions {
+        if transaction.subnetwork_id == SUBNETWORK_ID_COINBASE {
+            let mut rewards = Vec::new();
+            for (output, paid) in transaction.outputs.iter().enumerate().filter(|(_, paid)| paid.leaf.is_some()) {
+                if let (true, Ok(address), Ok(output)) =
+                    (is_shielded_reward(&paid.script_public_key), paid.script_public_key.script().try_into(), u32::try_from(output))
+                {
+                    rewards.push(KeptReward { output, leaf, value: paid.value, address });
+                }
+                leaf = leaf.saturating_add(1);
+            }
+            if !rewards.is_empty() {
+                coinbases.push((transaction.id, rewards));
+            }
+        } else {
+            let bundles = payload_bundles(&transaction.subnetwork_id, &transaction.payload).unwrap_or_default();
+            if let Some(bundle) = bundles.iter().find(|bundle| bundle.is_coin()) {
+                leaf = leaf.saturating_add(bundle.payload.commitments().count() as u32);
+            }
+        }
+    }
+    (!coinbases.is_empty()).then_some(KeptRewards { timestamp: block.timestamp, daa_score: block.daa_score, coinbases })
 }
 
 impl Consensus {
@@ -305,7 +365,15 @@ impl Consensus {
                     (block.hash, block.blue_score, holds, leaves)
                 })
                 .collect();
+            let before = store.tip().map_err(unreadable)?.ok_or(NOT_THE_CHAINS)?;
             store.add(&additions).map_err(unreadable)?;
+            // The rewards of these blocks go with them where those of every block before are
+            // kept; where the book is behind, it reads them when it gets here (`follow_wallet_book`)
+            if store.rewards_tip().map_err(unreadable)? == Some(before) {
+                let rewards: Vec<(u64, Vec<u8>)> =
+                    (before + 1..).zip(&records).filter_map(|(number, block)| Some((number, rewards_of(block)?.encode()))).collect();
+                store.add_rewards(before + records.len() as u64, &rewards).map_err(unreadable)?;
+            }
             if Instant::now() >= until {
                 return Ok(false);
             }
@@ -338,7 +406,286 @@ impl Consensus {
         if store.tip().map_err(unreadable)?.is_none() {
             return Ok(None);
         }
-        self.follow_wallet_tree(&store, Instant::now() + FOLLOWS_FOR).map(Some)
+        if !self.follow_wallet_tree(&store, Instant::now() + FOLLOWS_FOR)? {
+            return Ok(Some(false));
+        }
+        // And the rewards beside it, where a wallet asked for them
+        match store.rewards_tip().map_err(unreadable)? {
+            Some(_) => self.follow_wallet_book(&store, Instant::now() + BOOK_FOLLOWS_FOR).map(Some),
+            None => Ok(Some(true)),
+        }
+    }
+
+    /// Reads the rewards of the chain blocks that the tree kept for wallets has and the book
+    /// has not yet, for as long as `until` allows: those of the whole chain on a node that is
+    /// asked for the book for the first time. Whether the book is level with the tree now.
+    ///
+    /// Of a block the node no longer has the transactions of, there is nothing to read: such a
+    /// node has no book, and says so.
+    fn follow_wallet_book(&self, store: &DbWalletTreeStore, until: Instant) -> ConsensusResult<bool> {
+        loop {
+            let tip = store.tip().map_err(unreadable)?.ok_or(NOT_LEVEL)?;
+            let kept = match store.rewards_tip().map_err(unreadable)? {
+                Some(kept) => kept,
+                None => {
+                    store.begin_rewards().map_err(unreadable)?;
+                    0
+                }
+            };
+            if kept >= tip {
+                if BOOK_SAID.lock().is_ok_and(|mut said| said.take().is_some()) {
+                    info!("Block rewards for wallets: those of all {tip} chain blocks are kept");
+                }
+                return Ok(true);
+            }
+            if tip - kept >= BOOK_BEING_MADE
+                && let Ok(mut said) = BOOK_SAID.lock()
+                && said.is_none_or(|at| at.elapsed() >= BOOK_SAYS_EVERY)
+            {
+                info!("Block rewards for wallets: reading the chain, {kept} of {tip} chain blocks so far");
+                *said = Some(Instant::now());
+            }
+            let blocks = store.blocks(kept + 1, tip.min(kept + BOOK_BLOCKS_AT_A_TIME)).map_err(unreadable)?;
+            let records = self.wallet_chain_records(blocks.iter().map(|block| block.hash).collect(), usize::MAX, None)?;
+            if records.is_empty() || records.iter().zip(&blocks).any(|(record, block)| record.hash != block.hash) {
+                return Err(NOT_THE_CHAINS);
+            }
+            let rewards: Vec<(u64, Vec<u8>)> = (kept + 1..)
+                .zip(&records)
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .filter_map(|(number, block)| Some((number, rewards_of(block)?.encode())))
+                .collect();
+            store.add_rewards(kept + records.len() as u64, &rewards).map_err(unreadable)?;
+            if Instant::now() >= until {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// The lines of a chunk of the book, of its chain blocks up to the one numbered `high`, that
+    /// name the addresses numbered from `from` up to before `to` in the chunk's list (each
+    /// address once, in the order the chunk's blocks first name them), with those addresses
+    /// whole. And the chunk's whole list in the short form. `few`: no lines where they are
+    /// more than go along with a chunk's addresses.
+    fn book_lines(&self, store: &DbWalletTreeStore, chunk: u64, high: u64, from: u32, to: u32, few: bool) -> ConsensusResult<(BookLines, Vec<u8>)> {
+        let mut lines = BookLines { chunk, high_number: high, ..Default::default() };
+        let Some(first) = chunk.checked_mul(CHUNK) else { return Ok((lines, Vec::new())) };
+        let last = high.min(first.saturating_add(CHUNK - 1));
+        if first > last {
+            return Ok((lines, Vec::new()));
+        }
+        let kept = store.rewards(first, last).map_err(unreadable)?;
+        let mut numbers: HashMap<[u8; 43], u32> = HashMap::new();
+        let mut short = Vec::new();
+        let mut bytes = 0usize;
+        // Every address its number, and of each block the rewards that are asked for
+        let mut wanted = Vec::new();
+        for (number, record) in kept {
+            let record = KeptRewards::decode(&record).ok_or(NOT_THE_CHAINS)?;
+            let coinbases: Vec<BookCoinbase> = record
+                .coinbases
+                .into_iter()
+                .map(|(id, rewards)| BookCoinbase {
+                    id,
+                    rewards: rewards
+                        .into_iter()
+                        .filter_map(|KeptReward { output, leaf, value, address }| {
+                            let next = numbers.len() as u32;
+                            let address = *numbers.entry(address).or_insert_with(|| {
+                                short.extend_from_slice(&short_address(&address));
+                                if (from..to).contains(&next) {
+                                    lines.addresses.extend_from_slice(&address);
+                                }
+                                next
+                            });
+                            (from..to).contains(&address).then_some(BookReward { output, leaf, address, value })
+                        })
+                        .collect(),
+                })
+                .filter(|coinbase| !coinbase.rewards.is_empty())
+                .collect();
+            if !coinbases.is_empty() {
+                bytes += 12 + coinbases.iter().map(|coinbase| 33 + 6 * coinbase.rewards.len()).sum::<usize>();
+                wanted.push((number, record.timestamp, record.daa_score, coinbases));
+            }
+        }
+        lines.first = from.min(numbers.len() as u32);
+        if wanted.is_empty() || (few && bytes + lines.addresses.len() > LINES_WITH_ADDRESSES) {
+            return Ok((BookLines { chunk, high_number: high, ..Default::default() }, short));
+        }
+        // Of each block that pays: the tree before it, and whether it holds more than rewards.
+        // Read in one run where most blocks pay, one by one where few do.
+        let before = first.saturating_sub(1);
+        let run = match wanted.len() as u64 * 8 >= last - before {
+            true => store.blocks(before, last).map_err(unreadable)?,
+            false => Vec::new(),
+        };
+        let block = |number: u64| -> ConsensusResult<WalletTreeBlock> {
+            match run.get((number - before) as usize) {
+                Some(block) => Ok(*block),
+                None => store.block(number).map_err(unreadable)?.ok_or(NOT_THE_CHAINS),
+            }
+        };
+        for (number, timestamp, daa_score, coinbases) in wanted {
+            // The first block of all has none before it and pays nothing
+            let size_before = block(number.checked_sub(1).ok_or(NOT_THE_CHAINS)?)?.size;
+            lines.blocks.push(BookBlock { number, holds: block(number)?.holds, size_before, timestamp, daa_score, coinbases });
+        }
+        Ok((lines, short))
+    }
+
+    /// What a wallet that asks for the addresses of a chunk is told of it, of its chain blocks up
+    /// to the one numbered `high`: its addresses in the short form, and its lines where they
+    /// are few enough to go along. Of a chunk that is whole by then it is made once and kept:
+    /// making it reads the rewards of every block of the chunk, and a phrase typed in anew
+    /// asks for every chunk the chain has.
+    fn book_chunk(&self, store: &DbWalletTreeStore, chunk: u64, high: u64) -> ConsensusResult<(Vec<u8>, Vec<u8>)> {
+        let whole = chunk.saturating_add(1).saturating_mul(CHUNK) <= high;
+        if whole && let Some((addresses, lines)) = store.chunk_told(chunk).map_err(unreadable)? {
+            store.count(chunk, (addresses.len() / SHORT_ADDRESS_SIZE) as u32);
+            return Ok((addresses, lines));
+        }
+        // A whole chunk is told the same whatever the question's newest block: up to its last
+        let (lines, addresses) = self.book_lines(store, chunk, if whole { chunk * CHUNK + (CHUNK - 1) } else { high }, 0, u32::MAX, true)?;
+        let lines = if lines.blocks.is_empty() { Vec::new() } else { lines.encode() };
+        if whole {
+            store.keep_chunk_told(chunk, &addresses, &lines).map_err(unreadable)?;
+            store.count(chunk, (addresses.len() / SHORT_ADDRESS_SIZE) as u32);
+        }
+        Ok((addresses, lines))
+    }
+
+    /// What a wallet asks of the book of block rewards (see `kaspa_consensus_core::wallet_book`):
+    /// the question and the answer as that module writes them
+    pub(crate) fn wallet_book(&self, question: &[u8]) -> ConsensusResult<Vec<u8>> {
+        let question = wallet_book::decode_question(question).ok_or(ConsensusError::General("not a question of the book of rewards"))?;
+        let store: Arc<DbWalletTreeStore> = self.wallet_tree_store.clone();
+        let Some(_held) = store.lock_within(WAITS_FOR) else {
+            debug!("Block rewards for wallets: not told, the tree is held by another question");
+            return Err(NOT_LEVEL);
+        };
+        if !self.follow_wallet_tree(&store, Instant::now() + FOLLOWS_FOR)? {
+            debug!("Block rewards for wallets: not told, the tree is behind the chain");
+            return Err(NOT_LEVEL);
+        }
+        // The first question a node gets begins the book; the node reads on by itself
+        // (`keep_wallet_tree`) and wallets are told so meanwhile
+        if !self.follow_wallet_book(&store, Instant::now() + BOOK_FOLLOWS_FOR)? {
+            debug!("Block rewards for wallets: not told, the rewards kept are behind the tree");
+            return Err(NOT_LEVEL);
+        }
+        let number = |hash: Hash| store.number_of(hash).map_err(unreadable);
+        debug!(
+            "Block rewards for wallets: asked for {}",
+            match &question {
+                BookQuestion::Addresses { .. } => "addresses",
+                BookQuestion::Lines { .. } => "lines",
+                BookQuestion::LinesAt { .. } => "the lines of a chunk",
+                BookQuestion::Nodes { .. } => "nodes",
+            }
+        );
+        let answer = match question {
+            BookQuestion::Addresses { low, high, from, down } => {
+                let (Some(low_number), Some(high_number)) = (number(low)?, number(high)?) else {
+                    return Ok(wallet_book::encode_answer(&BookAnswer::Gone));
+                };
+                let (first, last) = (chunk_of(low_number.saturating_add(1)), chunk_of(high_number));
+                let mut chunk = Some(from.unwrap_or(if down { last } else { first })).filter(|chunk| (first..=last).contains(chunk));
+                let (mut chunks, mut bytes) = (Vec::new(), 0usize);
+                let answers_until = Instant::now() + BOOK_ANSWERS_FOR;
+                while let Some(now) = chunk
+                    .filter(|_| bytes < BOOK_BYTES_AN_ANSWER && chunks.len() < BOOK_CHUNKS_AN_ANSWER && (chunks.is_empty() || Instant::now() < answers_until))
+                {
+                    // Few lines go along: nothing more is asked of such a chunk
+                    let (addresses, lines) = self.book_chunk(&store, now, high_number)?;
+                    bytes += addresses.len() + lines.len();
+                    chunks.push(ChunkAddresses { chunk: now, addresses, lines });
+                    chunk = match down {
+                        true => now.checked_sub(1).filter(|next| *next >= first),
+                        false => now.checked_add(1).filter(|next| *next <= last),
+                    };
+                }
+                // What is left of the stretch, counted a little at a time: whole chunks stay as they are
+                let mut left = Some(0u64);
+                let counts_until = Instant::now() + BOOK_COUNTS_FOR;
+                let mut at = chunk;
+                while let Some(now) = at {
+                    let whole = now.saturating_add(1).saturating_mul(CHUNK) <= high_number;
+                    let counted = match store.counted(now).filter(|_| whole) {
+                        Some(counted) => Some(counted),
+                        None if Instant::now() < counts_until => Some((self.book_chunk(&store, now, high_number)?.0.len() / SHORT_ADDRESS_SIZE) as u32),
+                        None => None,
+                    };
+                    let Some(counted) = counted else {
+                        left = None;
+                        break;
+                    };
+                    left = left.map(|left| left + u64::from(counted));
+                    at = match down {
+                        true => now.checked_sub(1).filter(|next| *next >= first),
+                        false => now.checked_add(1).filter(|next| *next <= last),
+                    };
+                }
+                BookAnswer::Addresses(BookAddresses { low_number, high_number, chunks, next: chunk, left })
+            }
+            BookQuestion::Lines { high, chunk, from, to } => {
+                let Some(high_number) = number(high)? else { return Ok(wallet_book::encode_answer(&BookAnswer::Gone)) };
+                BookAnswer::Lines(self.book_lines(&store, chunk, high_number, from, to, false)?.0.encode())
+            }
+            BookQuestion::LinesAt { high, position } => {
+                let Some(high_number) = number(high)? else { return Ok(wallet_book::encode_answer(&BookAnswer::Gone)) };
+                let block = |number: u64| store.block(number).map_err(unreadable)?.ok_or(NOT_THE_CHAINS);
+                // Sizes grow along the chain: the first block after which the tree holds the leaf
+                let (mut low, mut high) = (0u64, high_number);
+                if block(high)?.size <= position {
+                    return Ok(wallet_book::encode_answer(&BookAnswer::Gone));
+                }
+                while low < high {
+                    let middle = low + (high - low) / 2;
+                    if block(middle)?.size > position {
+                        high = middle;
+                    } else {
+                        low = middle + 1;
+                    }
+                }
+                BookAnswer::Lines(self.book_lines(&store, chunk_of(low), high_number, 0, u32::MAX, false)?.0.encode())
+            }
+            BookQuestion::Nodes { high, level, parts } => {
+                let Some(high_number) = number(high)? else { return Ok(wallet_book::encode_answer(&BookAnswer::Gone)) };
+                if !(PART_LEVEL_LEAST..=PART_LEVEL_MOST).contains(&level) || parts.iter().any(|part| part >> (TREE_DEPTH - level) != 0) {
+                    return Err(ConsensusError::General("no such part of the tree"));
+                }
+                let size = store.block(high_number).map_err(unreadable)?.ok_or(NOT_THE_CHAINS)?.size;
+                let (mut answer, mut bytes) = (Vec::new(), 0usize);
+                for part in parts {
+                    if bytes >= BOOK_BYTES_AN_ANSWER {
+                        break;
+                    }
+                    let within: Vec<Vec<u8>> = (0..level)
+                        .map(|at| {
+                            let first = part << (level - at);
+                            let whole = (size >> at).saturating_sub(first).min(1 << (level - at));
+                            let nodes = store.nodes_from(at, first, whole).map_err(unreadable)?;
+                            (nodes.len() as u64 == whole * 32).then_some(nodes).ok_or(NOT_THE_CHAINS)
+                        })
+                        .collect::<ConsensusResult<_>>()?;
+                    let beside = (level..TREE_DEPTH)
+                        .map(|at| {
+                            let index = (part >> (at - level)) ^ 1;
+                            match (index + 1) << at <= size {
+                                true => Ok(Some(store.nodes(&[(at, index)]).map_err(unreadable)?[0])),
+                                false => Ok(None),
+                            }
+                        })
+                        .collect::<ConsensusResult<_>>()?;
+                    bytes += within.iter().map(Vec::len).sum::<usize>() + 33 * usize::from(TREE_DEPTH - level);
+                    answer.push(BookNodes { level, part, size, within, beside });
+                }
+                BookAnswer::Nodes(answer)
+            }
+        };
+        Ok(wallet_book::encode_answer(&answer))
     }
 
     /// What a wallet that has read the chain up to `low` needs to pass over the blocks that hold

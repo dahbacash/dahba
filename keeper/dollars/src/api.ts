@@ -235,6 +235,9 @@ export function door(desk: Desk, live: Live): Server {
       price: status?.market?.price ?? null,
       market: status?.market ? { coins: status.market.coins, dollars: status.market.tokens } : null,
       least_deposit: world.settings.leastDeposit,
+      // Whether dollars are taken in for a private address of Dahba too: the keeper then hands
+      // them into the token's private side, and the chain names no receiver
+      private_in: status?.hands_to_private === true,
       gift: world.settings.gift,
       // How many blocks a payment out waits on Dahba, as a rule
       wait_blocks: world.settings.fixedDepth,
@@ -269,8 +272,14 @@ export function door(desk: Desk, live: Live): Server {
       }
       case "GET /payout-fee": {
         const to = (query.get("to") ?? "").trim();
-        const side = [...world.sides.values()].find((side) => side.isAddress(to));
-        if (!side) throw new Said(400, "Dollars cannot be paid to that address.");
+        // The chain is the one the asker names: several chains write their addresses alike, so the
+        // address alone does not say it. An app from before the chain was named sends none, and
+        // is answered by how the address is written.
+        const named = query.get("chain");
+        const sides = [...world.sides.values()];
+        const side = named === null ? sides.find((side) => side.isAddress(to)) : sides.find((side) => side.chain === named);
+        if (!side) throw new Said(400, named === null ? "Dollars cannot be paid to that address." : "Dollars cannot be paid out on that chain.");
+        if (!side.isAddress(to)) throw new Said(400, `That is not a ${desk.chains.find((each) => each.chain === side.chain)?.name ?? side.chain} address.`);
         try {
           return { chain: side.chain, to, fee: await side.payoutFee(to), note: `${side.chain}:${to}`, paused: stopped.has(side.chain) };
         } catch {
