@@ -28,6 +28,7 @@ use std::{
 
 use crate::{
     keys::{HashBasedKey, KeyPath, Keys},
+    memo::{self, Memos},
     tokens::{Moved, Owners, TokenActivity, Tokens},
     tree::{NoteTree, Parents},
 };
@@ -408,6 +409,8 @@ pub struct State {
     /// For the counted coins found in a node's book: what makes them notes again (see [`Made`]),
     /// by nullifier. It came after `owed`.
     pub made: Added<HashMap<[u8; 32], Made>>,
+    /// The notes on the wallet's private payments (see [`crate::memo`]). It came after `made`.
+    pub memos: Added<Memos>,
 }
 
 /// A state as the bytes a wallet saves, with the coins it only counts held beside them and not
@@ -451,6 +454,7 @@ impl Kept {
         struct Tail<'a> {
             owed: &'a Added<Option<Owed>>,
             made: &'a Added<HashMap<[u8; 32], Made>>,
+            memos: &'a Added<Memos>,
         }
         // Every field by its name: a field added to the state does not compile here until it
         // is in one of the two
@@ -472,6 +476,7 @@ impl Kept {
             dormant,
             owed,
             made,
+            memos,
         } = state;
         let head = Head {
             cursor,
@@ -489,7 +494,7 @@ impl Kept {
             payments,
             tokens,
         };
-        Some(Self { head: bincode::serialize(&head).ok()?, tail: bincode::serialize(&Tail { owed, made }).ok()?, counted: dormant.aside() })
+        Some(Self { head: bincode::serialize(&head).ok()?, tail: bincode::serialize(&Tail { owed, made, memos }).ok()?, counted: dormant.aside() })
     }
 
     /// How many bytes it is, written out
@@ -1218,6 +1223,8 @@ impl State {
                 }
             }
         }
+        // Whether a token moved in a way that may have a note with it
+        let token_may_say = moved.may_say();
         self.tokens.record(moved, transaction_id, time, daa_score);
         // What the coin's pool lost to this transaction: the fee of one that is private on both sides
         let mut left_pool = None;
@@ -1271,6 +1278,7 @@ impl State {
             let payment = OwedPayment { transaction_id, time, daa_score, left_pool, own_notes: own_notes as u32, plain };
             owed.lock().expect("nothing fails with it held").push((payment, shown));
         }
+        let mut coins_may_say = false;
         if is_coinbase && (public != 0 || private != 0) {
             self.activity.push(Activity { transaction_id, time, daa_score, is_coinbase, public, private });
         } else if public != 0 || private != 0 {
@@ -1283,7 +1291,16 @@ impl State {
             // and has a public output where a combining has none.
             let fee_only = left_pool.is_some_and(|fee| fee > 0 && fee == private.saturating_neg());
             let combining = public == 0 && private < 0 && fee_only && own_notes == 1 && transaction.outputs.is_empty();
-            self.payments.push(Payment { transaction_id, time, daa_score, public, private, combining });
+            let payment = Payment { transaction_id, time, daa_score, public, private, combining };
+            coins_may_say = memo::may_say(&payment, !transaction.outputs.is_empty());
+            self.payments.push(payment);
+        }
+        // The note on a private payment of the wallet's, read from the whole payment. What the
+        // node gave in the short form has none, and the wallet fetches it after (`crate::memo`).
+        if (coins_may_say || token_may_say) && !bundles.is_empty() {
+            if let Some(words) = memo::of_payment(&bundles, keys) {
+                self.memos.keep(transaction_id, daa_score, words);
+            }
         }
         // Whether the coin's pool took a bundle, which is what makes its new tree root an anchor
         Some(ahead.is_some() || coin_bundle.is_some())

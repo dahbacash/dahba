@@ -104,6 +104,13 @@ try {
   await button.click({ timeout: 10000 });
   const done = await open.locator(".done").waitFor({ timeout: 20000 }).then(() => true, () => false);
   check("and swaps", done);
+  // What came, with its coin's mark, and under it what was paid for it, with its own
+  const end = await open.evaluate((dialog) => ({
+    got: dialog.querySelector(".done .sum")?.textContent.replace(/\s+/g, " ").trim() ?? "",
+    gave: dialog.querySelector(".done .on")?.textContent.replace(/\s+/g, " ").trim() ?? "",
+    marks: [...dialog.querySelectorAll(".done .sum .coin-logo, .done .on .coin-logo")].filter((mark) => mark.getBoundingClientRect().width > 0).length,
+  }));
+  check("its end shows what came and what it cost, each with its coin's mark", / USDC$/.test(end.got) && /^for 1,000 DAH$/.test(end.gave) && end.marks === 2, JSON.stringify(end));
   check("no error on the page", errors.length === 0, errors.join(" | "));
 } catch (error) {
   check("ran to its end", false, error.message.split("\n")[0].slice(0, 200));

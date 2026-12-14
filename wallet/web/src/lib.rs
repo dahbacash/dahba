@@ -163,6 +163,8 @@ const WAKES_TRIED: u32 = 3;
 /// After how long without anything from the book a wallet that owes itself rewards finds them
 /// by reading every block
 const BOOK_SILENT_AT_MOST: Duration = Duration::from_secs(600);
+/// How long the wallet waits to ask again for notes it lacks, where the node gave nothing
+const MEMOS_AGAIN_AFTER: Duration = Duration::from_secs(30);
 /// and after how many questions in that time
 const BOOK_ASKED_AT_LEAST: u32 = 30;
 /// An open wallet leaves its place with the node (see `dahba_wallet::Place`) again once it has
@@ -353,6 +355,9 @@ struct Status {
     /// `replace`): what the screens offer under a password that was forgotten. An engine before
     /// 0.2.25 does not say.
     replaces: bool,
+    /// Whether a private payment can carry a note, and the history shows it (`memo`). An engine
+    /// before 0.2.70 does not say: it would send the payment without it.
+    memos: bool,
 }
 
 #[derive(Serialize)]
@@ -371,6 +376,9 @@ struct ActivityRow {
     /// For a swap: what was paid for what came, which is the amount
     #[serde(skip_serializing_if = "Option::is_none")]
     paid: Option<Paid>,
+    /// The note that went with a private payment, for its two sides alone
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memo: Option<String>,
 }
 
 /// What a swap paid: an amount, and the ticker of the token it is of where it is not the coin
@@ -393,17 +401,19 @@ impl From<Line> for ActivityRow {
             time: line.time,
             asset: None,
             paid: None,
+            memo: None,
         }
     }
 }
 
 impl ActivityRow {
     /// A line of the whole history, which may be one of a token: its amounts as the wallet's
-    /// state writes them
+    /// state writes them, and the note that went with it
     fn of(state: &State, line: Line) -> Self {
         let shown = state.shown(&line);
         let paid = shown.paid.map(|(amount, asset)| Paid { amount, asset });
-        Self { amount: shown.amount, asset: shown.asset, paid, ..Self::from(line) }
+        let memo = state.memos.of(&line.transaction_id).map(str::to_owned);
+        Self { amount: shown.amount, asset: shown.asset, paid, memo, ..Self::from(line) }
     }
 }
 
@@ -506,8 +516,8 @@ struct CoinsAhead {
 /// How many transactions one question about what the node holds is of, at most
 const MOST_ASKED_OF: usize = 20;
 
-fn ahead_key(from: &str, to: Option<&str>, amount: &str) -> String {
-    format!("{from}\n{}\n{amount}", to.unwrap_or_default().trim())
+fn ahead_key(from: &str, to: Option<&str>, memo: Option<&str>, amount: &str) -> String {
+    format!("{from}\n{}\n{amount}\n{}", to.unwrap_or_default().trim(), memo.unwrap_or_default())
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -733,6 +743,8 @@ struct Arguments {
     least: Option<String>,
     /// A few words that go with a payment of a token, in the open
     note: Option<String>,
+    /// A note that goes with a private payment, sealed for its two sides
+    memo: Option<String>,
     /// With `token_coins_ahead`: the payment is to an address that is not typed yet
     unaddressed: Option<bool>,
     /// The ids of transactions
@@ -967,6 +979,8 @@ struct Inner {
     /// The book gave nothing for too long: the wallet's rewards are found by reading every
     /// block, as before nodes had one, for as long as this page is open
     book_off: Cell<bool>,
+    /// When the node last gave nothing for the notes the wallet lacks (see `Self::fetch_memos`)
+    memos_failed: Cell<Option<Instant>>,
     /// The seed phrases made in this page, each with the node's newest block when it was made, once
     /// the node has said: a wallet made from one has nothing to read of before (see `Wallet::made_new`)
     made: RefCell<Vec<(String, Option<kaspa_rpc_core::RpcHash>)>>,
@@ -1027,6 +1041,7 @@ impl Backend {
             book_behind: Cell::new(false),
             book_silent: Cell::new(None),
             book_off: Cell::new(false),
+            memos_failed: Cell::new(None),
             made: RefCell::new(Vec::new()),
         });
         Ok(Backend { inner })
@@ -1106,12 +1121,12 @@ impl Inner {
             }
             "new_public_address" => to_js(&self.new_public_address().await?),
             "new_private_address" => to_js(&self.new_private_address().await?),
-            "quote" => to_js(&self.quote(a.from.ok_or_else(missing)?, a.to, a.amount.ok_or_else(missing)?).await?),
+            "quote" => to_js(&self.quote(a.from.ok_or_else(missing)?, a.to, a.memo, a.amount.ok_or_else(missing)?).await?),
             "waits" => to_js(&self.waits(a.ids.ok_or_else(missing)?).await?),
-            "prove_ahead" => to_js(&self.prove_ahead(a.from.ok_or_else(missing)?, a.to, a.amount.ok_or_else(missing)?).await?),
+            "prove_ahead" => to_js(&self.prove_ahead(a.from.ok_or_else(missing)?, a.to, a.memo, a.amount.ok_or_else(missing)?).await?),
             "send" => {
                 let fee = a.fee.ok_or_else(missing)?;
-                to_js(&self.send(a.from.ok_or_else(missing)?, a.to, a.amount.ok_or_else(missing)?, fee).await?)
+                to_js(&self.send(a.from.ok_or_else(missing)?, a.to, a.memo, a.amount.ok_or_else(missing)?, fee).await?)
             }
             "combine" => to_js(&self.combine().await?),
             "set_auto_combine" => to_js(&self.set_auto_combine(a.on.ok_or_else(missing)?).await?),
@@ -1137,7 +1152,7 @@ impl Inner {
             "token_quote" => {
                 let token = token_id(&a.token.ok_or_else(missing)?)?;
                 let amount = a.amount.ok_or_else(missing)?;
-                let intent = self.payment_of(token, a.from.as_deref(), a.to.as_deref(), &amount, a.note.as_deref()).await?;
+                let intent = self.payment_of(token, a.from.as_deref(), a.to.as_deref(), &amount, a.note.as_deref(), a.memo.as_deref()).await?;
                 let forecast = self.forecast(&intent).await?;
                 to_js(&TokenQuote {
                     ticker: forecast.descriptor.ticker.clone(),
@@ -1150,7 +1165,7 @@ impl Inner {
             "token_prove_ahead" => {
                 let token = token_id(&a.token.ok_or_else(missing)?)?;
                 let amount = a.amount.ok_or_else(missing)?;
-                let intent = self.payment_of(token, a.from.as_deref(), a.to.as_deref(), &amount, a.note.as_deref()).await?;
+                let intent = self.payment_of(token, a.from.as_deref(), a.to.as_deref(), &amount, a.note.as_deref(), a.memo.as_deref()).await?;
                 to_js(&self.token_prove_ahead(&intent).await?)
             }
             "token_coins_ahead" => {
@@ -1164,7 +1179,7 @@ impl Inner {
             "token_send" => {
                 let token = token_id(&a.token.ok_or_else(missing)?)?;
                 let amount = a.amount.ok_or_else(missing)?;
-                let intent = self.payment_of(token, a.from.as_deref(), a.to.as_deref(), &amount, a.note.as_deref()).await?;
+                let intent = self.payment_of(token, a.from.as_deref(), a.to.as_deref(), &amount, a.note.as_deref(), a.memo.as_deref()).await?;
                 let transactions = self.forecast(&intent).await?.transactions;
                 to_js(&self.carry_out(&intent, transactions, None).await?.0.to_string())
             }
@@ -1321,7 +1336,7 @@ impl Inner {
 
     async fn status(&self) -> Status {
         let has_wallet = self.host.read(WALLET_KEY).await.is_some();
-        Status { has_wallet, unlocked: self.session.lock().await.is_some(), has_password: true, replaces: true }
+        Status { has_wallet, unlocked: self.session.lock().await.is_some(), has_password: true, replaces: true, memos: true }
     }
 
     async fn open(&self, wallet: Wallet, vault: Vault, check: Option<Wallet>, settled: Option<Saved>, made_here: bool) {
@@ -1501,7 +1516,7 @@ impl Inner {
             combining: self.combining.get(),
             public_address: wallet.public_address().to_string(),
             private_address: wallet.private_address(),
-            activity: wallet.state.recent_payments(RECENT_PAYMENTS).into_iter().map(ActivityRow::from).collect(),
+            activity: wallet.state.recent_payments(RECENT_PAYMENTS).into_iter().map(|line| ActivityRow::of(&wallet.state, line)).collect(),
             network: network_name(self.network),
             test: false,
             blocks: self.blocks.get(),
@@ -1536,8 +1551,9 @@ impl Inner {
         Ok(self.rpc.get_fee_estimate().await.map_err(text)?.priority_bucket.feerate)
     }
 
-    /// Works out a payment, as one transaction or as several. No address means the wallet's own other balance.
-    async fn plan(&self, from: &str, to: Option<&str>, amount: &str) -> CommandResult<Vec<Plan>> {
+    /// Works out a payment, as one transaction or as several. No address means the wallet's own
+    /// other balance. `memo`: the note that goes with it.
+    async fn plan(&self, from: &str, to: Option<&str>, memo: Option<&str>, amount: &str) -> CommandResult<Vec<Plan>> {
         let source = match from {
             "public" => Source::Public,
             "private" => Source::Private,
@@ -1553,6 +1569,7 @@ impl Inner {
             Some(address) => wallet.parse_destination(address).map_err(text)?,
             None => wallet.own_destination(source),
         };
+        let destination = destination.saying(memo.unwrap_or_default()).map_err(text)?;
         wallet.plan_all(source, destination, amount, feerate).map_err(|err| match err {
             // The balance holds mined coins the second wallet has found and this one has not read
             // yet (see `Check`): they cannot be paid from before they are taken over, and the
@@ -1567,9 +1584,9 @@ impl Inner {
     /// Works out a payment to an address as `plan` does, and what the wallet's other balance
     /// sends over first where the one picked does not hold it (`Wallet::plan_from_both`). A move
     /// between the wallet's own balances is out of the one it names alone.
-    async fn plan_both(&self, from: &str, to: Option<&str>, amount: &str) -> CommandResult<Paying> {
+    async fn plan_both(&self, from: &str, to: Option<&str>, memo: Option<&str>, amount: &str) -> CommandResult<Paying> {
         let Some(address) = to else {
-            let pays = self.plan(from, None, amount).await?;
+            let pays = self.plan(from, None, memo, amount).await?;
             return Ok(Paying { both: FromBoth { brings: vec![], pays, fee_then: 0, pays_then: 0 }, then: None });
         };
         let source = match from {
@@ -1582,7 +1599,7 @@ impl Inner {
         let feerate = self.feerate().await?;
         let session = self.session.lock().await;
         let session = session.as_ref().ok_or(LOCKED)?;
-        let destination = session.wallet.parse_destination(address).map_err(text)?;
+        let destination = session.wallet.parse_destination(address).and_then(|to| to.saying(memo.unwrap_or_default())).map_err(text)?;
         let both = session.wallet.plan_from_both(source, destination.clone(), amount, feerate).map_err(|err| match err {
             // As in `plan`: mined coins the second wallet has found cannot be paid from yet
             dahba_wallet::Error::InsufficientFunds { needed, available } if Self::found(session) > 0 => {
@@ -1593,8 +1610,8 @@ impl Inner {
         Ok(Paying { both, then: Some((source, destination, amount)) })
     }
 
-    async fn quote(&self, from: String, to: Option<String>, amount: String) -> CommandResult<Quote> {
-        let Paying { both, then } = self.plan_both(&from, to.as_deref(), &amount).await?;
+    async fn quote(&self, from: String, to: Option<String>, memo: Option<String>, amount: String) -> CommandResult<Quote> {
+        let Paying { both, then } = self.plan_both(&from, to.as_deref(), memo.as_deref(), &amount).await?;
         let fee = both.fee();
         let amount = then.as_ref().map_or_else(|| total_of(&both.pays).1, |(_, _, amount)| *amount);
         let to_private = match &then {
@@ -1792,16 +1809,16 @@ impl Inner {
     /// whenever it is made: it leaves this computer at the press, and not before. Asked again for
     /// another payment, the one before is dropped. Nothing is held back for it: what the wallet
     /// can spend reads as before, and a proof that the chain has moved past is made anew at the press.
-    async fn prove_ahead(&self, from: String, to: Option<String>, amount: String) -> CommandResult<()> {
+    async fn prove_ahead(&self, from: String, to: Option<String>, memo: Option<String>, amount: String) -> CommandResult<()> {
         // Only where proofs are made on the other cores: else the page would stand still under the form
         if !self.threads || self.sending.get() {
             return Ok(());
         }
-        let key = ahead_key(&from, to.as_deref(), &amount);
+        let key = ahead_key(&from, to.as_deref(), memo.as_deref(), &amount);
         if self.ahead.borrow().as_ref().is_some_and(|ahead| ahead.key == key) {
             return Ok(());
         }
-        let paying = self.plan_both(&from, to.as_deref(), &amount).await?;
+        let paying = self.plan_both(&from, to.as_deref(), memo.as_deref(), &amount).await?;
         // A payment that waits for coins of the other balance is worked out when they came
         if !paying.both.brings.is_empty() {
             return Ok(());
@@ -1839,15 +1856,15 @@ impl Inner {
     /// payment with nothing sent; the screens are told after each how much is paid so far, and
     /// where the node still stops it part of the way the refusal says how much went and how much
     /// did not.
-    async fn send(&self, from: String, to: Option<String>, amount: String, fee: String) -> CommandResult<String> {
+    async fn send(&self, from: String, to: Option<String>, memo: Option<String>, amount: String, fee: String) -> CommandResult<String> {
         self.sending.set(true);
-        let sent = self.send_now(from, to, amount, fee).await;
+        let sent = self.send_now(from, to, memo, amount, fee).await;
         self.sending.set(false);
         sent
     }
 
-    async fn send_now(&self, from: String, to: Option<String>, amount: String, fee: String) -> CommandResult<String> {
-        let Paying { both, then } = self.plan_both(&from, to.as_deref(), &amount).await?;
+    async fn send_now(&self, from: String, to: Option<String>, memo: Option<String>, amount: String, fee: String) -> CommandResult<String> {
+        let Paying { both, then } = self.plan_both(&from, to.as_deref(), memo.as_deref(), &amount).await?;
         let Some(shown) = parse_amount(&fee).filter(|shown| both.fee() <= *shown) else {
             return Err(FEE_WENT_UP.into());
         };
@@ -1886,7 +1903,7 @@ impl Inner {
         // What was proven ahead is used where it is of this very payment, out of the very same pieces
         let ahead = self.ahead.borrow_mut().take();
         let ahead = ahead.filter(|ahead| {
-            let same = ahead.key == ahead_key(&from, to.as_deref(), &amount)
+            let same = ahead.key == ahead_key(&from, to.as_deref(), memo.as_deref(), &amount)
                 && ahead.plans.len() == plans.len()
                 && ahead.plans.iter().zip(&plans).all(|(one, other)| one.same_as(other));
             if !same {
@@ -2171,7 +2188,15 @@ impl Inner {
     /// named first, and what that lacks out of the other, brought over first; with no part named,
     /// the public one first. Without `to` it goes to the wallet's own other part: a move, which is
     /// out of the part it names and no more than that holds.
-    async fn payment_of(&self, token: Hash, from: Option<&str>, to: Option<&str>, amount: &str, note: Option<&str>) -> CommandResult<Intent> {
+    async fn payment_of(
+        &self,
+        token: Hash,
+        from: Option<&str>,
+        to: Option<&str>,
+        amount: &str,
+        note: Option<&str>,
+        memo: Option<&str>,
+    ) -> CommandResult<Intent> {
         let session = self.session.lock().await;
         let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
         let amount = wallet.token(token).and_then(|descriptor| descriptor.parse(amount)).ok_or("Enter an amount of the token.")?;
@@ -2189,6 +2214,7 @@ impl Inner {
             (None, TokenFrom::Private) => wallet.own_token_destination(token, Source::Private),
             (None, TokenFrom::Either | TokenFrom::PrivateFirst) => return Err("Enter an address.".into()),
         };
+        let to = to.saying(memo.unwrap_or_default()).map_err(text)?;
         Ok(Intent::Pay { token, from, to, amount, note: note.unwrap_or_default().trim().as_bytes().to_vec() })
     }
 
@@ -2205,7 +2231,7 @@ impl Inner {
         };
         let to = to.map(str::trim).filter(|to| !to.is_empty());
         if to.is_some() || !to_come {
-            return self.payment_of(token, from, to, &smallest, None).await;
+            return self.payment_of(token, from, to, &smallest, None, None).await;
         }
         let session = self.session.lock().await;
         let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
@@ -2501,8 +2527,35 @@ impl Inner {
         }
         let changed = self.check_rewards().await | changed;
         let changed = self.find_rewards().await | changed;
+        let changed = self.fetch_memos().await | changed;
         self.leave_place().await;
         changed
+    }
+
+    /// Fetches the notes of the wallet's private payments that did not come with them: it passed
+    /// over the blocks they are in (see `dahba_wallet::Memos`). One part of the chain at a time,
+    /// once the wallet has read up to the newest block. Returns whether it found any.
+    async fn fetch_memos(&self) -> bool {
+        if self.memos_failed.get().is_some_and(|failed| failed.elapsed() < MEMOS_AGAIN_AFTER) {
+            return false;
+        }
+        let question = {
+            let held = self.session.lock().await;
+            let Some(session) = held.as_ref().filter(|session| session.read_to.is_some()) else { return false };
+            let Some(question) = session.wallet.memo_question() else { return false };
+            question
+        };
+        // Asked with the wallet let go, as everything of the node's is
+        let Some(answer) = Wallet::memo_ask(&self.rpc, &question).await else {
+            self.memos_failed.set(Some(Instant::now()));
+            return false;
+        };
+        self.memos_failed.set(None);
+        let mut held = self.session.lock().await;
+        let Some(session) = held.as_mut() else { return false };
+        let found = session.wallet.memo_apply(answer);
+        self.save_if_rested(session).await;
+        found
     }
 
     /// The revision of its API the node says. A node of before a call hangs up when it gets it,

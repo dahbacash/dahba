@@ -231,6 +231,12 @@ impl Moved {
     fn launched(&mut self, token: Hash) {
         self.0.entry(token).or_default().2 = true;
     }
+
+    /// Whether a token moved privately, or into the private side of another wallet: a payment
+    /// that may have a note with it
+    pub(crate) fn may_say(&self) -> bool {
+        self.0.values().any(|(public, private, _)| crate::memo::token_may_say(*public, *private))
+    }
 }
 
 /// What the transaction says its outputs of token `id` hold, kept only if every one of those outputs

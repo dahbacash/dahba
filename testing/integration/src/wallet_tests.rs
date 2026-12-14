@@ -1825,6 +1825,94 @@ async fn wallet_passes_over_blocks_that_hold_nothing_for_it() {
 /// that starts there takes the note commitment tree as it was at that block and its public funds
 /// from the node's index; from then on it receives, proves and spends like a wallet that read the
 /// chain from the first block. What it does not see is private funds paid before that block.
+/// Fetches the notes a wallet lacks as the apps do: one part of the chain at a time
+async fn fetch_memos(wallet: &mut Wallet, client: &GrpcClient) {
+    for _ in 0..50 {
+        let Some(question) = wallet.memo_question() else { return };
+        let answer = Wallet::memo_ask(client, &question).await.expect("the node answers");
+        wallet.memo_apply(answer);
+    }
+    panic!("the notes are still not all fetched");
+}
+
+/// A note on a private payment. Both sides read it as it comes, and nobody else. A wallet that
+/// passed over the stretch it is in fetches it after, and so does one whose state an app of before
+/// there were notes saved. None goes to a public address, and a note costs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_payment_notes() {
+    kaspa_core::log::try_init_logger("INFO");
+    let params_path = std::env::temp_dir().join(format!("dahba-payment-notes-{}.json", std::process::id()));
+    std::fs::write(&params_path, r#"{"public_rewards": false}"#).unwrap();
+    let args = Args { override_params_file: Some(params_path.to_string_lossy().to_string()), ..args() };
+    let mut kaspad = Daemon::new_random_with_args(args, 10);
+    let client = kaspad.start().await;
+
+    let open = |phrase: &str, state: State| Wallet::new_without_tokens(phrase, NetworkType::Simnet, state).unwrap();
+    let (alice_phrase, bob_phrase) = (new_phrase(12).unwrap(), new_phrase(12).unwrap());
+    let mut alice = open(&alice_phrase, State::default());
+    let mut bob = open(&bob_phrase, State::default());
+    let mut carol = open(&new_phrase(12).unwrap(), State::default());
+    let nobody = open(&new_phrase(12).unwrap(), State::default());
+    let (alice_rewards, blank) = (alice.reward_addresses(), nobody.reward_addresses());
+    mine_privately(&client, &alice_rewards, 8).await;
+    mine_privately(&client, &blank, REWARD_ANCHOR_INTERVAL).await;
+    alice.sync(&client).await.unwrap();
+    let unit = alice.balance().private_spendable / 40;
+    assert!(unit > 0, "Alice has nothing to pay with");
+    let feerate = client.get_fee_estimate().await.unwrap().priority_bucket.feerate;
+
+    // Alice pays Bob privately with a note, and Carol without one
+    let note = "for the pizza on friday 🍕";
+    let to_bob = alice.parse_destination(&bob.private_address()).unwrap();
+    let without = alice.plan(Source::Private, to_bob.clone(), 5 * unit, feerate).unwrap();
+    let plan = alice.plan(Source::Private, to_bob.saying(note).unwrap(), 5 * unit, feerate).unwrap();
+    assert_eq!(plan.fee, without.fee, "a note costs nothing");
+    let said = alice.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    alice.sync(&client).await.unwrap();
+    let plan = alice.plan(Source::Private, alice.parse_destination(&carol.private_address()).unwrap(), 2 * unit, feerate).unwrap();
+    let unsaid = alice.send(&client, &plan).await.unwrap();
+    mine_privately(&client, &blank, 2).await;
+    for wallet in [&mut alice, &mut bob, &mut carol] {
+        wallet.sync(&client).await.unwrap();
+    }
+    assert_eq!((bob.balance().private, carol.balance().private), (5 * unit, 2 * unit));
+    assert_eq!((alice.state.memos.of(&said), bob.state.memos.of(&said)), (Some(note), Some(note)));
+    assert_eq!((alice.state.memos.of(&unsaid), carol.state.memos.of(&unsaid)), (None, None));
+    assert_eq!(carol.state.memos.of(&said), None, "nobody else reads it");
+    assert!(!alice.state.memos.lacks_some() && !bob.state.memos.lacks_some());
+
+    // None goes to a public address
+    let public = alice.parse_destination(&bob.public_address().to_string()).unwrap();
+    assert!(matches!(public.saying(note), Err(Error::MemoInPublic)));
+
+    // The chain goes a long way on. Bob's phrase in a wallet that passes over it finds the payment
+    // without its note, and fetches the note after.
+    mine_privately(&client, &blank, 3 * REWARD_ANCHOR_INTERVAL).await;
+    let mut passing = open(&bob_phrase, State::default());
+    passing.pass_over_rewards(true);
+    passing.sync(&client).await.unwrap();
+    assert!(passing.passed_over() > 0);
+    assert_eq!(passing.balance().private, 5 * unit);
+    assert_eq!(passing.state.memos.of(&said), None, "passed over, a payment of coins comes without its note");
+    assert!(passing.state.memos.lacks_some());
+    fetch_memos(&mut passing, &client).await;
+    assert_eq!(passing.state.memos.of(&said), Some(note));
+
+    // What an app of before there were notes saved of either side: opened, its notes are fetched
+    for (phrase, state) in [(&bob_phrase, &bob.state), (&alice_phrase, &alice.state)] {
+        let mut before = state.clone();
+        before.memos = Default::default();
+        let mut opened = open(phrase, before);
+        // An app reads on from it as soon as it is opened, and looks for the notes it lacks then
+        opened.sync(&client).await.unwrap();
+        assert!(opened.state.memos.of(&said).is_none() && opened.state.memos.lacks_some());
+        fetch_memos(&mut opened, &client).await;
+        assert_eq!((opened.state.memos.of(&said), opened.state.memos.of(&unsaid)), (Some(note), None));
+    }
+    let _ = std::fs::remove_file(&params_path);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn wallet_on_a_pruned_chain() {
     kaspa_core::log::try_init_logger("INFO");

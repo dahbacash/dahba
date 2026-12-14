@@ -7,8 +7,9 @@
 //! other: a wallet gives one to each processor core.
 //!
 //! What is read of an output is what says whose the note is and what it holds: its ephemeral key
-//! and the first [`NOTE_SIZE`] bytes of its ciphertext. The rest of the ciphertext is the memo,
-//! which this chain's wallets leave empty and do not read.
+//! and the first [`NOTE_SIZE`] bytes of its ciphertext. The rest of the ciphertext is the memo:
+//! the note a payment can carry for its two sides, which the wallet reads apart, of its own
+//! payments alone.
 
 use orchard::{
     Address, Note,

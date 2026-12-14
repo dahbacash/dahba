@@ -55,9 +55,15 @@ export type Info = {
 
 /**
  * Amounts are in the smallest unit: a millionth of a dollar. `step`, from a desk that says it: 1 seen
- * on its chain and being taken in, 2 taken in and being paid out on Dahba, 3 there.
+ * on its chain and being taken in, 2 taken in and being paid out on Dahba, 3 there. `fee`, from a
+ * desk that says it: what of `amount` is kept for the coins the payment in takes from the desk (the
+ * wallet gets the rest, see `lands`); `coins`, in sompi: what goes with it for the wallet's first
+ * network fees.
  */
-export type Deposit = { chain: Chain; amount: string; status: "arriving" | "done"; step?: number; id: string; at: number };
+export type Deposit = { chain: Chain; amount: string; fee?: string; coins?: string; status: "arriving" | "done"; step?: number; id: string; at: number };
+
+/** What of a payment in reaches the wallet, in the smallest unit: what was paid, less what was kept */
+export const lands = (deposit: Deposit): bigint => BigInt(deposit.amount) - BigInt(deposit.fee ?? "0");
 
 /** The addresses dollars are paid in at, one per chain, and the last payments in */
 export type Account = { address: string; solana: string; base: string; deposits: Deposit[] };

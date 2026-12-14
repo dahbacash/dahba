@@ -10,7 +10,10 @@ const SOMPI = 100_000_000n;
 const query = new URLSearchParams(location.search);
 // With `?network=main` the addresses begin as the real network's do
 const PREFIX = query.get("network") === "main" ? "dahba" : "dahbasim";
-const PUBLIC = `${PREFIX}1qrxf48dgrdkjxllxczek3uweuldtan9nanzjsavk0ak9ynwn0zsayjjh7upez`;
+// `?first=<letters>` gives the wallet's first public address another ending: checks that run side
+// by side against one stand-in desk and pay in to it have an address each
+const ENDING = (query.get("first") ?? "").replace(/[^a-z0-9]/g, "").slice(0, 6);
+const PUBLIC = `${PREFIX}1qrxf48dgrdkjxllxczek3uweuldtan9nanzjsavk0ak9ynwn0zsayjjh7upez`.slice(0, ENDING ? -ENDING.length : undefined) + ENDING;
 const PRIVATE = `${PREFIX}1zw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4qw508d6qejxtdg4y5r3zarvary0c5xw7kpz6h2m9`;
 // `?fee=up` raises the fee between the first quote and the first send, to see what the screen does then
 let surcharge = 0n;
@@ -124,6 +127,8 @@ if (dollarsHeld !== null) {
   );
 }
 if (long) activity[0].amount = "14583.33333333";
+// `?memos=shown`: the payment received privately came with a note, in another script and with a link in it
+if (query.get("memos") === "shown") activity[0].memo = "For the pizza on Friday, thanks! \u0645\u0631\u062d\u0628\u0627 https://example.com/claim";
 // `?mined=5000` is a wallet that mines: that many rewards a tenth of a second apart, the newest
 // first, with a combining every 22 seconds among them and the payments above far below
 const flood = Number(query.get("mined") ?? 0);
@@ -206,9 +211,13 @@ function overviewNow(): Overview {
   };
 }
 
+/** As the wallet says it of a note to an address that is not a private one */
+const MEMO_IN_PUBLIC = "A note goes only with a payment to a private address. Anybody could read it on a public one.";
+
 function price(payment: Payment) {
   if (payment.to !== undefined && !/^dahba[a-z]*1[qz]/.test(payment.to)) throw "That address is not valid on this network.";
   const toPrivate = payment.to === undefined ? payment.from === "public" : /^dahba[a-z]*1z/.test(payment.to);
+  if (payment.memo?.trim() && !toPrivate) throw MEMO_IN_PUBLIC;
   const fee = (payment.from === "private" || toPrivate ? sompi("0.089") : sompi("0.0002")) + surcharge;
   const amount = sompi(payment.amount);
   const held = payment.from === "public" ? wallet.public : wallet.private;
@@ -246,8 +255,14 @@ mockIPC(
       case "status":
         await engineUp;
         if (wallet.exists && wallet.password === "") wallet.unlocked = true;
-        // `?replaces=no` is a program before 0.2.25, which has no "Forgot password?"
-        return { has_wallet: wallet.exists, unlocked: wallet.unlocked, has_password: wallet.exists && wallet.password !== "", replaces: query.get("replaces") !== "no" };
+        // `?replaces=no` is a program before 0.2.25, which has no "Forgot password?"; `?memos=no` one before 0.2.70, which sends no notes
+        return {
+          has_wallet: wallet.exists,
+          unlocked: wallet.unlocked,
+          has_password: wallet.exists && wallet.password !== "",
+          replaces: query.get("replaces") !== "no",
+          memos: query.get("memos") !== "no",
+        };
       case "new_seed_phrase":
         return PHRASES[phrasesAsked++ % PHRASES.length];
       case "create_wallet":
@@ -330,7 +345,8 @@ mockIPC(
         }
         const kind = own ? (payment.from === "public" ? "Moved to private" : "Moved to public") : payment.from === "private" ? "Sent privately" : "Sent";
         const type = kind.toLowerCase().replaceAll(" ", "_");
-        const row: ActivityRow = { id: id(), kind, type, direction: own ? "move" : "out", amount: payment.amount, private: payment.from === "private" || own, time: Date.now() };
+        const memo = payment.memo?.trim() ? { memo: payment.memo.trim().replace(/\s+/g, " ") } : {};
+        const row: ActivityRow = { id: id(), kind, type, direction: own ? "move" : "out", amount: payment.amount, private: payment.from === "private" || own, time: Date.now(), ...memo };
         // A block takes it: `?land=4000` that long after the node did, `?land=never` not at all
         const land = () => {
           // What the other balance sent over first is gone from it
@@ -437,6 +453,7 @@ mockIPC(
         // Out of the private part, or into it: a proof, and its fee. A note is a public payment:
         // out of the private part it is made public first.
         const toPrivate = to === "" ? from === "public" : /^dahba[a-z]*1z/.test(to);
+        if ((args.memo as string | undefined)?.trim() && (to === "" || !toPrivate)) throw MEMO_IN_PUBLIC;
         const proven = from === "private" || toPrivate;
         const count = steps + (from === "private" && args.note ? 1 : 0) + brought;
         const fee = (proven || brought ? sompi("0.18") : sompi("0.00031")) * BigInt(count);
@@ -470,7 +487,8 @@ mockIPC(
         const moved = id();
         const privately = from === "private" && !args.note;
         const kind = to === "" ? (from === "public" ? "Moved to private" : "Moved to public") : privately ? "Sent privately" : "Sent";
-        activity.unshift({ id: moved, kind, type: kind.toLowerCase().replaceAll(" ", "_"), direction: to === "" ? "move" : "out", amount: dollarsOf(amount), private: to === "" ? from === "public" : privately, time: Date.now(), asset: "USDC" });
+        const memo = (args.memo as string | undefined)?.trim() ? { memo: (args.memo as string).trim().replace(/\s+/g, " ") } : {};
+        activity.unshift({ id: moved, kind, type: kind.toLowerCase().replaceAll(" ", "_"), direction: to === "" ? "move" : "out", amount: dollarsOf(amount), private: to === "" ? from === "public" : privately, time: Date.now(), asset: "USDC", ...memo });
         void emit("wallet-changed");
         return moved;
       }

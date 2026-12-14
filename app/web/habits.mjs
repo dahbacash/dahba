@@ -25,6 +25,8 @@ await server.listen();
 const base = `http://localhost:${PORT}/`;
 const PASSWORD = "password";
 const PHRASE = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+// A private address, to which a payment can carry a note
+const PRIVATE = "dahba1zw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4qw508d6qejxtdg4y5r3zarvary0c5xw7kpz6h2m9";
 
 let failed = 0;
 const check = (what, ok, seen = "") => {
@@ -297,6 +299,14 @@ async function zooms(browser, name) {
       await page.locator("dialog[open] .sheet").waitFor();
       await page.waitForTimeout(250);
       await look(window);
+      // The note a payment to a private address can carry: its box is there once pressed
+      if (window === "Send") {
+        at = "opening a note in Send";
+        await page.locator("dialog[open] .form:not([inert] *) .address-input input").first().fill(PRIVATE);
+        await page.locator("dialog[open] .add-memo").click();
+        await page.locator("dialog[open] .memo-input").waitFor();
+        await look("Send, a note");
+      }
       // The window's other coin, where it has a pick of coins
       const other = page.locator('dialog[open] [aria-label="Coin"] button:not(.on)').first();
       if (await other.isVisible().catch(() => false)) {
@@ -316,6 +326,42 @@ async function zooms(browser, name) {
     check(`${tag} the boxes' letters were all looked at`, false, `after ${at}: ${error.message.split("\n")[0].slice(0, 200)}`);
   }
   await context.close();
+}
+
+/**
+ * The page and its windows end at the screen's bottom edge, and not past it. Added to an iPhone's
+ * home screen the page reaches under the status bar, and iOS often starts it with that strip left
+ * out of the height it gives: the bottom bar and every window would stand a status bar's height
+ * above the edge, over an empty strip, so the page adds the strip back (`--tall` in web.css). No
+ * browser these tests run does what iOS does. What is checked is the
+ * other side: in a browser that counts the whole screen, also with a strip under a status bar
+ * (Chromium draws one where it is told to), nothing ends above the edge or below it.
+ */
+async function fills(browser, name) {
+  for (const strip of name === "chromium" ? [false, true] : [false]) {
+    const what = `${name}, phone${strip ? ", a strip under a status bar" : ""}:`;
+    const context = await browser.newContext({ viewport: { width: 390, height: 780 }, hasTouch: true });
+    const page = await context.newPage();
+    if (strip) await (await context.newCDPSession(page)).send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 62, bottom: 34 } });
+    const ends = () =>
+      page.evaluate(() => {
+        const end = (selector) => Math.round(document.querySelector(selector)?.getBoundingClientRect().bottom ?? -1);
+        return `page ${end("html")}, bottom bar ${end(".sidebar")}, window ${end("dialog[open]")}, screen ${innerHeight}`;
+      });
+    const edge = (seen) => new Set(seen.match(/\d+/g)).size === 1;
+    try {
+      await page.goto(`${base}?shell=web&network=main&password=none&reading=never`);
+      await page.locator(".nav.active").waitFor();
+      await page.locator(".actions .btn", { hasText: "Receive" }).first().click();
+      await page.locator("dialog[open] .sheet").waitFor();
+      await page.waitForTimeout(400);
+      const seen = await ends();
+      check(`${what} the page, the bottom bar and a window end at the screen's bottom edge`, edge(seen), seen);
+    } catch (error) {
+      check(`${what} the bottom edge was looked at`, false, error.message.split("\n")[0].slice(0, 200));
+    }
+    await context.close();
+  }
 }
 
 /**
@@ -405,6 +451,44 @@ async function pulls(browser, name, phone) {
     check(`${tag} no error on the page`, errors.length === 0, errors.join(" | "));
   } catch (error) {
     check(`${tag} the pull's checks ran to their end`, false, error.message.split("\n")[0].slice(0, 200));
+  }
+  await context.close();
+}
+
+/**
+ * A payment's note in Transactions: somebody's own words, so no link however they read, marked
+ * with the mouse as any text is (and that leaves it as it was), cut at the line's end, and whole
+ * at a press, for a phone has no pointer to rest on it. The stand-in's first row has one.
+ */
+async function notes(browser, name, phone) {
+  const tag = `${name}${phone ? ", phone" : ""}, a payment's note:`;
+  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 780 } : { width: 1100, height: 800 }, hasTouch: phone });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message.slice(0, 140)));
+  try {
+    await page.goto(`${base}?shell=web&network=main&reading=never&memos=shown#transactions`);
+    await page.locator("input[type=password]").first().fill(PASSWORD);
+    await page.keyboard.press("Enter");
+    const note = page.locator(".table .memo .memo-said").first();
+    await note.waitFor();
+    await page.waitForTimeout(250);
+    const whole = () => note.evaluate((one) => one.classList.contains("whole"));
+    const cut = () => note.evaluate((one) => one.scrollWidth > one.clientWidth + 1);
+    const lines = async () => Math.round((await note.boundingBox()).height / parseFloat(await note.evaluate((one) => getComputedStyle(one).lineHeight)));
+    check(`${tag} its words are no link`, (await page.locator(".table .memo a").count()) === 0 && (await note.innerText()).includes("https://"));
+    check(`${tag} its words are marked with the mouse`, (await marked(page, note)).startsWith("For the pizza"));
+    check(`${tag} and marking them leaves it as it was`, !(await whole()));
+    if (phone) check(`${tag} a long one is cut at the line's end`, (await cut()) && (await lines()) === 1);
+    await note.click();
+    check(`${tag} a press shows it whole`, (await whole()) && !(await cut()) && (await lines()) >= (phone ? 2 : 1), `${await lines()} lines`);
+    const wider = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+    check(`${tag} and the page is no wider for it`, !wider);
+    await note.click();
+    check(`${tag} a press again, one line`, !(await whole()) && (await lines()) === 1);
+    check(`${tag} no error on the page`, errors.length === 0, errors.join(" | "));
+  } catch (error) {
+    check(`${tag} its checks ran to their end`, false, error.message.split("\n")[0].slice(0, 200));
   }
   await context.close();
 }
@@ -598,7 +682,9 @@ async function run(name, phone) {
   }
   await scans(browser, name, phone);
   if (phone) await zooms(browser, name);
+  if (phone) await fills(browser, name);
   await pulls(browser, name, phone);
+  await notes(browser, name, phone);
   // Chromium reads codes itself: the page's own reader, which an iPhone gets, is tried there too
   if (phone && name === "chromium") await scans(browser, name, phone, true);
   await browser.close();

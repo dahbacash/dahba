@@ -149,25 +149,39 @@ export class FakeKeeper implements Keeper {
   }
 }
 
+/**
+ * What a deposit pays at the stand-ins' price, 0.000125 dollars a coin, ten times over, in
+ * millionths: for the hand-out alone, to a public address 1.11 coins and to a private one 0.11; the
+ * first deposit, with the gift, 3.22 and 2.22 coins
+ */
+export const FEE = { public: 1_400n, private: 200n, publicFirst: 4_100n, privateFirst: 2_800n };
+
+/** A private address, made up: as the networks write one, `z` after the `1` */
+export const PRIVATE = "dahba1zw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4qw508d6qejxtdg4y5r3zarvary0c5xw7kpz6h2m9";
+
 export function world(sides: FakeSide[]) {
   const book = new Book(":memory:");
   const keeper = new FakeKeeper();
   let clock = 1_000n;
   const lines: string[] = [];
+  // The market's price as the keeper last said it; a test takes it away to have none
+  const market: { price: number | undefined } = { price: 0.000125 };
   const made: World = {
     book,
     keeper,
     sides: new Map(sides.map((side) => [side.chain, side])),
-    settings: { leastDeposit: USD, gift: 200_000_000n, requestDepth: 100, fixedDepth: 12 },
+    settings: { leastDeposit: USD, gift: 200_000_000n, networkFee: 11_000_000n, markup: 10, requestDepth: 100, fixedDepth: 12 },
+    price: () => market.price,
     now: () => clock++,
     log: (line) => lines.push(line),
   };
-  const account = (name: string) => {
+  // A public address unless it is given one, as the keeper writes it
+  const account = (name: string, address = `dahba:${name}`) => {
     const slot = book.nextSlot();
-    book.addAccount({ slot, dahba_address: `dahba:${name}`, solana_owner: `So${name}`, solana_account: `SoAta${name}`, evm_address: `0x${name}`, created_at: 1n });
+    book.addAccount({ slot, dahba_address: address, solana_owner: `So${name}`, solana_account: `SoAta${name}`, evm_address: `0x${name}`, created_at: 1n });
     return book.accountAt(slot)!;
   };
   stopped.clear();
-  return { world: made, book, keeper, lines, account };
+  return { world: made, book, keeper, lines, account, market };
 }
 

@@ -263,15 +263,20 @@ for (const [name, width, height, query, surface] of [
 // From "Sending" to "On its way" to "Sent" only the ring, the word and the id change: nothing moves,
 // no line breaks in two, the window's own heading says nothing. The explorer's mark once came in
 // late and broke the id's line, which pushed the tick and the amount up; the heading changed twice.
+// A private address, to which a payment can carry a note, and a note longer than a line of a phone
+const PRIVATE_TO = "dahba1zw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4qw508d6qejxtdg4y5r3zarvary0c5xw7kpz6h2m9";
+const NOTE = "For the pizza on Friday, thanks a lot, and for the drinks after it at the bar";
 for (const [name, width, height, query, surface] of [
   ["window", 1080, 720, WALLET],
   ["phone", 390, 780, `shell=web&${WALLET}`],
   ["popup", 380, 600, `shell=web&${WALLET}`, "popup"],
   ["narrowest panel", 320, 600, `shell=web&${WALLET}`, "panel"],
 ]) {
-  for (const [what, coin, network, to, amount, ends] of [
+  for (const [what, coin, network, to, amount, ends, memo] of [
     ["a payment of coins", "DAH", "", "dahba1qr0lr4ml9fn3chekrqmjdkergxl93l4wrk3dankcgvjq776s9wn9jkdskewva", "1250", "Sent"],
     ["dollars paid out on Solana", "USDC", "Solana", "So11111111111111111111111111111111111111112", "20", ""],
+    // The window takes the room of a note at the press of "+ Add note", and nothing moves after that
+    ["a private payment with a note", "DAH", "", PRIVATE_TO, "5", "Sent", NOTE],
   ]) part(async (check) => {
     const page = await browser.newPage({ viewport: { width, height } });
     const said = `${name}: the end of ${what}`;
@@ -295,6 +300,21 @@ for (const [name, width, height, query, surface] of [
       const form = open.locator(".stack > .form");
       await form.locator("input.mono").fill(to);
       await form.locator(".amount-input input").fill(amount);
+      if (memo) {
+        await page.waitForTimeout(300);
+        await form.locator(".add-memo").click({ timeout: 5000 });
+        await form.locator(".memo-input").waitFor({ timeout: 2000 });
+        await page.waitForTimeout(300);
+        const opened = (await open.boundingBox()).height;
+        await form.locator(".memo-input").fill(memo);
+        await page.waitForTimeout(700);
+        const typed = (await open.boundingBox()).height;
+        check(`${said}: the window takes the note's room at the press, and keeps it as the note is typed`, Math.abs(typed - opened) <= 1, `${opened} then ${typed}`);
+        const lost = await covered(page);
+        check(`${said}: nothing lies over what is pressed, with the note's box open`, lost.length === 0, lost.join(", "));
+        const cut = await under(page);
+        check(`${said}: and the window is there whole`, cut.hidden <= 0 && cut.lost.length === 0, `${cut.hidden}px under its lower edge ${cut.lost.join(", ")}`);
+      }
       await page.waitForTimeout(700);
       const tall = (await open.boundingBox()).height;
       const pressed = Date.now();
@@ -334,6 +354,16 @@ for (const [name, width, height, query, surface] of [
       check(`${said}: the window is as tall as the form was, and there whole`, Math.abs(way.window - tall) <= 1 && way.under <= 0, `${tall} then ${way.window}, ${way.under}px under its edge`);
       check(`${said}: each line of the card is one line, inside the card`, way.broken.length === 0 && way.over.length === 0, [...way.broken, ...way.over].join(", "));
       check(`${said}: the card stands right over Done`, way.gap >= 0 && way.gap <= 16, `${way.gap}px`);
+      // The amount has its coin's mark, and dollars paid out on another network say which, by its mark and its name
+      const marks = await open.evaluate((dialog) => {
+        const end = dialog.querySelector(".sheet > .form > .done");
+        return {
+          coin: [...end.querySelectorAll(".sum .coin-logo")].filter((mark) => mark.getBoundingClientRect().width >= 20).length,
+          on: end.querySelector(".on")?.textContent.replace(/\s+/g, " ").trim() ?? "",
+          chain: [...end.querySelectorAll(".on .chain-logo")].filter((mark) => mark.getBoundingClientRect().width >= 14).length,
+        };
+      });
+      check(`${said}: the amount has its coin's mark${network ? `, and "on ${network}" its network's` : ""}`, marks.coin === 1 && (network ? marks.on === `on ${network}` && marks.chain === 1 : marks.on === ""), JSON.stringify(marks));
       if (ends) {
         await open.locator(".tick:not(.coming)").waitFor({ timeout: 8000 });
         await page.waitForTimeout(900);
@@ -350,6 +380,253 @@ for (const [name, width, height, query, surface] of [
     await page.close();
   });
 }
+
+/* ---------- the end of a payment in ---------- */
+
+// Dollars paid in while Receive is open: the window turns into what came, in its middle. Where the
+// desk kept a fee for the coins the payment took from it, a card over Done says what was sent, the
+// fee, and the coins that came with it for the first network fees: sent less the fee is what came.
+// Each size pays in to an address of its own (`first`), so that the parts that run beside it on
+// the same stand-in desk see none of it, and each is an address's first payment in.
+for (const [index, [name, width, height, query, surface]] of [
+  ["window", 1080, 720, WALLET],
+  ["phone", 390, 780, `shell=web&${WALLET}`],
+  ["popup", 380, 600, `shell=web&${WALLET}`, "popup"],
+  ["narrowest panel", 320, 600, `shell=web&${WALLET}`, "panel"],
+].entries()) part(async (check) => {
+  const page = await browser.newPage({ viewport: { width, height } });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message.slice(0, 140)));
+  const said = `${name}: the end of a payment in`;
+  try {
+    await page.goto(`${base}?${query}&first=in${index}`);
+    await page.locator(".nav.active").waitFor();
+    if (surface) {
+      await page.evaluate(
+        ([styles, surface]) => {
+          document.documentElement.dataset.surface = surface;
+          document.head.appendChild(Object.assign(document.createElement("style"), { textContent: styles }));
+        },
+        [extensionStyles, surface],
+      );
+    }
+    await page.locator(".page .actions.four").waitFor({ timeout: 8000 });
+    await page.locator(".page .actions .btn", { hasText: "Receive" }).first().click({ timeout: 5000 });
+    const open = page.locator("dialog[open]");
+    await open.locator(".segments button", { hasText: "USDC" }).first().click({ timeout: 5000 });
+    // The wallet's own public address, which the dollars are paid in for
+    await open.locator(".segments button", { hasText: "Dahba" }).first().click({ timeout: 5000 });
+    const turn = open.locator(".private-line:not(.spare) .switch");
+    if (await turn.count()) await turn.setChecked(false);
+    await page.waitForTimeout(500);
+    const address = (await open.locator(".address").innerText()).trim();
+    await open.locator(".segments button", { hasText: "Solana" }).first().click({ timeout: 5000 });
+    await page.waitForTimeout(500);
+    const paid = await fetch(`${DESK}/try/deposit`, { method: "POST", body: JSON.stringify({ address, amount: "40000000" }) }).then((answer) => answer.json());
+    check(`${said}: the stand-in desk took 40 dollars, kept a fee and sends coins with them`, paid.fee === "4100" && paid.coins === "200000000", JSON.stringify(paid));
+    await open.locator(".done h1", { hasText: "Received" }).waitFor({ timeout: 10000 });
+    await page.evaluate(() => {
+      for (const one of document.getAnimations()) if (one.effect?.getComputedTiming().iterations !== Infinity) one.finish();
+    });
+    await page.waitForTimeout(400);
+    const end = await open.evaluate((dialog) => {
+      const card = dialog.querySelector(".done + .lines");
+      const rows = card ? [...card.querySelectorAll(".row")] : [];
+      return {
+        sum: dialog.querySelector(".done .sum")?.textContent.trim().replace(/\s+/g, " ") ?? "",
+        lines: rows.map((row) => [...row.children].map((one) => one.textContent.trim().replace(/\s+/g, " "))),
+        broken: rows.filter((row) => row.getBoundingClientRect().height > 26).map((row) => row.textContent.trim().slice(0, 20)),
+        over: card ? [...card.querySelectorAll(".row > *")].filter((one) => one.getBoundingClientRect().right > card.getBoundingClientRect().right - 8).map((one) => one.textContent.trim().slice(0, 20)) : [],
+        gap: card ? Math.round(dialog.querySelector(".foot").getBoundingClientRect().top - card.getBoundingClientRect().bottom) : null,
+        under: dialog.scrollHeight - dialog.clientHeight,
+      };
+    });
+    check(`${said}: it says what came: what was sent, less the fee`, end.sum === "39.9959 USDC", end.sum);
+    const [sent, fee, coins] = end.lines;
+    check(
+      `${said}: the card says what was sent, the fee, and the coins for network fees`,
+      end.lines.length === 3 && sent.join("|") === "Sent|40.00 USDC" && fee.join("|") === "Deposit fee|0.0041 USDC" && coins[0] === "For network fees" && /^2 DAH\b/.test(coins[1]),
+      JSON.stringify(end.lines),
+    );
+    check(`${said}: each line of the card is one line, inside the card`, end.broken.length === 0 && end.over.length === 0, [...end.broken, ...end.over].join(", "));
+    check(`${said}: the card stands right over Done`, end.gap !== null && end.gap >= 0 && end.gap <= 16, `${end.gap}px`);
+    if (height >= 600) check(`${said}: the window is there whole`, end.under <= 0, `${end.under}px under its lower edge`);
+    const lost = await covered(page);
+    check(`${said}: nothing lies over Done`, lost.length === 0, lost.join(", "));
+    await open.locator(".foot .btn", { hasText: "Done" }).click({ timeout: 5000 });
+    check(`${said}: Done closes it`, await open.waitFor({ state: "detached", timeout: 5000 }).then(() => true, () => false));
+    check(`${said}: no error on the page`, errors.length === 0, errors.join(" | "));
+  } catch (error) {
+    check(`${said}: ran to its end`, false, error.message.split("\n")[0].slice(0, 200));
+  }
+  await page.close();
+});
+
+// Dollars paid in on another chain end on "Received": the amount with USD Coin's mark, and under it
+// the chain they were paid on, by its mark and its name: "on Solana". It once said "from Solana",
+// as if Solana had paid them. The desk is played here: the payment is on its way until the window
+// says so, and then there.
+for (const [name, width, height, query, surface] of [
+  ["window", 1080, 720, WALLET],
+  ["narrowest panel", 320, 600, `shell=web&${WALLET}`, "panel"],
+]) part(async (check) => {
+  const page = await browser.newPage({ viewport: { width, height } });
+  const said = `${name}: the end of dollars paid in on Solana`;
+  try {
+    let there = false;
+    const account = (status) => JSON.stringify({ address: "", solana: "So11111111111111111111111111111111111111112", base: `0x${"ab".repeat(20)}`, deposits: status ? [{ chain: "solana", amount: "40000000", status, step: status === "done" ? 3 : 1, id: "in-1", at: Date.now() }] : [] });
+    const anyone = { "access-control-allow-origin": "*" };
+    await page.route(`${DESK}/deposit-address`, (route) =>
+      route.request().method() === "OPTIONS"
+        ? route.fulfill({ status: 204, headers: { ...anyone, "access-control-allow-headers": "content-type", "access-control-allow-methods": "POST" } })
+        : route.fulfill({ headers: { ...anyone, "content-type": "application/json" }, body: account(null) }),
+    );
+    // Its line is opened anew every half second, and says what the payment is at that moment
+    await page.route(`${DESK}/live?*`, (route) =>
+      route.fulfill({ headers: { ...anyone, "content-type": "text/event-stream" }, body: `retry: 500\n\nevent: account\ndata: ${account(there ? "done" : "arriving")}\n\n` }),
+    );
+    await page.goto(`${base}?${query}`);
+    await page.locator(".page .actions.four").waitFor({ timeout: 8000 });
+    if (surface) {
+      await page.evaluate(
+        ([styles, surface]) => {
+          document.documentElement.dataset.surface = surface;
+          document.head.appendChild(Object.assign(document.createElement("style"), { textContent: styles }));
+        },
+        [extensionStyles, surface],
+      );
+    }
+    await page.locator(".page .actions .btn", { hasText: "Receive" }).first().click({ timeout: 5000 });
+    const open = page.locator("dialog[open]");
+    await open.locator(".segments button", { hasText: "USDC" }).first().click({ timeout: 5000 });
+    await open.locator(".segments button", { hasText: "Solana" }).first().click({ timeout: 5000 });
+    // The window has seen it on its way (its note says how far it is), and then it is there
+    await open.locator(".foot .note", { hasText: "40.00 USDC" }).waitFor({ timeout: 15000 });
+    there = true;
+    await open.locator(".done h1", { hasText: "Received" }).waitFor({ timeout: 15000 });
+    await page.waitForTimeout(600);
+    const end = await open.evaluate((dialog) => {
+      const done = dialog.querySelector(".done");
+      const card = dialog.getBoundingClientRect();
+      return {
+        sum: done.querySelector(".sum")?.textContent.replace(/\s+/g, " ").trim() ?? "",
+        on: done.querySelector(".on")?.textContent.replace(/\s+/g, " ").trim() ?? "",
+        coin: [...done.querySelectorAll(".sum .coin-logo")].filter((mark) => mark.getBoundingClientRect().width >= 20).length,
+        chain: [...done.querySelectorAll(".on .chain-logo")].filter((mark) => mark.getBoundingClientRect().width >= 14).length,
+        lines: [...done.querySelectorAll(".sum, .on")].filter((line) => line.getBoundingClientRect().height > 26 || line.getBoundingClientRect().right > card.right).length,
+      };
+    });
+    check(`${said}: it says "Received", the amount with USD Coin's mark, and "on Solana" with Solana's`, end.sum === "40.00 USDC" && end.on === "on Solana" && end.coin === 1 && end.chain === 1, JSON.stringify(end));
+    check(`${said}: each of those is one line, inside the window`, end.lines === 0, JSON.stringify(end));
+    await open.locator(".foot .btn", { hasText: "Done" }).click({ timeout: 5000 });
+    check(`${said}: Done closes it`, await open.waitFor({ state: "detached", timeout: 5000 }).then(() => true, () => false));
+  } catch (error) {
+    check(`${said}: ran to its end`, false, error.message.split("\n")[0].slice(0, 200));
+  }
+  await page.close();
+});
+
+/* ---------- Home lists the coins by what they are worth ---------- */
+
+// The coin the wallet holds the most of in dollars comes first: the dollars, where they are worth
+// more than the coins, and the coins where they are worth more. A Home drawn anew before the
+// wallet has said what it holds keeps the order it had, so nothing swaps places as the figures come.
+part(async (check) => {
+  const page = await browser.newPage({ viewport: { width: 1080, height: 720 } });
+  const said = "Home's list";
+  const order = () => page.locator(".balances .coin").evaluateAll((rows) => rows.map((row) => row.querySelector(".coin-name")?.firstChild?.textContent?.trim()).join(" > "));
+  // The stand-in wallet's coins are worth $0.33
+  const wallet = (dollars, more = "") => `${base}?${WALLET.replace("dollars=250&private=40", `dollars=${dollars}`)}${more}`;
+  // The figures take their time on a busy computer: an order is waited for, for as long as that may take
+  const comesTo = (want) =>
+    page
+      .waitForFunction((want) => [...document.querySelectorAll(".balances .coin")].map((row) => row.querySelector(".coin-name")?.firstChild?.textContent?.trim()).join(" > ") === want, want, { timeout: 15000 })
+      .then(() => true, () => false);
+  try {
+    await page.goto(wallet("0.1"));
+    await page.locator(".page .actions.four").waitFor({ timeout: 8000 });
+    await page.locator(".balances .coin .amount:not(:has(.unread))").first().waitFor({ timeout: 15000 });
+    check(`${said}: $0.33 of coins over $0.10 of dollars`, await comesTo("Dahba > USD Coin"), await order());
+    // The same page anew, with dollars worth more: from the order it had to the other one
+    await page.goto(wallet("250"));
+    await page.locator(".page .actions.four").waitFor({ timeout: 8000 });
+    check(`${said}: $250 of dollars over $0.33 of coins`, await comesTo("USD Coin > Dahba"), await order());
+    // Drawn anew with what it holds of dollars coming three seconds late: the order it had all along
+    await page.goto(wallet("250", "&holds=3000"));
+    const seen = new Set();
+    for (let look = 0; look < 40; look += 1) {
+      const now = await order().catch(() => "");
+      if (now) seen.add(now);
+      await page.waitForTimeout(100);
+    }
+    check(`${said}: a Home drawn before its figures are in keeps the order it had`, [...seen].join(" | ") === "USD Coin > Dahba", [...seen].join(" | "));
+  } catch (error) {
+    check(`${said}: ran to its end`, false, error.message.split("\n")[0].slice(0, 200));
+  }
+  await page.close();
+});
+
+// Dollars on Dahba to a private address carry a note as coins do. Their form keeps the room of
+// the two lines a payout on Solana or Base has, and "+ Add note" and its box stand in it: the
+// window does not move from the empty form to the note typed, nor at the end of the payment, and
+// it is there whole. (On the stand-in a payment of dollars on Dahba goes from "Sending" to "Sent".)
+for (const [name, width, height, query, surface] of [
+  ["window", 1080, 720, WALLET],
+  ["phone", 390, 780, `shell=web&${WALLET}`],
+  ["popup", 380, 600, `shell=web&${WALLET}`, "popup"],
+  ["narrowest panel", 320, 600, `shell=web&${WALLET}`, "panel"],
+]) part(async (check) => {
+  const page = await browser.newPage({ viewport: { width, height } });
+  const said = `${name}: dollars paid privately with a note`;
+  try {
+    await page.goto(`${base}?${query}&land=1500`);
+    await page.locator(".nav.active").waitFor();
+    if (surface) {
+      await page.evaluate(
+        ([styles, surface]) => {
+          document.documentElement.dataset.surface = surface;
+          document.head.appendChild(Object.assign(document.createElement("style"), { textContent: styles }));
+        },
+        [extensionStyles, surface],
+      );
+    }
+    await page.locator(".page .actions.four").waitFor({ timeout: 8000 });
+    await page.locator(".page .actions .btn", { hasText: "Send" }).first().click({ timeout: 5000 });
+    const open = page.locator("dialog[open]");
+    await open.locator(".segments button", { hasText: "USDC" }).first().click({ timeout: 5000 });
+    await open.locator(".segments button", { hasText: "Dahba" }).first().click({ timeout: 5000 });
+    const form = open.locator(".stack > .form");
+    const tall = () => open.evaluate((dialog) => Math.round(dialog.getBoundingClientRect().height));
+    await page.waitForTimeout(300);
+    const empty = await tall();
+    await form.locator("input.mono").fill(PRIVATE_TO);
+    await form.locator(".amount-input input").fill("5");
+    await page.waitForTimeout(700);
+    const before = await tall();
+    await form.locator(".add-memo").click({ timeout: 5000 });
+    await form.locator(".memo-input").waitFor({ timeout: 2000 });
+    await page.waitForTimeout(300);
+    const opened = await tall();
+    await form.locator(".memo-input").fill(NOTE);
+    await page.waitForTimeout(700);
+    const typed = await tall();
+    check(`${said}: the window does not move, from the empty form to the note typed`, empty === before && before === opened && opened === typed, `${empty}, filled in ${before}, at the press ${opened}, typed ${typed}`);
+    const lost = await covered(page);
+    check(`${said}: nothing lies over what is pressed`, lost.length === 0, lost.join(", "));
+    const cut = await under(page);
+    check(`${said}: the window is there whole, its main button in sight`, cut.hidden <= 0 && cut.lost.length === 0, `${cut.hidden}px under its lower edge ${cut.lost.join(", ")}`);
+    await form.locator(".foot .btn").click({ timeout: 5000 });
+    await open.locator(".done h1", { hasText: "Sent" }).waitFor({ timeout: 15000 });
+    await page.waitForTimeout(600);
+    const end = await under(page);
+    check(`${said}: it ends on "Sent", as tall as it was and whole`, (await tall()) === typed && end.hidden <= 0, `${typed} then ${await tall()}, ${end.hidden}px under its edge`);
+    await open.locator(".foot .btn", { hasText: "Done" }).click({ timeout: 5000 });
+    check(`${said}: Done closes it`, await open.waitFor({ state: "detached", timeout: 5000 }).then(() => true, () => false));
+  } catch (error) {
+    check(`${said}: ran to its end`, false, error.message.split("\n")[0].slice(0, 200));
+  }
+  await page.close();
+});
 
 /* ---------- a payment is made behind its window ---------- */
 

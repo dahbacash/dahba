@@ -6,11 +6,33 @@
   display: none;
 }
 
+:root {
+  /*
+   * The part of the screen that is really free on a phone, with its bars showing or hidden.
+   *
+   * Opened from an iPhone's home screen the page reaches under the status bar, but iOS often starts
+   * it with that strip left out of the height it gives (and says it is no home-screen app), until
+   * something like the keyboard makes it count again, and until then the bottom bar would stand a
+   * status bar's height above the screen's edge, over an empty strip. So the strip is added, and
+   * the whole screen is the most it can be. Where nothing reaches under the status bar (a
+   * browser's tab, the extension, a computer) the strip is 0 and this is the free part as it
+   * always was.
+   */
+  --tall: min(100lvh, calc(100dvh + env(safe-area-inset-top, 0px)));
+}
+
+/* A window over the page reaches the same edge: from the one the browser counts to, down to it.
+   Before 2024 a browser gave the dimmed part behind a window none of the page's values: there it
+   stays where it was. */
+.dialog,
+.dialog::backdrop {
+  bottom: calc(100dvh - var(--tall, 100dvh));
+}
+
 html,
 body,
 #root {
-  /* The part of the screen that is really free on a phone, with its bars showing or hidden */
-  height: 100dvh;
+  height: var(--tall);
 }
 
 /*
@@ -427,6 +449,12 @@ body {
     font-size: 12px;
   }
 
+  /* A payment's note, on a line of its own under the two */
+  .table .memo {
+    grid-area: 3 / 2 / 4 / 4;
+    min-width: 0;
+  }
+
   /* The balances to choose from, one over the other: an amount of any length has the whole width.
      A choice of coin or of network is short words and stays side by side, as it is in Receive. */
   .form .segments:not(.across) {
@@ -461,7 +489,7 @@ body {
   .dialog {
     width: 100%;
     max-width: 100%;
-    max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px));
+    max-height: calc(var(--tall) - 24px - env(safe-area-inset-top, 0px));
     margin: auto 0 0;
     border-width: 1px 0 0;
     border-radius: 18px 18px 0 0;
@@ -475,7 +503,7 @@ body {
   /* A short screen (the extension's popup): the window takes all the height but a sliver */
   @media (max-height: 710px) {
     .dialog {
-      max-height: calc(100dvh - 8px - env(safe-area-inset-top, 0px));
+      max-height: calc(var(--tall) - 8px - env(safe-area-inset-top, 0px));
     }
 
     .sheet {

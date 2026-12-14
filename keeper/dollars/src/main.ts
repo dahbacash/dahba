@@ -125,6 +125,10 @@ const world: World = {
   settings: {
     leastDeposit: whole("LEAST_DEPOSIT", "10000"),
     gift: whole("GIFT", "200000000"),
+    // What a deposit pays for the keeper's coins: ten times their worth at the market's price, the
+    // network fee of each of the keeper's payments taken to be 0.11 coins (see flow.ts `termsOf`)
+    networkFee: whole("NETWORK_FEE", "11000000"),
+    markup: Number(whole("MARKUP", "10")),
     // Dollars leave on the other chain, which nothing takes back, once the request cannot drop out
     // of Dahba's chain again: a fixed point of the network's key covers it (the keeper says so).
     // That is some twelve seconds after it was made, 120 blocks: the signing node signs every
@@ -135,9 +139,15 @@ const world: World = {
     // the network's no depth is safe, and a deeper one costs such a miner the more.
     requestDepth: Number(whole("REQUEST_DEPTH", "1500")),
   },
+  // The runner keeps what the keeper said last, and is there before the first turn asks this
+  price: () => runner.status?.market?.price,
   now: () => BigInt(Math.floor(Date.now() / 1000)),
   log,
 };
+if (world.settings.markup < 1) {
+  console.error("MARKUP is less than one: deposits would not pay for the keeper's coins.");
+  process.exit(2);
+}
 
 const pushed = { solana: !!process.env.SOLANA_WS?.trim(), base: !!process.env.BASE_WS?.trim() };
 // With no hints from a chain, an address its wallet asked for is looked at for a quarter of an hour

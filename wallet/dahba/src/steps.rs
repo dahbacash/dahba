@@ -672,6 +672,7 @@ mod tests {
         OwnedNote, State,
         state::Utxo,
         token::TokenState,
+        token_send::{FUEL, OPENS},
         tokens::{Holding, TokenPool},
     };
     use kaspa_consensus_core::{constants::SOMPI_PER_KASPA, network::NetworkType, tx::TransactionOutpoint};
@@ -797,6 +798,124 @@ mod tests {
         let step = wallet.next_token_payment_step(id, TokenFrom::PrivateFirst, &to, 70, note, 1.0).unwrap();
         assert!(matches!(&step, TokenStep::Gather(plan) if plan.source == Source::Private && plan.amount == 10), "{step:?}");
         assert!(wallet.forecast_token_payment(id, TokenFrom::PrivateFirst, &to, 70, note, 1.0).is_ok());
+    }
+
+    /// One dollar of [`crate::token::tests::pooled`], in its smallest unit
+    const DOLLAR: u64 = 1_000_000;
+    const COIN: u64 = SOMPI_PER_KASPA;
+
+    /// A private note of `value` at the next place of `tree`, which is then what spends are proven
+    /// against
+    fn private_note(tree: &mut crate::tree::NoteTree, value: u64, mark: u8) -> OwnedNote {
+        let mut leaf = [0; 32];
+        leaf[8] = mark;
+        let position = tree.append(&leaf, true).unwrap();
+        tree.set_anchor();
+        let mut nullifier = [mark; 32];
+        nullifier[..8].copy_from_slice(&position.to_le_bytes());
+        OwnedNote { recipient: vec![], value, rho: [0; 32], rseed: [0; 32], position, nullifier }
+    }
+
+    /// A wallet as a first deposit of dollars to its private address leaves it: 40 dollars private,
+    /// and the 2 coins the desk gives with a first deposit, private too. Nothing public.
+    fn first_private_deposit() -> (Wallet, Hash) {
+        let mut wallet = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
+        wallet.state.tokens.followed = true;
+        let descriptor = crate::token::tests::pooled();
+        let id = descriptor.id();
+        let market =
+            Holding { token: id, state: TokenState::market((1_000_000 * DOLLAR) as i64, 0), coins: descriptor.pool_coins, daa_score: 0, path: None };
+        wallet.state.tokens.known.insert(id, descriptor);
+        wallet.state.tokens.holdings.insert(TransactionOutpoint::new(Hash::from_u64_word(1), 0), market);
+        let reserve = Holding { token: id, state: TokenState::reserve(40 * DOLLAR as i64, id), coins: RESERVE_COINS, daa_score: 0, path: None };
+        wallet.state.tokens.holdings.insert(TransactionOutpoint::new(Hash::from_u64_word(2), 0), reserve);
+        let mut pool = TokenPool { followed: true, ..TokenPool::default() };
+        let dollars = private_note(&mut pool.tree, 40 * DOLLAR, 1);
+        pool.notes.insert(dollars.nullifier, dollars);
+        wallet.state.tokens.pools.insert(id, pool);
+        let gift = private_note(&mut wallet.state.tree, 2 * COIN, 2);
+        wallet.state.notes.insert(gift.nullifier, gift);
+        assert!(wallet.tokens_on());
+        (wallet, id)
+    }
+
+    /// A sale pays its fee out of what it sells for, so the coin that opens the holding it sells out
+    /// of is all that has to come before it. A wallet with no more than the 2 coins a first deposit
+    /// gives, all private like its dollars, still swaps: the dollars are made public, one small coin
+    /// comes to their address, and the sale goes out. Each step is asked for once the one before it
+    /// is in a block, as the wallet's engines do.
+    #[test]
+    fn a_sale_from_a_first_private_deposit_brings_one_small_coin_to_open_its_holding() {
+        let (mut wallet, id) = first_private_deposit();
+        let sold = 20 * DOLLAR;
+        let forecast = wallet.forecast_trade(id, false, sold, None, 1.0).unwrap();
+        assert_eq!(forecast.transactions, 3, "made public, the coin that opens, the sale");
+        assert_eq!(forecast.brings, Some(Brought { from: Source::Private, amount: sold, coins: false }));
+        let trade = forecast.trade.unwrap();
+        assert!(trade.coins > 1_000 * COIN, "{}", trade.coins);
+
+        // 1. The 20 dollars are made public, to the wallet's address: a coin goes under them
+        let step = wallet.next_trade_step(id, false, sold, None, 1.0).unwrap();
+        let TokenStep::Gather(made) = step else { panic!("{step:?}") };
+        assert_eq!((made.source, made.amount, made.coins), (Source::Private, sold, CARRY as i64));
+        let Destination::Public(home) = made.destination.clone() else { panic!("made public") };
+        let home_script = pay_to_address_script(&home);
+        let path = wallet.scripts[&home_script];
+        assert!(made.first.is_none(), "the gift pays for it");
+        let coins_left = 2 * COIN - CARRY - made.fee;
+        // Once it is in a block: a holding of 20 at that address, 20 left private, the coin change
+        wallet.state.notes.clear();
+        let change = private_note(&mut wallet.state.tree, coins_left, 3);
+        wallet.state.notes.insert(change.nullifier, change);
+        let pool = wallet.state.tokens.pools.get_mut(&id).unwrap();
+        pool.notes.clear();
+        let rest = private_note(&mut pool.tree, 40 * DOLLAR - sold, 4);
+        pool.notes.insert(rest.nullifier, rest);
+        wallet.state.tokens.holdings.retain(|_, holding| !holding.state.is_reserve_of(id));
+        let reserve = Holding { token: id, state: TokenState::reserve((40 * DOLLAR - sold) as i64, id), coins: RESERVE_COINS, daa_score: 0, path: None };
+        wallet.state.tokens.holdings.insert(TransactionOutpoint::new(Hash::from_u64_word(5), 0), reserve);
+        let holding = Holding { token: id, state: TokenState::new(sold as i64, owner_of(&home_script)), coins: CARRY, daa_score: 0, path: Some(path) };
+        wallet.state.tokens.holdings.insert(TransactionOutpoint::new(Hash::from_u64_word(5), 1), holding);
+
+        // 2. A coin comes to that address out of the private balance: as little as opens the
+        // holding and costs next to nothing to carry, since the sale gives it back
+        let step = wallet.next_trade_step(id, false, sold, None, 1.0).unwrap();
+        let TokenStep::Coins(opens) = step else { panic!("{step:?}") };
+        assert_eq!((opens.source, opens.amount), (Source::Private, OPENS));
+        assert!(matches!(&opens.destination, Destination::Public(address) if *address == home));
+        assert!(opens.amount + opens.fee <= coins_left, "{} and {} of {coins_left}", opens.amount, opens.fee);
+        let utxo = Utxo { amount: opens.amount, script_public_key: home_script.clone(), daa_score: 0, is_coinbase: false, path };
+        wallet.state.utxos.insert(TransactionOutpoint::new(Hash::from_u64_word(6), 0), utxo);
+
+        // 3. The sale, which can be built, and gives back the coin with what it sold for
+        let step = wallet.next_trade_step(id, false, sold, None, 1.0).unwrap();
+        let TokenStep::Last(sale) = step else { panic!("{step:?}") };
+        assert!(sale.first.is_none());
+        assert!(matches!(sale.market, Some(MarketMove::Sell(trade)) if trade.coins > 1_000 * COIN));
+        let built = wallet.prepare_token(&sale).unwrap().transaction;
+        assert_eq!(built.inputs.len(), 3, "the market, the dollars and the coin that opens them");
+        assert_eq!(built.inputs[2].previous_outpoint, TransactionOutpoint::new(Hash::from_u64_word(6), 0));
+        // The coin comes back, with what the dollars sold for and the coin that was under them
+        let back = built.outputs.last().unwrap();
+        assert_eq!(back.script_public_key, home_script);
+        assert_eq!(back.value as i64, OPENS as i64 - sale.coins - sale.fee as i64);
+        assert!(back.value > OPENS + CARRY + 1_000 * COIN);
+    }
+
+    /// Where the wallet has coins to spare, what opens a holding for a sale carries some for the
+    /// payments after it, as it does for every other payment of a token
+    #[test]
+    fn a_sale_with_coins_to_spare_brings_fuel_with_the_coin_that_opens() {
+        let (mut wallet, id) = first_private_deposit();
+        let spare = private_note(&mut wallet.state.tree, 20 * COIN, 7);
+        wallet.state.notes.insert(spare.nullifier, spare);
+        let owner_script = pay_to_address_script(&wallet.public_address());
+        let path = wallet.scripts[&owner_script];
+        let holding = Holding { token: id, state: TokenState::new(30 * DOLLAR as i64, owner_of(&owner_script)), coins: CARRY, daa_score: 0, path: Some(path) };
+        wallet.state.tokens.holdings.insert(TransactionOutpoint::new(Hash::from_u64_word(8), 0), holding);
+        let step = wallet.next_trade_step(id, false, 20 * DOLLAR, None, 1.0).unwrap();
+        let TokenStep::Coins(opens) = step else { panic!("{step:?}") };
+        assert_eq!((opens.source, opens.amount), (Source::Private, FUEL));
     }
 
     #[test]

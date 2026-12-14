@@ -268,8 +268,11 @@ async function miningKey(who) {
   return key;
 }
 
-/** Fills in the Send or the Move window and presses its button. Returns the seconds until it said it was done. */
-async function pay(who, { to, from, amount, both = false }) {
+/**
+ * Fills in the Send or the Move window and presses its button. Returns the seconds until it said it was done.
+ * `memo`: a note to go with a payment to a private address, typed in after a press on "+ Add note".
+ */
+async function pay(who, { to, from, amount, both = false, memo }) {
   const { page } = who;
   await place(who, "Home");
   await button(page, to ? "Send" : "Move").click();
@@ -279,6 +282,10 @@ async function pay(who, { to, from, amount, both = false }) {
   // Send: the Private switch. Move: the pair of directions, which starts with public to private.
   if (to) await dialog.locator(".privacy .switch").setChecked(from === "private");
   else await dialog.locator(".segments button").nth(from === "public" ? 0 : 1).click();
+  if (memo) {
+    await dialog.locator(".add-memo").click();
+    await dialog.locator(".memo-input").fill(memo);
+  }
   // The window prices itself; the fee line fills in
   await until("a price for the payment", async () => (await dialog.locator(".lines .row").first().locator("span").nth(1).textContent()).trim() !== "", 30_000);
   // `both`: more than the balance it leaves from holds, so the other one sends the rest over first
@@ -309,7 +316,9 @@ async function pay(who, { to, from, amount, both = false }) {
 async function activity(who) {
   const { page } = who;
   await place(who, "Transactions");
-  const rows = await page.locator(".table .tr").evaluateAll((all) => all.map((row) => ({ what: row.querySelector(".what")?.textContent, amount: row.querySelector(".amt")?.textContent })));
+  const rows = await page.locator(".table .tr").evaluateAll((all) =>
+    all.map((row) => ({ what: row.querySelector(".what")?.textContent, amount: row.querySelector(".amt")?.textContent, memo: row.querySelector(".memo-said")?.textContent })),
+  );
   await place(who, "Home");
   return rows;
 }
@@ -428,12 +437,18 @@ try {
     const now = await balances(alice);
     return now.private.all === now.private.spendable && now.public.all < 800;
   });
-  times.privateSend = await pay(alice, { to: bobAt.privateAddress, from: "private", amount: 50 });
-  log(`sent 50 privately in ${times.privateSend.toFixed(1)}s`);
+  // With a note, which the two sides of the payment read in their Transactions
+  const note = "for the pizza on friday";
+  times.privateSend = await pay(alice, { to: bobAt.privateAddress, from: "private", amount: 50, memo: note });
+  log(`sent 50 privately with a note in ${times.privateSend.toFixed(1)}s`);
   await until("bob's private payment", async () => (await balances(bob)).private.all === 50);
   await shot(bob, "4-bob-home");
   const bobSaw = await activity(bob);
   if (!bobSaw.some((row) => row.what === "Received privately") || !bobSaw.some((row) => row.what === "Received")) throw new Error(`bob's activity: ${JSON.stringify(bobSaw)}`);
+  if (!bobSaw.some((row) => row.what === "Received privately" && row.memo === note)) throw new Error(`bob's activity without the note: ${JSON.stringify(bobSaw)}`);
+  const aliceSaw = await activity(alice);
+  if (!aliceSaw.some((row) => row.what === "Sent privately" && row.memo === note)) throw new Error(`alice's activity without the note: ${JSON.stringify(aliceSaw)}`);
+  if (bobSaw.concat(aliceSaw).some((row) => row.memo && row.memo !== note)) throw new Error("a note on a payment that had none");
 
   // Alice's balances add up: what she had, less what she sent and the fees
   await until("alice's last change", async () => {
@@ -541,6 +556,9 @@ try {
   await shot(again, "7-restored");
   const restored = await balances(again);
   log("restored", restored, `in ${times.restore.toFixed(1)}s`);
+  // The note on the payment to Bob: read with the rest where the wallet read its block, fetched
+  // after where it passed over it
+  await until("the restored wallet to read the note it sent", async () => (await activity(again)).some((row) => row.what === "Sent privately" && row.memo === note));
 
   // A locked wallet opens with its password, and with nothing else
   await lock(again);

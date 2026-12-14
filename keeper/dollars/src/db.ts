@@ -39,6 +39,12 @@ export interface Deposit {
   expires: bigint;
   /** Coins that go with the tokens, in sompi: a new holder's first network fees */
   coins: bigint;
+  /**
+   * Dollars kept for the coins the deposit takes from the keeper, in millionths (flow.ts
+   * `termsOf`): what is handed out is the amount less these, and the treasury keeps them. Settled
+   * when the sweep is written down. A deposit of before there was such a fee keeps none.
+   */
+  fee: bigint;
   token_tx: string | null;
   coins_tx: string | null;
   seen_at: bigint;
@@ -104,6 +110,7 @@ create table if not exists deposits (
   raw text,
   expires integer not null,
   coins integer not null default 0,
+  fee integer not null default 0,
   token_tx text,
   coins_tx text,
   seen_at integer not null,
@@ -150,6 +157,12 @@ create table if not exists moves (
 create index if not exists moves_by_time on moves(time);
 `;
 
+/** Columns that came after the first books were written: the table, the column, and what it is */
+const LATER: [string, string, string][] = [
+  // What a deposit pays for the keeper's coins. A deposit of before it paid none.
+  ["deposits", "fee", "integer not null default 0"],
+];
+
 export class Book {
   readonly db: DatabaseSync;
 
@@ -157,6 +170,12 @@ export class Book {
     this.db = new DatabaseSync(path);
     this.db.exec("pragma journal_mode = wal; pragma synchronous = full; pragma foreign_keys = on;");
     this.db.exec(SCHEMA);
+    // A book written before a column was there gets it, with what every row of before stands for
+    for (const [table, column, kind] of LATER) {
+      if (!this.all<{ name: string }>(`pragma table_info(${table})`).some((row) => row.name === column)) {
+        this.db.exec(`alter table ${table} add column ${column} ${kind}`);
+      }
+    }
   }
 
   private all<T>(sql: string, ...values: (string | bigint | number | null)[]): T[] {
@@ -212,12 +231,20 @@ export class Book {
 
   // Deposits
 
-  /** Writes the transaction that moves a deposit to the treasury down, before it is sent */
-  addSweep(sweep: Pick<Deposit, "chain" | "slot" | "amount" | "sweep_tx" | "raw" | "expires" | "seen_at">): void {
+  /**
+   * Writes the transaction that moves a deposit to the treasury down, before it is sent, with what
+   * the deposit pays and gets: the coins that go with it, and the dollars kept for the keeper's coins
+   */
+  addSweep(sweep: Pick<Deposit, "chain" | "slot" | "amount" | "coins" | "fee" | "sweep_tx" | "raw" | "expires" | "seen_at">): void {
     this.run(
-      "insert into deposits (chain, slot, amount, status, sweep_tx, raw, expires, seen_at) values (?, ?, ?, 'sweeping', ?, ?, ?, ?)",
-      sweep.chain, sweep.slot, sweep.amount, sweep.sweep_tx, sweep.raw, sweep.expires, sweep.seen_at,
+      "insert into deposits (chain, slot, amount, coins, fee, status, sweep_tx, raw, expires, seen_at) values (?, ?, ?, ?, ?, 'sweeping', ?, ?, ?, ?)",
+      sweep.chain, sweep.slot, sweep.amount, sweep.coins, sweep.fee, sweep.sweep_tx, sweep.raw, sweep.expires, sweep.seen_at,
     );
+  }
+
+  /** Whether a deposit of the address was given coins, or is to be: they go with one deposit of an address */
+  giftGiven(slot: bigint): boolean {
+    return this.all<{ n: bigint }>("select count(*) as n from deposits where slot = ? and coins > 0", slot)[0].n > 0n;
   }
 
   /** The same move in another transaction that takes the place of the first (same place in the treasury's order) */
@@ -230,18 +257,9 @@ export class Book {
     this.run("delete from deposits where id = ? and status = 'sweeping'", id);
   }
 
-  /**
-   * A sweep that is final: the treasury has the dollars. `gift` coins go with the tokens if this
-   * is the first deposit of its address to get any.
-   */
-  sweepIsFinal(id: bigint, gift: bigint, at: bigint): void {
-    this.together(() => {
-      const [deposit] = this.all<Deposit>("select * from deposits where id = ? and status = 'sweeping'", id);
-      if (!deposit) return;
-      const [given] = this.all<{ n: bigint }>("select count(*) as n from deposits where slot = ? and coins > 0", deposit.slot);
-      const coins = given.n === 0n ? gift : 0n;
-      this.run("update deposits set status = 'swept', raw = null, coins = ?, swept_at = ? where id = ?", coins, at, id);
-    });
+  /** A sweep that is final: the treasury has the dollars, and they are handed out as the sweep says */
+  sweepIsFinal(id: bigint, at: bigint): void {
+    this.run("update deposits set status = 'swept', raw = null, swept_at = ? where id = ? and status = 'sweeping'", at, id);
   }
 
   depositIsHanded(id: bigint, tokenTx: string, coinsTx: string | null, at: bigint): void {

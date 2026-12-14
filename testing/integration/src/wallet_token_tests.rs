@@ -222,12 +222,13 @@ async fn wallet_tokens() {
     let line = bob.state.tokens.activity.last().unwrap();
     assert_eq!((line.public, line.private), (-((300_000 * TOKEN) as i64), (300_000 * TOKEN) as i64));
 
-    // Private to private: 120,000 to Alice's private address. Nothing public is spent or made, and
-    // the fee comes out of Bob's private coins.
+    // Private to private: 120,000 to Alice's private address, with a note. Nothing public is spent
+    // or made, and the fee comes out of Bob's private coins. Both of them read the note.
     let (public_coins, private_coins) = (bob.balance().public, bob.balance().private);
     let to_alice_private = bob.parse_destination(&alice.private_address()).unwrap();
+    let rent = "rent, december 🏠";
     let sent = pay(&client, &blank_address, &mut bob, |bob| {
-        bob.plan_token(id, Source::Private, to_alice_private.clone(), 120_000 * TOKEN, feerate)
+        bob.plan_token(id, Source::Private, to_alice_private.clone().saying(rent).unwrap(), 120_000 * TOKEN, feerate)
     })
     .await;
     let private_fee = sent.fee;
@@ -236,6 +237,8 @@ async fn wallet_tokens() {
     alice.sync(&client).await.unwrap();
     assert_eq!((held(&alice, id), held(&bob, id)), ((20_000, 120_000), (680_000, 180_000)));
     assert_eq!(reserved(&alice, id), 300_000);
+    let rent_paid = bob.state.tokens.activity.last().unwrap().transaction_id;
+    assert_eq!((bob.state.memos.of(&rent_paid), alice.state.memos.of(&rent_paid)), (Some(rent), Some(rent)));
 
     // Private to public: Alice makes 100,000 public, at her own address. They come out of the
     // reserve, and the coin they sit on and the fee come out of her private coins.
@@ -251,15 +254,20 @@ async fn wallet_tokens() {
     assert_eq!((held(&alice, id), held(&bob, id)), ((120_000, 20_000), (680_000, 180_000)));
     assert_eq!((reserved(&alice, id), reserved(&bob, id)), (200_000, 200_000));
 
-    // Public tokens straight to someone's private address: Alice's 20,000 to Bob. The reserve that is
-    // there grows; no second one is opened, and the coin her holding sat on comes back to her.
+    // Public tokens straight to someone's private address, with a note: Alice's 20,000 to Bob. The
+    // reserve that is there grows; no second one is opened, and the coin her holding sat on comes
+    // back to her. None goes to a public address.
     let to_bob_private = alice.parse_destination(&bob.private_address()).unwrap();
+    let thanks = "thanks for the help";
     let sent = pay(&client, &blank_address, &mut alice, |alice| {
-        alice.plan_token(id, Source::Public, to_bob_private.clone(), 20_000 * TOKEN, feerate)
+        alice.plan_token(id, Source::Public, to_bob_private.clone().saying(thanks).unwrap(), 20_000 * TOKEN, feerate)
     })
     .await;
     assert_eq!(sent.coins, -(CARRY as i64));
     bob.sync(&client).await.unwrap();
+    let thanks_paid = alice.state.tokens.activity.last().unwrap().transaction_id;
+    assert_eq!((alice.state.memos.of(&thanks_paid), bob.state.memos.of(&thanks_paid)), (Some(thanks), Some(thanks)));
+    assert!(matches!(to_alice.clone().saying(thanks), Err(Error::MemoInPublic)));
     assert_eq!((held(&alice, id), held(&bob, id)), ((100_000, 20_000), (680_000, 200_000)));
     assert_eq!(reserved(&bob, id), 220_000);
     assert_eq!(bob.state.tokens.holdings.values().filter(|holding| holding.state.is_reserve_of(id)).count(), 1);
@@ -338,6 +346,8 @@ async fn wallet_tokens() {
     assert_eq!(passing.balance(), alice.balance());
     assert_eq!((held(&passing, id), held(&passing, bobs.token)), (held(&alice, id), held(&alice, bobs.token)));
     assert_eq!(passing.state.tokens.activity, alice.state.tokens.activity);
+    // A payment of a token comes whole when it is passed over, and its note with it
+    assert_eq!((passing.state.memos.of(&rent_paid), passing.state.memos.of(&thanks_paid)), (Some(rent), Some(thanks)));
     assert_eq!((passing.state.tree.size(), passing.state.tree.root()), (alice.state.tree.size(), alice.state.tree.root()));
     assert_eq!(of_all(&passing), of_all(&alice));
     // And spends a private note of a token it found that way

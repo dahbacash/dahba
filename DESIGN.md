@@ -1173,6 +1173,51 @@ folder (`node/dahba-mainnet`, `node/dahba-simnet`). On the main network:
 - The node never rebuilds its chain data without asking. It stops instead.
 - It reaches out through Tor.
 
+### Notes on private payments
+
+A private payment can carry a note of up to 280 bytes (`MEMO_LEN`), in the
+format of Zcash's memos (ZIP 302). Every output of a private payment already
+carries 512 bytes sealed for its two sides, with a mark for "nothing" where it
+says nothing. So a note changes neither the size nor the fee, and nobody else
+can tell which payments have one. No rule changed: nodes and miners update
+nothing. In the code they are memos (`wallet/dahba/src/memo.rs`), since "note"
+is already a private piece of funds.
+
+- **Who reads it.** Whoever is paid, with the key that finds the payment, and
+  whoever paid, with the wallet's outgoing key. What comes back as change is
+  under the internal keys and says nothing.
+- **Where it goes.** To a private address only (`Destination::saying`; to a
+  public one it is `MemoInPublic`). Of coins: the words in UTF-8, zeroes after
+  them. Of a token: its descriptor first (`DAHT\x01` and 225 bytes), the words
+  right after it, so a wallet of before reads the descriptor and nothing past it.
+- **Plain text.** Line ends, signs that turn the direction of writing and signs
+  nobody sees are taken out of what is sent and of what is read (`plain`). The
+  screens make no link of anything in a note and keep it apart from the text
+  around it.
+- **A wallet that was closed.** Passing over gives a payment of coins without
+  its 512 bytes (`get_wallet_skip_short`), so the notes of the wallet's own
+  payments are fetched after it, in the long form (`get_wallet_skip`, proofs
+  left out). Asking for its one payment would tell the node which one is the
+  wallet's. So it asks for every payment of a part of the chain: of all the
+  stretch where fewer than 32 blocks with payments were passed over, otherwise
+  of each part of 32 such blocks that holds one of its own. A payment of a
+  token comes whole either way. A wallet saved by a program of before there
+  were notes looks once for those of its private payments since the first
+  block one could be in (`BEFORE_ANY_ON_MAINNET`, December 14, 2026).
+- **Screens.** A quiet "+ Add note" under the amount, for a private address,
+  and only where the program says it takes notes (`Status.memos`: an older
+  one would drop the note without a word). Its box opens at the press, and the
+  window takes the room then: nothing moves as the note is typed. In Send of
+  USDC the box stands in the room the form keeps for a payout's two lines. The
+  note shows under the payment's line in Transactions, cut at the line's end
+  and whole at a press.
+- **Tested.** `memo.rs` (the format, plain text, both sides read a note and a
+  third wallet does not, which payments may have one, the parts fetched, a
+  state of before), `wallet_payment_notes` and `wallet_tokens` on a real node,
+  the app's `first_launch_to_private_payment`, the browser wallet's `web/e2e.mjs`
+  (both sides and a wallet restored from its phrase read the note, on a real
+  node), and on the screens `web/habits.mjs` and `e2e/pressable.mjs`.
+
 ## Updates of the desktop app
 
 The desktop app replaces itself with a newer version by itself, or at one
@@ -2297,9 +2342,9 @@ seconds.
   pools from the first payment on. It would need the head of each token's pool
   at that block, and `get_shielded_frontier` answers for the coin's pool alone;
   and its own older holdings, and the node has no index of holdings by token.
-- **Wallet extras.** Send everything ("max"), memos on private payments, an
-  address book, several accounts, hardware wallets, and a fee picker. The
-  command-line wallet (`dahba-cli`) is still Kaspa's and knows nothing private.
+- **Wallet extras.** Send everything ("max"), an address book, several
+  accounts, hardware wallets, and a fee picker. The command-line wallet
+  (`dahba-cli`) is still Kaspa's and knows nothing private.
 - **Private funds older than a node's oldest block. Needed before wallets run
   on nodes that drop blocks.** A wallet finds its private funds by reading
   every block. On a node that joined through a proof, or was off for longer

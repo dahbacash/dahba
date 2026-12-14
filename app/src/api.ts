@@ -7,7 +7,15 @@ const invoke = watched(call);
 
 /** `has_password`: whether opening the wallet takes a password. One without a password opens by itself. */
 /** `replaces`: whether a wallet can be put in the place of the one that is here. A program before 0.2.25 does not say. */
-export type Status = { has_wallet: boolean; unlocked: boolean; has_password: boolean; replaces?: boolean };
+/** `memos`: whether a private payment can carry a note (`Payment.memo`). A program before 0.2.70 does not say, and would send the payment without it. */
+export type Status = { has_wallet: boolean; unlocked: boolean; has_password: boolean; replaces?: boolean; memos?: boolean };
+
+/** Whether the wallet's engine takes a note with a private payment, as it said last (`Status.memos`) */
+let memosTaken = false;
+export const takesMemos = () => memosTaken;
+
+/** The most a note holds, in bytes of UTF-8 (`dahba_wallet::MEMO_LEN`) */
+export const MEMO_BYTES = 280;
 
 /** How many words a seed phrase has: the one length a wallet is made with and restored from */
 export const SEED_WORDS = 12;
@@ -31,6 +39,8 @@ export type ActivityRow = {
   time: number;
   asset?: string;
   paid?: { amount: string; asset?: string };
+  /** The note that went with a private payment, for its two sides alone. Somebody else's words: shown as plain text. */
+  memo?: string;
 };
 
 export type Overview = {
@@ -209,10 +219,11 @@ export type Swap = { token: string; side: Side; amount: string };
  * made public first for what that lacks. `to` left out (with `from`) means the wallet's own other
  * part: a move. `note`: a few words that go with the payment, in the open.
  */
-export type TokenPayment = { token: string; from?: Balance; to?: string; amount: string; note?: string };
+/** `note`: words in the open, for a payment to a public address. `memo`: a note sealed for the two sides of a payment to a private one. */
+export type TokenPayment = { token: string; from?: Balance; to?: string; amount: string; note?: string; memo?: string };
 
-/** `to` left out means the wallet's own other balance. */
-export type Payment = { from: Balance; to?: string; amount: string };
+/** `to` left out means the wallet's own other balance. `memo`: a note for a payment to a private address, which only its two sides read. */
+export type Payment = { from: Balance; to?: string; amount: string; memo?: string };
 
 /**
  * What pays out of the wallet is made one after the other. A payment is made behind its window,
@@ -243,7 +254,11 @@ function inTurn<T>(make: () => Promise<T>): Promise<T> {
 }
 
 export const api = {
-  status: () => invoke<Status>("status"),
+  status: () =>
+    invoke<Status>("status").then((status) => {
+      memosTaken = status.memos === true;
+      return status;
+    }),
   newSeedPhrase: () => invoke<string>("new_seed_phrase", { words: SEED_WORDS }),
   /** An empty password makes a wallet which opens without one */
   /** `replace`: in the place of the wallet that is here, which is gone then (a password that was forgotten) */

@@ -1,9 +1,16 @@
 // The door with made-up trades behind it, for trying the chart page with no chain at all:
 // `node test/door.local.ts [port]`. Three days of trades, and a new one every few seconds.
+//
+// And a payment in, for trying the Receive window: `POST /try/deposit` with
+// `{"address": "<a Dahba address that asked for its deposit addresses>", "amount": "<millionths>"}`.
+// It is seen on Solana, taken in and handed out a moment apart, and pays for the keeper's coins as
+// a real one does (flow.ts `termsOf`, at this world's price).
 
+import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { door, Live, type Desk } from "../src/api.ts";
 import type { Move } from "../src/db.ts";
+import { termsOf } from "../src/flow.ts";
 import { FakeSide, world } from "./fakes.ts";
 
 const { world: w, book, keeper } = world([new FakeSide("solana"), new FakeSide("base", true)]);
@@ -44,6 +51,46 @@ const desk: Desk = {
   mostNew: { each: 10, all: 100 },
 };
 const server = door(desk, live);
+
+let tried = 0;
+const tryDeposit = async (request: IncomingMessage, response: ServerResponse) => {
+  const answer = (status: number, body: unknown) => {
+    response.writeHead(status, { "content-type": "application/json", "access-control-allow-origin": "*" });
+    response.end(JSON.stringify(body, (_, part) => (typeof part === "bigint" ? part.toString() : part)));
+  };
+  let asked: { address?: string; amount?: string };
+  try {
+    let read = "";
+    for await (const piece of request) read += piece;
+    asked = JSON.parse(read);
+  } catch {
+    return answer(400, { error: "Send an address and an amount." });
+  }
+  const account = book.account(asked.address ?? "");
+  if (!account) return answer(404, { error: "No deposit address was asked for that address yet." });
+  const amount = BigInt(asked.amount ?? "0");
+  const terms = termsOf(w, account, amount, !book.giftGiven(account.slot));
+  if (!terms) return answer(400, { error: "That would not pay for its own hand-out." });
+  const sweep = `try-${++tried}`;
+  book.addSweep({ chain: "solana", slot: account.slot, amount, ...terms, sweep_tx: sweep, raw: "raw", expires: 1n, seen_at: w.now() });
+  const id = book.depositsOf(account.slot, 1)[0].id;
+  live.tell(book, []);
+  setTimeout(() => {
+    book.sweepIsFinal(id, w.now());
+    live.tell(book, []);
+    setTimeout(() => {
+      book.depositIsHanded(id, `token-${sweep}`, terms.coins > 0n ? `coins-${sweep}` : null, w.now());
+      live.tell(book, []);
+    }, 700);
+  }, 700);
+  answer(200, { ...terms, lands: amount - terms.fee });
+};
+// The door's own answers, and the one above beside them
+const [answers] = server.listeners("request") as ((request: IncomingMessage, response: ServerResponse) => void)[];
+server.removeAllListeners("request");
+server.on("request", (request: IncomingMessage, response: ServerResponse) =>
+  request.method === "POST" && request.url === "/try/deposit" ? void tryDeposit(request, response) : answers.call(server, request, response),
+);
 server.listen(Number(process.argv[2] ?? 18093), "127.0.0.1", () => console.log(`the door with made-up trades: http://127.0.0.1:${(server.address() as AddressInfo).port}`));
 setInterval(() => {
   const made = trade(Date.now());

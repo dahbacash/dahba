@@ -37,7 +37,11 @@ use kaspa_txscript::{
 use web_time::Instant;
 use zeroize::Zeroizing;
 
-use crate::{Error, OwnedNote, Reserved, Utxo, Wallet, format_amount, keys::second_key};
+use crate::{
+    Error, OwnedNote, Reserved, Utxo, Wallet, format_amount,
+    keys::second_key,
+    memo::{self, Memo},
+};
 
 /// A Schnorr signature script: one push of a 64-byte signature and the sighash type
 const SIGNATURE_SCRIPT_LEN: usize = 66;
@@ -126,7 +130,42 @@ pub enum Source {
 #[derive(Clone, Debug)]
 pub enum Destination {
     Public(Address),
-    Private(orchard::Address),
+    Private(PrivateTo),
+}
+
+/// A private address to pay, and the note that goes with the payment: a part of where the payment
+/// goes, so that it stays with every transaction the payment is made of
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateTo {
+    pub address: orchard::Address,
+    pub memo: Option<Memo>,
+}
+
+impl From<orchard::Address> for PrivateTo {
+    fn from(address: orchard::Address) -> Self {
+        Self { address, memo: None }
+    }
+}
+
+impl Destination {
+    /// The same with a note that says `words`, for a payment to a private address. Words to a
+    /// public address are refused: whoever looks at the chain would read them, forever. No words,
+    /// or only spaces, leave it as it is.
+    pub fn saying(self, words: &str) -> Result<Self, Error> {
+        let Some(memo) = Memo::new(words)? else { return Ok(self) };
+        match self {
+            Self::Private(to) => Ok(Self::Private(PrivateTo { memo: Some(memo), ..to })),
+            Self::Public(_) => Err(Error::MemoInPublic),
+        }
+    }
+
+    /// The note that goes with it
+    pub fn memo(&self) -> Option<&Memo> {
+        match self {
+            Self::Private(PrivateTo { memo, .. }) => memo.as_ref(),
+            Self::Public(_) => None,
+        }
+    }
 }
 
 /// A payment worked out but not yet built: what it spends and what it costs
@@ -142,7 +181,6 @@ pub struct Plan {
     notes: Vec<OwnedNote>,
 }
 
-/// The standard "no memo" memo of a shielded output
 impl Plan {
     /// Whether `other` is the same payment out of the same coins and pieces: a transaction built
     /// from the one is the transaction the other would build
@@ -159,12 +197,6 @@ impl Plan {
     }
 }
 
-pub(crate) fn no_memo() -> [u8; 512] {
-    let mut memo = [0; 512];
-    memo[0] = 0xf6;
-    memo
-}
-
 pub(crate) fn build_error(err: impl std::fmt::Debug) -> Error {
     Error::Build(format!("{err:?}"))
 }
@@ -174,7 +206,7 @@ impl Wallet {
     pub fn parse_destination(&self, text: &str) -> Result<Destination, Error> {
         let text = text.trim();
         if let Ok(address) = decode_address(self.keys.network, text) {
-            return Ok(Destination::Private(address));
+            return Ok(Destination::Private(address.into()));
         }
         match Address::try_from(text) {
             // A text of the private kind which is no private address is no address at all
@@ -188,7 +220,7 @@ impl Wallet {
     /// The wallet's own address on the other side, for moving funds between its two balances
     pub fn own_destination(&self, source: Source) -> Destination {
         match source {
-            Source::Public => Destination::Private(self.keys.private_address()),
+            Source::Public => Destination::Private(self.keys.private_address().into()),
             Source::Private => Destination::Public(self.public_address()),
         }
     }
@@ -323,7 +355,7 @@ impl Wallet {
         notes.sort_by_key(smallest_first);
         let notes: Vec<OwnedNote> = notes.into_iter().cloned().collect();
         let total = notes.iter().fold(0u64, |total, note| total.saturating_add(note.value));
-        let destination = Destination::Private(self.keys.private_address());
+        let destination = Destination::Private(self.keys.private_address().into());
         let mut plan = Plan { source: Source::Private, destination, amount: total, fee: 0, change: 0, utxos: vec![], notes };
         // The size, and so the fee, depends on the number of pieces alone
         plan.fee = (self.fee_mass(&plan)? as f64 * feerate).ceil() as u64;
@@ -454,16 +486,17 @@ impl Wallet {
                 let note = note.to_note().ok_or(Error::Build("a stored note is damaged".into()))?;
                 builder.add_spend(viewing_key.clone(), note, path).map_err(build_error)?;
             }
-            // With the outgoing viewing key the seed phrase can decrypt what was sent. The wallet does
-            // not show that yet, but a payment made without it could never be shown.
-            if let Destination::Private(address) = &plan.destination {
+            // With the outgoing viewing key the seed phrase can decrypt what was sent: the wallet
+            // that paid reads the note on it too
+            if let Destination::Private(to) = &plan.destination {
                 let ovk = viewing_key.to_ovk(Scope::External);
-                builder.add_output(Some(ovk), *address, NoteValue::from_raw(plan.amount), no_memo()).map_err(build_error)?;
+                let memo = memo::of_coins(to.memo.as_ref());
+                builder.add_output(Some(ovk), to.address, NoteValue::from_raw(plan.amount), memo).map_err(build_error)?;
             }
             if plan.source == Source::Private && plan.change > 0 {
                 let ovk = viewing_key.to_ovk(Scope::Internal);
                 let change = NoteValue::from_raw(plan.change);
-                builder.add_output(Some(ovk), self.keys.private_change_address(), change, no_memo()).map_err(build_error)?;
+                builder.add_output(Some(ovk), self.keys.private_change_address(), change, memo::of_coins(None)).map_err(build_error)?;
             }
             let (bundle, _) = builder.build::<i64>(rng()).map_err(build_error)?.ok_or(Error::Build("empty bundle".into()))?;
             debug_assert_eq!(*bundle.value_balance(), Self::value_balance(plan));
@@ -869,7 +902,7 @@ mod tests {
             State::default(),
         )
         .unwrap();
-        let destinations = [Destination::Public(elsewhere.public_address()), Destination::Private(elsewhere.keys.private_address())];
+        let destinations = [Destination::Public(elsewhere.public_address()), Destination::Private(elsewhere.keys.private_address().into())];
 
         for (source, other, held) in [(Source::Private, Source::Public, 150 * COIN), (Source::Public, Source::Private, 70 * COIN)] {
             for destination in &destinations {
@@ -888,7 +921,7 @@ mod tests {
                     let bring = &both.brings[0];
                     assert_eq!(bring.source, other);
                     assert!(match (&bring.destination, source) {
-                        (Destination::Private(address), Source::Private) => *address == wallet.keys.private_address(),
+                        (Destination::Private(to), Source::Private) => to.address == wallet.keys.private_address(),
                         (Destination::Public(address), Source::Public) => *address == wallet.public_address(),
                         _ => false,
                     });
@@ -941,7 +974,7 @@ mod tests {
             State::default(),
         )
         .unwrap();
-        for destination in [Destination::Public(elsewhere.public_address()), Destination::Private(elsewhere.keys.private_address())] {
+        for destination in [Destination::Public(elsewhere.public_address()), Destination::Private(elsewhere.keys.private_address().into())] {
             // What the private side holds, it pays alone, in parts
             let alone = wallet.plan_from_both(Source::Private, destination.clone(), 140 * COIN, 1.0).unwrap();
             assert!(alone.brings.is_empty() && alone.pays.len() > 1);
@@ -1051,7 +1084,7 @@ mod tests {
     #[test]
     fn a_payment_out_of_many_pieces_is_split_over_transactions() {
         let wallet = wallet_with_pieces(30);
-        let to = || Destination::Private(wallet.keys.private_address());
+        let to = || Destination::Private(wallet.keys.private_address().into());
         // Eleven pieces fit in one transaction
         let plans = wallet.plan_all(Source::Private, to(), 1100, 0.0).unwrap();
         assert_eq!(plans.len(), 1);
@@ -1106,7 +1139,7 @@ mod tests {
             };
             // The heaviest payment of its kind: to a public address, with private change
             let to_public = || wallet.own_destination(Source::Private);
-            let to_private = || Destination::Private(wallet.keys.private_address());
+            let to_private = || Destination::Private(wallet.keys.private_address().into());
             assert!(wallet.fee_mass(&plan(MAX_SPENDS, to_public())).is_ok());
             assert!(wallet.fee_mass(&plan(MAX_SPENDS, to_private())).is_ok());
             assert!(matches!(wallet.fee_mass(&plan(MAX_SPENDS + 1, to_private())), Err(Error::TooLarge)));

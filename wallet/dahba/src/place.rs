@@ -34,10 +34,12 @@ use zeroize::Zeroizing;
 /// mined coins it only counts (`state::Made`). From here on a wallet that counts coins, or has
 /// rewards yet to read from the node's book, leaves a place as well: whoever opens it reads
 /// on where that wallet was.
-const LAYOUT: u8 = 2;
+///
+/// 3: with the notes on the wallet's private payments (`crate::memo`).
+const LAYOUT: u8 = 3;
 /// The layout of before, whose places a wallet still opens where the node keeps none of this
 /// one: all it lacks is at the end of the state and is none in it. It leaves none of them.
-const LAYOUT_BEFORE: u8 = 1;
+const LAYOUT_BEFORE: u8 = 2;
 const NONCE_LEN: usize = 24;
 /// What sealing adds to the filled-up contents: the nonce before them, the tag after
 const SEAL_ADDS: usize = NONCE_LEN + 16;
@@ -399,7 +401,7 @@ mod tests {
         let before = open(PHRASE, State::default());
         assert_ne!(before.place_name_before(), before.place_name());
         let saved = bincode::serialize(&read_to(3_000)).unwrap();
-        let sealed = before.keys.seal_place_of(LAYOUT_BEFORE, &before.place_name_before(), &saved[..saved.len() - 9]).unwrap();
+        let sealed = before.keys.seal_place_of(LAYOUT_BEFORE, &before.place_name_before(), &saved[..saved.len() - 17]).unwrap();
         assert_eq!(before.open_place(&sealed).map(|state| state.blue_score), Some(3_000));
         assert!(before.keys.open_place(LAYOUT, &before.place_name(), &sealed).is_none());
 
@@ -424,7 +426,7 @@ mod tests {
     /// from it. A change here means `LAYOUT` has to go up.
     #[test]
     fn the_layout_of_a_place_is_the_layout_of_the_state() {
-        assert_eq!((LAYOUT, bincode::serialize(&State::default()).unwrap().len()), (2, EMPTY_STATE_LEN));
+        assert_eq!((LAYOUT, bincode::serialize(&State::default()).unwrap().len()), (3, EMPTY_STATE_LEN));
     }
-    const EMPTY_STATE_LEN: usize = 164 + 16 + 9;
+    const EMPTY_STATE_LEN: usize = 164 + 16 + 9 + 17;
 }

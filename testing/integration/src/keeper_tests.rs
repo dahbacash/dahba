@@ -633,6 +633,27 @@ async fn keeper_through_a_node() {
     assert_eq!((held(&bob, id), held_privately(&bob, id)), (0, bobs_private + 10 * TOKEN + bobs_public));
     assert_eq!(keeper.out().unwrap(), out_before + 57 * TOKEN);
 
+    // A first deposit for a private address, with the 2 coins that come with a first deposit and
+    // no other: Erin swaps half of her dollars for coins at one press. The dollars are made
+    // public, a small coin comes to their address to open them, and the sale goes out, each with
+    // what the 2 coins leave. (A wallet once asked for a payment of no coins at all for that coin.)
+    let mut erin = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
+    let first = Ask { reference: "solana:7kQe2x:0".into(), address: erin.private_address(), amount: 40 * TOKEN, coins: 2 * COIN };
+    hand_out_whole(&mut keeper, &client, &blank_address, &first, 90_200).await;
+    erin.sync(&client).await.unwrap();
+    assert_eq!((held(&erin, id), held_privately(&erin, id)), (0, 40 * TOKEN));
+    assert_eq!((erin.balance().public, erin.balance().private), (0, 2 * COIN));
+    let forecast = erin.forecast_trade(id, false, 20 * TOKEN, None, feerate).unwrap();
+    let (steps, fees, sale) =
+        press(&client, &blank_address, &mut erin, |erin, _| erin.next_trade_step(id, false, 20 * TOKEN, None, feerate).unwrap()).await;
+    assert_eq!(steps, ["before", "coins", "last"]);
+    assert_eq!(steps.len(), forecast.transactions);
+    assert!(sale.market.is_some());
+    assert!(fees <= forecast.fee, "{fees} of {}", forecast.fee);
+    assert_eq!((held(&erin, id), held_privately(&erin, id)), (0, 20 * TOKEN));
+    let trade = forecast.trade.unwrap();
+    assert_eq!(coins(&erin) as i64, (2 * COIN) as i64 + trade.coins as i64 - forecast.under - fees as i64);
+
     // What was done with the token is in the wallet's list, each line in the token: what came
     // in, what was paid, and what was moved between its two parts
     let of_token = |wallet: &Wallet| -> Vec<Kind> {

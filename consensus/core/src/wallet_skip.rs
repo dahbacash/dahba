@@ -145,7 +145,7 @@ pub struct WalletSkipShort {
 }
 
 /// How much of a note's ciphertext says whose the note is and what it holds: all but the memo,
-/// which this chain's wallets leave empty
+/// which a wallet that has passed over its payments fetches apart, in the long form
 pub const SHORT_NOTE_SIZE: usize = 52;
 
 /// An action in the short form: nullifier (32) | cmx (32) | epk (32) | the start of the note

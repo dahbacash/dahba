@@ -135,8 +135,11 @@ export class Runner {
       });
     }
     this.waiting = (await pass(world)) ?? this.waiting;
-    const all = now >= this.lookAtAllAt;
+    // What a deposit pays for the keeper's coins goes by the market's price. Until the keeper has
+    // said it, deposits wait where they are, and the addresses due a look stay due.
+    const all = now >= this.lookAtAllAt && world.price() !== undefined;
     for (const side of world.sides.values()) {
+      if (world.price() === undefined) break;
       const slots = this.hot[side.chain].take(now);
       if (all) await step(`${side.chain} deposits`, () => lookForDeposits(world, side));
       else if (slots.length > 0) await step(`${side.chain} deposits`, () => lookForDeposits(world, side, slots));

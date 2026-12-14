@@ -340,8 +340,10 @@ try {
   log(`the window said so after ${((Date.now() - begun) / 1000).toFixed(0)}s`);
   await shot(alice, "3-receive-on-its-way");
   await until("the window to end on what was received", async () => (await received()) > 0, 300_000);
-  const came = [(await dialog.locator(".done .sum").textContent()).replace(/\s+/g, " ").trim(), (await dialog.locator(".done .muted").textContent()).trim()];
-  check("it ends on Received, 30.00 USDC from Solana", came[0] === "30.00 USDC" && came[1] === "from Solana");
+  // The amount with USD Coin's mark, and under it the chain it was paid on with its own: "on Solana"
+  const came = [(await dialog.locator(".done .sum").textContent()).replace(/\s+/g, " ").trim(), (await dialog.locator(".done .on").textContent()).replace(/\s+/g, " ").trim()];
+  const marked = (await dialog.locator(".done .sum .coin-logo").count()) === 1 && (await dialog.locator(".done .on .chain-logo").count()) === 1;
+  check("it ends on Received, 30.00 USDC on Solana, each with its mark", came[0] === "30.00 USDC" && came[1] === "on Solana" && marked, came.join(" / "));
   await shot(alice, "3-received");
   await button(page, "Done").click();
   await until("30 dollars on Home", async () => (await home(alice)).usdc === 30, 300_000);
@@ -537,8 +539,8 @@ try {
   await hand("/pay", { chain: "solana", to: hidden, amount: "7000000" });
   begun = Date.now();
   await until("the window to end on the 7 dollars received", async () => (await received()) > 0, 300_000);
-  const hid = [(await dialog.locator(".done .sum").textContent()).replace(/\s+/g, " ").trim(), (await dialog.locator(".done .muted").textContent()).trim()];
-  check("it ends on Received, 7.00 USDC from Solana", hid[0] === "7.00 USDC" && hid[1] === "from Solana");
+  const hid = [(await dialog.locator(".done .sum").textContent()).replace(/\s+/g, " ").trim(), (await dialog.locator(".done .on").textContent()).replace(/\s+/g, " ").trim()];
+  check("it ends on Received, 7.00 USDC on Solana", hid[0] === "7.00 USDC" && hid[1] === "on Solana", hid.join(" / "));
   await button(page, "Done").click();
   await until("7 more dollars in the private part, none in the public", async () => {
     const now = await parts(alice);

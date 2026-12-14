@@ -72,7 +72,11 @@ export function accountView(book: Book, account: Account) {
     base: account.evm_address,
     deposits: book.depositsOf(account.slot, 20).map((deposit) => ({
       chain: deposit.chain,
+      // What was paid in, in millionths. The wallet gets it less `fee`, which is kept for the
+      // keeper's coins; `coins` (sompi) go with it, on an address's first deposit.
       amount: deposit.amount,
+      fee: deposit.fee,
+      coins: deposit.coins,
       // The wallet says two things: on its way, and there
       status: deposit.status === "handed" ? "done" : "arriving",
       // And how far one on its way is: 1 seen on its chain and being taken in, 2 taken in and

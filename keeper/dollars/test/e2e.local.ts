@@ -206,15 +206,20 @@ const done = await until("both deposits to be on Dahba", async () => {
   return deposits.length === 2 && deposits.every((deposit: { status: string }) => deposit.status === "done") && deposits;
 }, 300_000);
 log("both are there:", JSON.stringify(done));
+// Each paid for the coins it took from the keeper, ten times their worth at the market's 0.01
+// dollars a coin: the first 3.22 coins (those for the first network fees, the coin under its
+// holding, two payments' network fees), the other 1.11 (the coin under its holding, one fee)
+assert.deepEqual(done.map((deposit: { fee: string }) => deposit.fee).sort(), ["111000", "322000"]);
+const credited = 65n * USD - 433_000n;
 const held = async () => JSON.parse(await holder("holder.phrase", token, "held"));
-// The token for all of it, and the coins for the first network fees once
+// The token for all of it less those fees, and the coins for the first network fees once
 assert.deepEqual(await until("the holder's wallet to show it", async () => {
   const has = await held();
-  return has.tokens === String(65n * USD) && has.coins === String(2n * COIN) && has;
-}), { coins: String(2n * COIN), tokens: String(65n * USD), pieces: 2 });
+  return has.tokens === String(credited) && has.coins === String(2n * COIN) && has;
+}), { coins: String(2n * COIN), tokens: String(credited), pieces: 2 });
 await until("the line to have said so", async () => heard.split('"status":"done"').length - 1 >= 2);
 assert.equal(BigInt((await getAccount(connection, getAssociatedTokenAddressSync(mint, keys.solana(TREASURY).publicKey))).amount), 25n * USD);
-log("the holder has 65 USDC and 2 coins; the treasuries hold the dollars");
+log(`the holder has ${Number(credited) / 1e6} USDC and 2 coins; the treasuries hold all 65 dollars`);
 
 // 6. A swap on the market reaches the chart
 const swap = await holder("holder.phrase", token, "swap", String(5n * USD));
@@ -254,9 +259,9 @@ const after = await until("the count", async () => {
   const info = await ask("/info");
   return info.held === String(65n * USD - 9_400_000n - 11_900_000n) && info;
 }, 150_000);
-assert.equal(after.out, String(65n * USD - 22n * USD));
+assert.equal(after.out, String(credited - 22n * USD));
 assert.ok(after.chains.every((chain: { paused: boolean }) => !chain.paused));
-assert.equal((await held()).tokens, String(65n * USD - 5n * USD - 22n * USD));
+assert.equal((await held()).tokens, String(credited - 5n * USD - 22n * USD));
 log(`held ${Number(after.held) / 1e6} dollars for ${Number(after.out) / 1e6} USDC out`);
 log("PASS");
 if (process.env.E2E_STAY) {

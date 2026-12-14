@@ -85,7 +85,7 @@ pub(crate) struct Keys {
     pub viewing_key: FullViewingKey,
     /// The key every private address of the wallet is made from, and by which the wallet knows a
     /// block reward as its own
-    receiving_key: IncomingViewingKey,
+    pub(crate) receiving_key: IncomingViewingKey,
 }
 
 /// A new seed phrase of 12 or 24 words.

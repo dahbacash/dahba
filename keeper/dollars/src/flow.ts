@@ -11,6 +11,10 @@
 //
 // Every transaction is written down whole before it is sent, and the same one is sent again
 // until its chain has it for good or can no longer take it. Every step can be run again.
+//
+// A deposit pays for the coins it takes from the keeper (see `termsOf`): somebody who sends in
+// dollars over and over, or from address after address, pays for every coin that leaves the
+// keeper, and the keeper's coins cannot be drained for nothing.
 
 import type { Account, Book, Chain, Deposit, Move, Withdrawal } from "./db.ts";
 import { referenceOf } from "./db.ts";
@@ -20,8 +24,16 @@ import type { Sent, Side } from "./side.ts";
 export interface Settings {
   /** The least dollars at a deposit address that are taken in, in millionths. Less waits there for more. */
   leastDeposit: bigint;
-  /** Coins that go with an address's first deposit, in sompi */
+  /** Coins that go with an address's first deposit, in sompi: what its first network fees are paid with */
   gift: bigint;
+  /**
+   * What one payment the keeper makes for a deposit is taken to cost in network fees, in sompi.
+   * On Mainnet one costs 0.017 to 0.108 coins, the most a payment to a private address, which
+   * carries a proof.
+   */
+  networkFee: bigint;
+  /** How many times their worth at the market's price a deposit pays, in dollars, for the coins it takes from the keeper */
+  markup: number;
   /**
    * How many blocks of Dahba a request is under before it is paid, where the network's key holds
    * no block final. Where it does, a request is paid once a fixed point covers it.
@@ -36,9 +48,67 @@ export interface World {
   keeper: Keeper;
   sides: Map<Chain, Side>;
   settings: Settings;
+  /** Dollars for one coin, as the market had it when the keeper last said; none until it has */
+  price(): number | undefined;
   /** Seconds since 1970 */
   now(): bigint;
   log(line: string): void;
+}
+
+/**
+ * The coin a holding of a token at a public address sits on, in sompi (`CARRY` in
+ * wallet/dahba/src/token_send.rs). A hand-out to a public address makes such a holding, and the
+ * keeper's coins pay for the coin under it. A private address holds the token with no coin under it.
+ */
+export const CARRY = 100_000_000n;
+
+/**
+ * Whether a Dahba address is a private one. The kind of an address is the first letter after its
+ * `1`: `z` for a private address, `q` for every public kind (crypto/addresses/src/lib.rs).
+ */
+export const isPrivate = (address: string): boolean => address.charAt(address.lastIndexOf("1") + 1) === "z";
+
+/**
+ * The coins a deposit takes from the keeper, in sompi: the network fee of the payment that hands
+ * its dollars out; at a public address, the coin under the holding that payment makes; and with
+ * the gift, the gift and the network fee of the payment that sends it.
+ */
+export function coinsTaken(settings: Settings, address: string, gift: boolean): bigint {
+  const under = isPrivate(address) ? 0n : CARRY;
+  return settings.networkFee + under + (gift ? settings.gift + settings.networkFee : 0n);
+}
+
+/**
+ * What a deposit pays for coins of the keeper's, in millionths of a dollar: `markup` times their
+ * worth at `price` (dollars for one coin), rounded up to a hundredth of a cent. None with no price.
+ */
+export function dollarsFor(coins: bigint, price: number | undefined, markup: number): bigint | undefined {
+  if (price === undefined || !Number.isFinite(price) || price <= 0) return undefined;
+  // A coin is 100,000,000 sompi, and a dollar 1,000,000 millionths. Rounded up from a hair under,
+  // so that the last digit of a sum of fractions does not cost a hundredth of a cent more.
+  const millionths = (Number(coins) * price * markup) / 100;
+  return BigInt(Math.max(0, Math.ceil(millionths / 100 - 1e-9))) * 100n;
+}
+
+/**
+ * What a deposit of `amount` to `account` pays and gets: the coins that go with it, and the
+ * dollars kept for every coin it takes from the keeper. What is handed out is the amount less
+ * those. None where there is no price to go by, or where the deposit is less than the least or
+ * does not pay for its own hand-out: it waits at its address for more.
+ *
+ * The coins go with an address's first deposit (`giftDue`) where that deposit pays for them too;
+ * a smaller one goes without them, and they go with the next one.
+ */
+export function termsOf(world: World, account: Account, amount: bigint, giftDue: boolean): { coins: bigint; fee: bigint } | undefined {
+  const { settings } = world;
+  const price = world.price();
+  const plain = dollarsFor(coinsTaken(settings, account.dahba_address, false), price, settings.markup);
+  if (plain === undefined || amount < settings.leastDeposit || amount <= plain) return undefined;
+  if (giftDue && settings.gift > 0n) {
+    const gifted = dollarsFor(coinsTaken(settings, account.dahba_address, true), price, settings.markup)!;
+    if (amount > gifted) return { coins: settings.gift, fee: gifted };
+  }
+  return { coins: 0n, fee: plain };
 }
 
 /** Chains that stopped because something happened that the program cannot explain: a person looks */
@@ -73,7 +143,7 @@ export async function settleSweeps(world: World, side: Side): Promise<void> {
     const sent = sentOf(deposit, deposit.sweep_tx);
     const standing = await side.standing(sent);
     if (standing === "final") {
-      world.book.sweepIsFinal(deposit.id, world.settings.gift, world.now());
+      world.book.sweepIsFinal(deposit.id, world.now());
       world.log(`${side.chain}: ${deposit.amount} swept from slot ${deposit.slot} in ${deposit.sweep_tx}`);
     } else if (standing === "gone" && side.inOrder) {
       stop(world, side.chain, `the sweep ${deposit.sweep_tx} lost its place in the treasury's order`);
@@ -96,11 +166,15 @@ export async function lookForDeposits(world: World, side: Side, slots?: bigint[]
   const balances = await side.balances(idle);
   for (const account of idle) {
     const amount = balances.get(account.slot) ?? 0n;
-    if (amount < world.settings.leastDeposit || amount === 0n) continue;
+    // What it pays and gets is settled now, at the price of now, and written down with the sweep:
+    // the keeper is asked for the same hand-out however often it is asked. One turn sweeps one
+    // address after the other, so no two deposits of an address are both given the coins.
+    const terms = termsOf(world, account, amount, !world.book.giftGiven(account.slot));
+    if (!terms) continue;
     if (side.inOrder && treasuryIsBusy(world.book, side.chain)) return;
     const sent = await side.sweep(account, amount);
-    world.book.addSweep({ chain: side.chain, slot: account.slot, amount, sweep_tx: sent.id, raw: sent.raw, expires: sent.expires, seen_at: world.now() });
-    world.log(`${side.chain}: ${amount} at slot ${account.slot}, sweeping in ${sent.id}`);
+    world.book.addSweep({ chain: side.chain, slot: account.slot, amount, ...terms, sweep_tx: sent.id, raw: sent.raw, expires: sent.expires, seen_at: world.now() });
+    world.log(`${side.chain}: ${amount} at slot ${account.slot}, ${terms.fee} of it for ${terms.coins} coins and the keeper's fees, sweeping in ${sent.id}`);
     await hand(world, side, sent);
   }
 }
@@ -111,11 +185,12 @@ export async function handOut(world: World): Promise<void> {
     const account = world.book.accountAt(deposit.slot);
     if (!account) continue;
     try {
-      const ask = { reference: referenceOf(deposit), address: account.dahba_address, amount: deposit.amount, coins: deposit.coins };
+      // The dollars less what was kept for the keeper's coins: the treasury holds all of them, and the fee stays there
+      const ask = { reference: referenceOf(deposit), address: account.dahba_address, amount: deposit.amount - deposit.fee, coins: deposit.coins };
       const handed = await world.keeper.handOut(ask);
       if (handed.done && handed.token_tx) {
         world.book.depositIsHanded(deposit.id, handed.token_tx, handed.coins_tx ?? null, world.now());
-        world.log(`handed ${deposit.amount} to ${account.dahba_address} for ${ask.reference}: ${handed.token_tx}`);
+        world.log(`handed ${ask.amount} to ${account.dahba_address} for ${ask.reference}: ${handed.token_tx}`);
       }
     } catch (why) {
       const refused = why instanceof Refused && why.status < 500;

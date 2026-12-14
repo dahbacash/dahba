@@ -15,6 +15,7 @@ mod handed;
 mod keys;
 mod lean;
 pub mod market;
+mod memo;
 mod pace;
 mod place;
 mod send;
@@ -32,9 +33,12 @@ pub use dahba_shielded::address::{KeptAddress, REWARD_ADDRESS_KEPT};
 pub use handed::Handed;
 pub use keys::{HashBasedKey, KeyPath, new_phrase};
 pub use market::{Market, Payout, Terms, Trade};
+pub use memo::{MEMO_LEN, Memo, MemoAnswer, MemoQuestion, Memos};
 pub use pace::{Pace, between_saves, rest_after_combining, rest_after_refusals};
 pub use place::{NoPlace, Place};
-pub use send::{Destination, FEE_WENT_UP, FromBoth, MAX_SPENDS, MAX_TRANSACTIONS, NO_ANSWER, Plan, Source, Unsealed, only_brought, sent_in_part};
+pub use send::{
+    Destination, FEE_WENT_UP, FromBoth, MAX_SPENDS, MAX_TRANSACTIONS, NO_ANSWER, Plan, PrivateTo, Source, Unsealed, only_brought, sent_in_part,
+};
 pub use state::{Activity, Added, Dormant, Kept, Kind, Line, Made, Owed, OwnedNote, Payment, State, Utxo};
 pub use steps::{Brought, Forecast, TokenFrom, TokenStep};
 pub use token_send::{CARRY, BuiltCoins, MAX_TOKEN_SPENDS, MarketMove, ProvenCoins, RESERVE_COINS, TokenPlan};
@@ -161,6 +165,10 @@ pub enum Error {
     NoKeeper,
     #[error("That note is empty or too long.")]
     BadNote,
+    #[error("That note is too long. A note holds {MEMO_LEN} letters, or fewer where they are not plain ones.")]
+    MemoTooLong,
+    #[error("A note goes only with a payment to a private address. Anybody could read it on a public one.")]
+    MemoInPublic,
 }
 
 impl From<token::DescriptorError> for Error {
@@ -620,6 +628,8 @@ impl Wallet {
             receive_index: self.state.receive_index,
             private_index: self.state.private_index,
             hash_based_keys: std::mem::take(&mut self.state.hash_based_keys),
+            // What notes said stays true. Those yet to be fetched the wallet comes by again.
+            memos: state::Added(std::mem::take(&mut *self.state.memos).words_alone()),
             ..Default::default()
         };
     }
@@ -630,6 +640,7 @@ impl Wallet {
         let (noted, steps) = self.keeps;
         self.state.tokens.keeps_noted = noted;
         self.state.tokens.keeps_steps = steps;
+        self.look_for_memos();
     }
 
     /// Goes back to what the wallet knew a little while ago, and reads on from there: for when
@@ -644,6 +655,9 @@ impl Wallet {
                     receive_index: self.state.receive_index,
                     private_index: self.state.private_index,
                     hash_based_keys: std::mem::take(&mut self.state.hash_based_keys),
+                    // What notes said stays true, and what is yet to be fetched is fetched
+                    // where it is still in the chain
+                    memos: std::mem::take(&mut self.state.memos),
                     ..earlier
                 };
                 // One the app wrote down before the wallet kept so many notes holds them all
@@ -1083,13 +1097,16 @@ impl Wallet {
     /// [`Self::beside`]): all of it, block rewards too. What this wallet has sent and is not on
     /// the chain yet stays put aside, and the addresses it has handed out stay handed out.
     pub fn take_from(&mut self, other: Wallet) {
-        let Wallet { state, earlier, lean, .. } = other;
+        let Wallet { mut state, earlier, lean, .. } = other;
         let mut keys = std::mem::take(&mut self.state.hash_based_keys);
         keys.extend(state.hash_based_keys.iter().map(|(path, key)| (*path, key.clone())));
+        let mut memos = std::mem::take(&mut self.state.memos);
+        memos.add(std::mem::take(&mut *state.memos));
         self.state = State {
             receive_index: state.receive_index.max(self.state.receive_index),
             private_index: state.private_index.max(self.state.private_index),
             hash_based_keys: keys,
+            memos,
             ..state
         };
         // What it put aside to go back to, and what it knows of its node, are of this state.
@@ -1532,6 +1549,11 @@ impl Wallet {
             }
             if found.as_ref().is_some_and(|found| !found.is_empty()) {
                 state.order_rewards();
+            }
+            // The notes of the wallet's payments in it did not come with them. A wallet made new
+            // has none in what it passes over.
+            if made.is_none() {
+                state.owe_memos(low, self.before_any_memo().1, steps.iter().map(|(_, _, _, block)| block));
             }
             if let (true, Some(high)) = (owing, state.cursor.filter(|high| *high != low)) {
                 match state.owed.as_mut().filter(|owed| owed.read_from.is_none() && owed.high == low) {

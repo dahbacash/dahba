@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import { door, Limit, Live, type Desk } from "../src/api.ts";
 import type { Request } from "../src/keeper.ts";
-import { FakeSide, USD, world } from "./fakes.ts";
+import { FEE, FakeSide, USD, world } from "./fakes.ts";
 
 const solana = new FakeSide("solana");
 const { world: w, book, keeper } = world([solana]);
@@ -124,9 +124,10 @@ test("the chart's door, and a line that is told of trades and of an address's de
   };
   // What stands, at once
   await until('"deposits":[]');
-  book.addSweep({ chain: "solana", slot: 1n, amount: 25n * USD, sweep_tx: "sweep-1", raw: "raw", expires: 1n, seen_at: 9n });
+  book.addSweep({ chain: "solana", slot: 1n, amount: 25n * USD, coins: 200_000_000n, fee: FEE.publicFirst, sweep_tx: "sweep-1", raw: "raw", expires: 1n, seen_at: 9n });
   live.tell(book, waiting);
-  await until('"status":"arriving"');
+  // What it pays for the keeper's coins and the coins that go with it, beside what was paid in
+  await until('"amount":"25000000","fee":"4100","coins":"200000000","status":"arriving"');
   // Nothing changed: nothing is said twice
   live.tell(book, waiting);
   live.trade(move("t3", 140, 0.00014));

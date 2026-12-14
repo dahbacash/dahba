@@ -121,7 +121,7 @@ pub fn platform_script() -> ScriptPublicKey {
 
 /// What comes before a descriptor where it travels outside a script: in the launch transaction's
 /// payload, and in the note of a private payment
-const DESCRIPTOR_MARK: [u8; 5] = *b"DAHT\x01";
+pub(crate) const DESCRIPTOR_MARK: [u8; 5] = *b"DAHT\x01";
 
 /// What comes before the note of a token payment in its transaction's payload
 const NOTE_MARK: [u8; 5] = *b"DAHN\x01";

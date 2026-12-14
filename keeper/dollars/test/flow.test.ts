@@ -7,7 +7,7 @@ import { handOut, lookForDeposits, pass, payRequests, readMove, readMoves, readN
 import type { Chain } from "../src/db.ts";
 import type { MarketMove, Request } from "../src/keeper.ts";
 import type { Side } from "../src/side.ts";
-import { FakeSide, USD, world } from "./fakes.ts";
+import { FEE, FakeSide, PRIVATE, USD, world } from "./fakes.ts";
 
 test("a deposit is swept, and credited once its dollars are in the treasury, once", async () => {
   const solana = new FakeSide("solana");
@@ -41,7 +41,8 @@ test("a deposit is swept, and credited once its dollars are in the treasury, onc
   await pass(w);
   const [handed] = book.deposits("handed");
   assert.deepEqual([handed.token_tx, handed.coins_tx, handed.coins], [`dahba:solana:${sweep.sweep_tx}`, `gift:solana:${sweep.sweep_tx}`, 200_000_000n]);
-  assert.equal(keeper.out(), 25n * USD);
+  // The token for the dollars less what the coins and the keeper's fees cost; the treasury keeps all of them
+  assert.equal(keeper.out(), 25n * USD - FEE.publicFirst);
   assert.equal(solana.treasuryDollars, 25n * USD);
   assert.equal(book.owed(), 25n * USD);
   assert.ok(book.accountAt(alice.slot)!.gifted_at);
@@ -50,7 +51,7 @@ test("a deposit is swept, and credited once its dollars are in the treasury, onc
   await pass(w);
   await lookForDeposits(w, solana);
   await pass(w);
-  assert.deepEqual([keeper.handed.size, solana.made.size, keeper.out()], [1, 1, 25n * USD]);
+  assert.deepEqual([keeper.handed.size, solana.made.size, keeper.out()], [1, 1, 25n * USD - FEE.publicFirst]);
 
   // A second deposit: credited by its own sweep, and with no coins this time
   solana.at.set(alice.slot, 3n * USD);
@@ -59,8 +60,71 @@ test("a deposit is swept, and credited once its dollars are in the treasury, onc
   solana.land(second.sweep_tx);
   await pass(w);
   await pass(w);
-  assert.equal(keeper.out(), 28n * USD);
+  assert.equal(keeper.out(), 28n * USD - FEE.publicFirst - FEE.public);
   assert.equal(book.deposits("handed").find((deposit) => deposit.id === second.id)!.coins_tx, null);
+});
+
+test("a deposit pays for the coins it takes from the keeper, ten times their worth at the market's price, and the treasury keeps it", async () => {
+  const solana = new FakeSide("solana");
+  const { world: w, book, keeper, account } = world([solana]);
+  const [hidden, open] = [account("hidden", PRIVATE), account("open")];
+  const credit = async (slot: bigint, amount: bigint) => {
+    solana.at.set(slot, amount);
+    await lookForDeposits(w, solana, [slot]);
+    const [sweep] = book.deposits("sweeping");
+    solana.land(sweep.sweep_tx);
+    await pass(w);
+    await pass(w);
+    const handed = book.deposits("handed").find((deposit) => deposit.id === sweep.id)!;
+    return { ...handed, out: keeper.handed.get(`solana:${sweep.sweep_tx}`)!.amount };
+  };
+  // 40 dollars to a private address, the first: 39.9972 of the token, and the coins with it
+  const first = await credit(hidden.slot, 40n * USD);
+  assert.deepEqual([first.fee, first.coins, first.out], [FEE.privateFirst, 200_000_000n, 39_997_200n]);
+  // The next pays for its own hand-out alone
+  const next = await credit(hidden.slot, 5n * USD);
+  assert.deepEqual([next.fee, next.coins, next.out], [FEE.private, 0n, 5n * USD - FEE.private]);
+  // A public address pays for the coin under each holding a hand-out makes there, every time
+  const [openFirst, openNext] = [await credit(open.slot, 10n * USD), await credit(open.slot, 10n * USD)];
+  assert.deepEqual([openFirst.fee, openFirst.coins, openNext.fee, openNext.coins], [FEE.publicFirst, 200_000_000n, FEE.public, 0n]);
+  // Every dollar is in the treasury, and the token out is that less the fees
+  const fees = FEE.privateFirst + FEE.private + FEE.publicFirst + FEE.public;
+  assert.deepEqual([solana.treasuryDollars, keeper.out()], [65n * USD, 65n * USD - fees]);
+});
+
+test("a deposit that does not pay for its own hand-out waits at its address, and the coins go with the first that pays for them", async () => {
+  const solana = new FakeSide("solana");
+  const { world: w, book, keeper, account, market } = world([solana]);
+  const alice = account("alice");
+  // A coin at ten cents: a hand-out to a public address takes 1.11 coins, which costs 1.11 dollars
+  // ten times over, and with the coins that go with a first deposit 3.22 coins, 3.22 dollars
+  market.price = 0.1;
+  solana.at.set(alice.slot, 1_100_000n);
+  await lookForDeposits(w, solana);
+  assert.equal(book.deposits("sweeping").length, 0, "more than the least, and no more than its hand-out costs: it waits there");
+  // More comes: enough for the hand-out, not for the coins as well. It goes in without them.
+  solana.at.set(alice.slot, 2n * USD);
+  await lookForDeposits(w, solana);
+  const [small] = book.deposits("sweeping");
+  assert.deepEqual([small.amount, small.fee, small.coins], [2n * USD, 1_110_000n, 0n]);
+  solana.land(small.sweep_tx);
+  await pass(w);
+  await pass(w);
+  assert.equal(keeper.out(), 2n * USD - 1_110_000n);
+  // The next one pays for them, and they go with it
+  solana.at.set(alice.slot, 5n * USD);
+  await lookForDeposits(w, solana);
+  const [big] = book.deposits("sweeping");
+  assert.deepEqual([big.fee, big.coins], [3_220_000n, 200_000_000n]);
+  solana.land(big.sweep_tx);
+  await pass(w);
+  await pass(w);
+  assert.equal(keeper.out(), 2n * USD - 1_110_000n + 5n * USD - 3_220_000n);
+  // With no price to go by, nothing is taken in
+  market.price = undefined;
+  solana.at.set(alice.slot, 9n * USD);
+  await lookForDeposits(w, solana);
+  assert.equal(book.deposits("sweeping").length, 0);
 });
 
 test("a sweep that never gets on is made again, and the dollars are credited once", async () => {
@@ -87,7 +151,7 @@ test("a sweep that never gets on is made again, and the dollars are credited onc
   solana.land(again.sweep_tx);
   await pass(w);
   await pass(w);
-  assert.deepEqual([keeper.out(), solana.treasuryDollars, keeper.handed.size], [10n * USD, 10n * USD, 1]);
+  assert.deepEqual([keeper.out(), solana.treasuryDollars, keeper.handed.size], [10n * USD - FEE.publicFirst, 10n * USD, 1]);
 });
 
 test("the keeper being away holds the hand-outs back, and loses none", async () => {
@@ -104,7 +168,7 @@ test("the keeper being away holds the hand-outs back, and loses none", async () 
   assert.equal(book.deposits("swept").length, 2);
   keeper.away = false;
   for (let i = 0; i < 3; i++) await handOut(w);
-  assert.deepEqual([book.deposits("handed").length, keeper.out()], [2, 12n * USD]);
+  assert.deepEqual([book.deposits("handed").length, keeper.out()], [2, 12n * USD - 2n * FEE.publicFirst]);
 });
 
 test("a request is paid once it is deep enough, less the fee, one at a time", async () => {

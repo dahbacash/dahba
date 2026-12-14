@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { Move } from "../src/db.ts";
 import { stopped } from "../src/flow.ts";
 import { Hot, Runner, SHORT, type RunSettings } from "../src/run.ts";
-import { FakeSide, USD, world } from "./fakes.ts";
+import { FEE, FakeSide, USD, world } from "./fakes.ts";
 
 const settings: RunSettings = {
   lookAtAllEvery: 600_000,
@@ -24,6 +24,24 @@ test("an address is looked at when its times come, once for all that passed", ()
   // Two of its times passed: one look
   assert.deepEqual(hot.take(40_000), [7n, 8n]);
   assert.deepEqual(hot.take(100_000), []);
+});
+
+test("with no price to go by, deposits wait where they are, and the addresses due a look stay due", async () => {
+  const solana = new FakeSide("solana");
+  const { world: w, book, account, market } = world([solana]);
+  const alice = account("alice");
+  let now = 1_000_000;
+  const runner = new Runner(w, { trade: () => {}, tell: () => {} }, settings, () => now);
+  market.price = undefined;
+  solana.at.set(alice.slot, 40n * USD);
+  runner.hint("solana", alice.slot);
+  await runner.tick();
+  assert.deepEqual([solana.looked, book.deposits("sweeping").length], [[], 0]);
+  // The keeper said the price: the look at every address that was due is taken now
+  market.price = 0.000125;
+  now += 1_000;
+  await runner.tick();
+  assert.deepEqual([solana.looked, book.deposits("sweeping").length], [[[alice.slot]], 1]);
 });
 
 test("a turn looks at every address now and then, and between only at the ones hinted at", async () => {
@@ -55,7 +73,7 @@ test("a turn looks at every address now and then, and between only at the ones h
     await runner.tick();
   }
   assert.equal(book.deposits("handed").length, 1);
-  assert.equal(keeper.out(), 40n * USD);
+  assert.equal(keeper.out(), 40n * USD - FEE.publicFirst);
 
   // A wallet asks for its address: looked at on both chains, and on Base again later
   const before = [solana.looked.length, base.looked.length];

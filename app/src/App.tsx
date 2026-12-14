@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { QRCodeSVG } from "qrcode.react";
-import { type CSSProperties, type KeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type CSSProperties, Fragment, type KeyboardEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "./button";
 import { setSharing, sharing, shownCode, walletIs, walletSays } from "./diagnostics";
@@ -27,10 +27,12 @@ import {
   type UpdateProgress,
   type UpdateStatus,
   KINDS,
+  MEMO_BYTES,
   TICKER,
   SEED_WORDS,
   age,
   api,
+  takesMemos,
   brief,
   cleanAmount,
   CHART_LINK,
@@ -41,7 +43,7 @@ import {
   shorten,
   sum,
 } from "./api";
-import { type Account, type Deposit, type Info, type Network, type PayoutFee, type Withdrawal, cents, cleanUnits, desk, deskOf, fromUnits, isAddressOn, live, toUnits, units, usd } from "./dollars";
+import { type Account, type Deposit, type Info, type Network, type PayoutFee, type Withdrawal, cents, cleanUnits, desk, deskOf, fromUnits, isAddressOn, lands, live, toUnits, units, usd } from "./dollars";
 import logo from "./logo.svg";
 import wordmark from "./wordmark.svg";
 import { type OnWay, forgetOnWay, isMadeUp, keepOnWay, lostNow, madeNow, makingAny, makingNow, notMadeNow, onWayNow, onWayOn, partlyMadeNow, stillOnWay, watchOnWay } from "./onway";
@@ -252,6 +254,40 @@ function ChainMark({ chain }: { chain: Network }) {
       <circle cx="16" cy="16" r="16" fill="#0052ff" />
       <path fill="#fff" d="M15.97 27C22.06 27 27 22.08 27 16S22.06 5 15.97 5C10.2 5 5.46 9.43 5 15.07h14.58v1.86H5C5.46 22.57 10.2 27 15.97 27z" />
     </svg>
+  );
+}
+
+/**
+ * The amount a flow ended with, under its word, with the mark of its coin in front: the coins
+ * (Dahba's mark) or USD Coin's
+ */
+function Sum({ dollar = false, children }: { dollar?: boolean; children: ReactNode }) {
+  return (
+    <div className="sum">
+      <CoinMark dollar={dollar} />
+      <span>{children}</span>
+    </div>
+  );
+}
+
+/**
+ * The network dollars went out or came in on, under the amount of a flow's end, by its mark and
+ * its name: "on Solana". Of several, all of them: "on Solana and Base".
+ */
+function OnChains({ chains }: { chains: Network[] }) {
+  return (
+    <div className="muted on">
+      on{" "}
+      {chains.map((chain, at) => (
+        <Fragment key={chain}>
+          {at > 0 && " and "}
+          <span className="named">
+            <ChainMark chain={chain} />
+            {CHAIN_NAMES[chain]}
+          </span>
+        </Fragment>
+      ))}
+    </div>
   );
 }
 
@@ -1825,6 +1861,11 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
                 )}
                 {explore && index >= coming.length && <Explore id={row.id} />}
               </div>
+              {row.memo && (
+                <div className="memo">
+                  <MemoSaid memo={row.memo} />
+                </div>
+              )}
             </div>
             {/* A phone draws a very long amount smaller, by the two lengths, so that it and the words beside it stay whole */}
             <div
@@ -1893,6 +1934,35 @@ function Unread() {
   return <span className="unread" role="img" aria-label="Not read yet" />;
 }
 
+/** The coins Home lists where the wallet has dollars, by name, in the order of before anything was worth more */
+const LISTED = ["dah", "dollar"] as const;
+type Listed = (typeof LISTED)[number];
+/** The order Home last listed them in: kept, so that a Home drawn before its figures are in is in that order */
+const HOME_ORDER = "dahba.home.order";
+
+/**
+ * The coins in the order of what they are worth, the most first, to the cent. Two worth the same
+ * cent stay in the order they were in, and so do all of them while the worth of one is not known
+ * (its figures are still being read, or its market has no price): the list moves only when one
+ * coin comes to be worth more than the one above it.
+ */
+function useOrder(worth: Record<Listed, number | null>): Listed[] {
+  const [was, setWas] = useState<Listed[]>(() => {
+    const last = kept<string[]>(HOME_ORDER);
+    const known = Array.isArray(last) ? LISTED.filter((coin) => last.includes(coin)).sort((a, b) => last.indexOf(a) - last.indexOf(b)) : [];
+    return [...known, ...LISTED.filter((coin) => !known.includes(coin))];
+  });
+  const cents = (coin: Listed) => Math.round((worth[coin] ?? 0) * 100);
+  const now = LISTED.every((coin) => worth[coin] !== null) ? [...was].sort((a, b) => cents(b) - cents(a)) : was;
+  const moved = now.join() !== was.join();
+  useEffect(() => {
+    if (!moved) return;
+    setWas(now);
+    keep(HOME_ORDER, now);
+  });
+  return now;
+}
+
 function Home({ data, act, reading, dollars }: { data: Overview; act: (action: Action) => void; reading: boolean; dollars: Dollars | null }) {
   const [exact, toggle] = useExact();
   // The figures of this screen go up while mining, so they keep their decimals and their width
@@ -1912,7 +1982,7 @@ function Home({ data, act, reading, dollars }: { data: Overview; act: (action: A
     setParts(!parts);
     keep(HOME_PARTS, !parts);
   };
-  const coming = arriving.reduce((total, deposit) => total + BigInt(deposit.amount), 0n);
+  const coming = arriving.reduce((total, deposit) => total + lands(deposit), 0n);
   // The dollar is one line with one balance as well, and opens on its two parts the same way.
   // An engine that names no parts holds all of it in public: its line does not open.
   const dollarParts = dollars?.settled && dollars.token.public !== undefined && dollars.token.private !== undefined ? { public: dollars.token.public, private: dollars.token.private } : null;
@@ -2015,6 +2085,57 @@ function Home({ data, act, reading, dollars }: { data: Overview; act: (action: A
       </div>
     );
   };
+  // With dollars, each coin is a line with its worth, and the one worth the most comes first
+  const order = useOrder({ dah: reading || price === null ? null : Number(data.total) * price, dollar: !dollars || reading || pending ? null : held });
+  const coins: Record<Listed, ReactNode> = {
+    dah: (
+      <>
+        <button type="button" className={parts ? "coin press open" : "coin press"} onClick={showParts} aria-expanded={parts} title={parts ? undefined : "Public and private"}>
+          <img className="coin-logo" src={logo} alt="" />
+          <div className="coin-name">
+            <span className="coin-title">
+              Dahba
+              <Icon name="down" />
+            </span>
+            <span className="muted">{price !== null && usd(price)}</span>
+          </div>
+          <div className="right">
+            {reading ? (
+              <div className="amount">
+                <Unread />
+              </div>
+            ) : (
+              <>
+                <div className="amount">{price !== null ? usd(Number(data.total) * price) : `${total.shown} ${TICKER}`}</div>
+                {price !== null && (
+                  <div className="muted" data-exact={data.total}>
+                    {total.shown} {TICKER}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </button>
+        {parts && balance("public", data.public, data.public_spendable)}
+        {parts && balance("private", data.private, data.private_spendable)}
+      </>
+    ),
+    dollar: (
+      <>
+        {dollarParts ? (
+          <button type="button" className={dollarOpen ? "coin press open" : "coin press"} onClick={showDollarParts} aria-expanded={dollarOpen} title={dollarOpen ? undefined : "Public and private"} data-coin="dollar">
+            {dollarLine}
+          </button>
+        ) : (
+          <div className="coin" data-coin="dollar">
+            {dollarLine}
+          </div>
+        )}
+        {dollarParts && dollarOpen && dollarPart("public", dollarParts.public)}
+        {dollarParts && dollarOpen && dollarPart("private", dollarParts.private)}
+      </>
+    ),
+  };
   return (
     <div className="page">
       <div>
@@ -2061,48 +2182,14 @@ function Home({ data, act, reading, dollars }: { data: Overview; act: (action: A
       </div>
 
       <div className={dollars ? "card balances coins" : "card balances"}>
-        {dollars && (
-          <button type="button" className={parts ? "coin press open" : "coin press"} onClick={showParts} aria-expanded={parts} title={parts ? undefined : "Public and private"}>
-            <img className="coin-logo" src={logo} alt="" />
-            <div className="coin-name">
-              <span className="coin-title">
-                Dahba
-                <Icon name="down" />
-              </span>
-              <span className="muted">{price !== null && usd(price)}</span>
-            </div>
-            <div className="right">
-              {reading ? (
-                <div className="amount">
-                  <Unread />
-                </div>
-              ) : (
-                <>
-                  <div className="amount">{price !== null ? usd(Number(data.total) * price) : `${total.shown} ${TICKER}`}</div>
-                  {price !== null && (
-                    <div className="muted" data-exact={data.total}>
-                      {total.shown} {TICKER}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-          </button>
+        {dollars ? (
+          order.map((coin) => <Fragment key={coin}>{coins[coin]}</Fragment>)
+        ) : (
+          <>
+            {balance("public", data.public, data.public_spendable)}
+            {balance("private", data.private, data.private_spendable)}
+          </>
         )}
-        {(!dollars || parts) && balance("public", data.public, data.public_spendable)}
-        {(!dollars || parts) && balance("private", data.private, data.private_spendable)}
-        {dollars &&
-          (dollarParts ? (
-            <button type="button" className={dollarOpen ? "coin press open" : "coin press"} onClick={showDollarParts} aria-expanded={dollarOpen} title={dollarOpen ? undefined : "Public and private"} data-coin="dollar">
-              {dollarLine}
-            </button>
-          ) : (
-            <div className="coin" data-coin="dollar">
-              {dollarLine}
-            </div>
-          ))}
-        {dollarParts && dollarOpen && dollarPart("public", dollarParts.public)}
-        {dollarParts && dollarOpen && dollarPart("private", dollarParts.private)}
       </div>
     </div>
   );
@@ -2114,6 +2201,120 @@ function Home({ data, act, reading, dollars }: { data: Overview; act: (action: A
  */
 /** How many decimals a coin has */
 const COIN_DECIMALS = 8;
+
+/** Whether a text is a private address of Dahba, to which a payment can carry a note */
+function isPrivateAddress(text: string): boolean {
+  return /^dahba[a-z]*1z[0-9a-z]+$/.test(text.trim());
+}
+
+/** As much of a note as the wallet takes, in bytes of UTF-8, cut between two letters */
+function fitMemo(text: string): string {
+  const encoder = new TextEncoder();
+  if (encoder.encode(text).length <= MEMO_BYTES) return text;
+  let fitted = "";
+  for (const sign of text) {
+    if (encoder.encode(fitted + sign).length > MEMO_BYTES) break;
+    fitted += sign;
+  }
+  return fitted;
+}
+
+/**
+ * A note for the two sides of a private payment. Most payments have none, so it stands as a quiet
+ * "+ Add note" until that is pressed, and goes back to it when it is left empty. Whether it is open
+ * is the form's (`usePaymentMemo`). The window takes the room of the box at that press, and nothing
+ * moves as the note is typed or when the payment goes out: the window's end does not show the
+ * note, which is on the payment's line in Transactions.
+ */
+function MemoField({ value, onChange, open, onOpen, disabled }: { value: string; onChange: (value: string) => void; open: boolean; onOpen: (open: boolean) => void; disabled: boolean }) {
+  const box = useRef<HTMLInputElement>(null);
+  // Opened by a press, for words to be typed in it
+  const pressed = useRef(false);
+  useEffect(() => {
+    if (open && pressed.current) box.current?.focus();
+    pressed.current = false;
+  }, [open]);
+  if (!open)
+    return (
+      <button
+        type="button"
+        className="add-memo"
+        onClick={() => {
+          pressed.current = true;
+          onOpen(true);
+        }}
+        disabled={disabled}
+      >
+        + Add note
+      </button>
+    );
+  return (
+    <input
+      ref={box}
+      className="memo-input"
+      placeholder="Note"
+      aria-label="Note"
+      dir="auto"
+      value={value}
+      onChange={(event) => onChange(fitMemo(event.target.value))}
+      onBlur={() => {
+        if (value.trim() !== "") return;
+        onChange("");
+        onOpen(false);
+      }}
+      autoComplete="off"
+      disabled={disabled}
+    />
+  );
+}
+
+/**
+ * The note of a payment in a form: shown where the payment `takes` one (an address that is private),
+ * and one typed for an address that is not stays in view, for the wallet to say why it cannot go:
+ * it is never left out. `open`: its box is there, from the press of "+ Add note" until it is left
+ * empty. `goes`: it has words, and goes with the payment.
+ */
+function usePaymentMemo(takes: boolean, shownAtAll: boolean) {
+  const [memo, setMemo] = useState("");
+  const [opened, setOpened] = useState(false);
+  const shown = shownAtAll && (takes || memo !== "");
+  // Gone with the address it was for: "+ Add note" again for the next one
+  useEffect(() => {
+    if (!shown) setOpened(false);
+  }, [shown]);
+  return { memo, setMemo, shown, open: shown && (opened || memo !== ""), setOpen: setOpened, goes: shown && memo.trim() !== "" };
+}
+
+/**
+ * A note sent with a payment, on the payment's line in Transactions: the words as they were typed,
+ * which nothing makes a link. A long one is cut at the line's end, and a press shows it whole, on a
+ * phone too.
+ */
+function MemoSaid({ memo }: { memo: string }) {
+  const [whole, setWhole] = useState(false);
+  const toggle = () => setWhole((was) => !was);
+  return (
+    <span
+      className={whole ? "memo-said whole" : "memo-said"}
+      dir="auto"
+      title={whole ? undefined : memo}
+      role="button"
+      tabIndex={0}
+      // Words marked with the mouse, to be copied, leave it as it was
+      onClick={() => {
+        if (getSelection()?.toString()) return;
+        toggle();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        toggle();
+      }}
+    >
+      {memo}
+    </span>
+  );
+}
 
 /**
  * `sizer`: the form alone, for another window to be as tall as this one (see `Stack`). `beside`: the
@@ -2186,6 +2387,10 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
   // The camera is over the form, looking for the QR code of an address
   const [scanning, setScanning] = useState(false);
   const [amount, setAmount] = useState("");
+  // A note for whoever is paid, where the address is a private one
+  const note = usePaymentMemo(isPrivateAddress(to), !own && takesMemos());
+  const { memo, setMemo } = note;
+  const memoGoes = note.goes;
   // The last price stays on screen while the next one is worked out, so the figures never blink.
   // `quoted` is the payment it was worked out for: only a price for what is on screen now is sent.
   const [quote, setQuote] = useState<Quote | null>(null);
@@ -2207,7 +2412,7 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
   const form = useRef<HTMLFormElement>(null);
   const [formHeight, setFormHeight] = useState(0);
 
-  const payment: Payment = { from, amount, ...(own ? {} : { to: to.trim() }) };
+  const payment: Payment = { from, amount, ...(own ? {} : { to: to.trim() }), ...(memoGoes ? { memo } : {}) };
   const noAmount = !(Number(amount) > 0);
   const noAddress = !own && to.trim() === "";
   const complete = !noAmount && !noAddress;
@@ -2392,9 +2597,9 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
       <>
         <div className="form" style={unseen ? undefined : { minHeight: formHeight }}>
           <Outcome title={landed ? (own ? "Moved" : "Sent") : made ? "On its way" : own ? "Moving" : "Sending"} state={landed ? "done" : "coming"} icon={own ? "move" : "send"}>
-            <div className="sum">
+            <Sum>
               <Amount value={unseen ? amount || "0" : amount} price={worth} />
-            </div>
+            </Sum>
             {own && (
               <div className="muted">
                 <Kind kind={other(from)} />
@@ -2516,6 +2721,7 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
           </span>
         </div>
       </label>
+      {note.shown && <MemoField value={memo} onChange={setMemo} open={note.open} onOpen={note.setOpen} disabled={sending} />}
       <div className="lines">
         <div className="row">
           <span className="muted">Network fee</span>
@@ -2905,11 +3111,16 @@ function DollarMark() {
   );
 }
 
+/** The mark of a coin of the wallet: Dahba's own, or USD Coin's */
+function CoinMark({ dollar }: { dollar: boolean }) {
+  return dollar ? <DollarMark /> : <img className="coin-logo" src={logo} alt="" />;
+}
+
 /** A coin of the wallet by its mark and its ticker */
 function CoinName({ dollar, ticker }: { dollar: boolean; ticker: string }) {
   return (
     <span className="coin-tag">
-      {dollar ? <DollarMark /> : <img className="coin-logo" src={logo} alt="" />}
+      <CoinMark dollar={dollar} />
       {ticker}
     </span>
   );
@@ -3122,11 +3333,15 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
       <Dialog onClose={onClose}>
         <div className="form" style={{ minHeight: formHeight }}>
           <Outcome title="Swapped">
-            <div className="sum">
+            <Sum dollar={buy}>
               {pretty(got)} <span className="unit">{gets}</span>
-            </div>
-            <div className="muted">
-              for {pretty(gave)} {pays}
+            </Sum>
+            <div className="muted on">
+              for{" "}
+              <span className="named">
+                <CoinMark dollar={!buy} />
+                {pretty(gave)} {pays}
+              </span>
             </div>
           </Outcome>
           <div className="lines">
@@ -3366,10 +3581,14 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
   // other sends over first). A move is out of the part it names.
   const payable = own ? partHeld(from) : token.held;
   const address = to.trim();
+  // A note for whoever is paid, as with coins (`Pay`): on Dahba, to a private address
+  const note = usePaymentMemo(isPrivateAddress(address), !own && chain === "dahba" && takesMemos());
+  const { memo, setMemo } = note;
+  const memoGoes = note.goes;
   const noAmount = !(Number(amount) > 0);
   const noAddress = !own && address === "";
   const complete = !noAmount && !noAddress;
-  const key = JSON.stringify([own, chain, address, amount, !parts ? "" : own ? from : privately]);
+  const key = JSON.stringify([own, chain, address, amount, !parts ? "" : own ? from : privately, memoGoes ? memo : ""]);
 
   /** The payment on Dahba: to the address itself, or to the desk with a note that says where to pay out */
   const priceIt = async (): Promise<[TokenPayment, TokenQuote, PayoutFee | null]> => {
@@ -3379,7 +3598,7 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
       const payment: TokenPayment = { token: token.id, from, amount };
       return [payment, await api.tokenQuote(payment), null];
     }
-    let payment: TokenPayment = { token: token.id, ...paidFrom, to: address, amount };
+    let payment: TokenPayment = { token: token.id, ...paidFrom, to: address, amount, ...(memoGoes ? { memo } : {}) };
     if (chain !== "dahba") {
       if (!isAddressOn(chain, address)) throw `That is not a ${CHAIN_NAMES[chain]} address.`;
       if (!info.send_to) throw "Dollars cannot be paid out right now.";
@@ -3507,13 +3726,17 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
             progress={confirming ? confirming.blocks / Math.max(1, confirming.of) : undefined}
             icon={own ? "move" : "send"}
           >
-            <div className="sum">
+            <Sum dollar>
               {cents(arrives)} <span className="unit">{payout ? "USDC" : token.ticker}</span>
-            </div>
-            {own && (
+            </Sum>
+            {/* Where it went: the other balance, or the network it was paid on, which was picked
+                (as picked, and not as priced: the end stands unseen under the form from the start) */}
+            {own ? (
               <div className="muted">
                 <Kind kind={from === "public" ? "private" : "public"} />
               </div>
+            ) : (
+              <OnChains chains={[chain]} />
             )}
           </Outcome>
           <div className="lines">
@@ -3525,7 +3748,7 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
             )}
             {!own && (
               <div className="row">
-                <span className="muted">{payout ? `To, on ${CHAIN_NAMES[payout.chain]}` : "To"}</span>
+                <span className="muted">To</span>
                 <Copy text={address} className="mono">
                   {payout ? shorten(address, 6, 6) : shorten(address, 10, 8)}
                 </Copy>
@@ -3638,37 +3861,46 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
           <span>{token.ticker}</span>
         </div>
       </label>
-      <div className="lines">
-        {!own && chain !== "dahba" && (
-          <>
+      {/* The lines, in the room of as many as the form ever has (a payout on Solana or Base has two
+          more), so that the window is one size whichever network is picked. On Dahba a note's
+          "+ Add note", and its box, stand in that room: the window does not move for them. */}
+      <div className="lines-room">
+        <div className="noted">
+          {note.shown && <MemoField value={memo} onChange={setMemo} open={note.open} onOpen={note.setOpen} disabled={sending} />}
+          <div className="lines">
+            {!own && chain !== "dahba" && (
+              <>
+                <div className="row">
+                  <span className="muted">Payout fee</span>
+                  <span>{fee && `${units(fee.fee, token.decimals)} USDC`}</span>
+                </div>
+                <div className="row">
+                  <span className="muted">They get</span>
+                  <span>{fee && `${cents(arrives)} USDC`}</span>
+                </div>
+              </>
+            )}
             <div className="row">
-              <span className="muted">Payout fee</span>
-              <span>{fee && `${units(fee.fee, token.decimals)} USDC`}</span>
+              <span className="muted">Network fee</span>
+              <span>{shown && <Amount value={shown.network_fee} price={price} />}</span>
             </div>
-            <div className="row">
-              <span className="muted">They get</span>
-              <span>{fee && `${cents(arrives)} USDC`}</span>
-            </div>
-          </>
-        )}
-        <div className="row">
-          <span className="muted">Network fee</span>
-          <span>{shown && <Amount value={shown.network_fee} price={price} />}</span>
+            {under && (
+              <div className="row">
+                <span className="muted">{own ? "Set aside" : "Sent with it"}</span>
+                <span>
+                  <Amount value={shown.under} price={price} />
+                </span>
+              </div>
+            )}
+          </div>
         </div>
-        {under && (
-          <div className="row">
-            <span className="muted">{own ? "Set aside" : "Sent with it"}</span>
-            <span>
-              <Amount value={shown.under} price={price} />
-            </span>
-          </div>
-        )}
-        {/* The room of the lines that are not there, so that the window is one size whichever network is picked */}
-        {Array.from({ length: (own ? 0 : chain === "dahba" ? 2 : 0) + (under ? 0 : 1) }, (_, at) => (
-          <div className="row spare" key={at} aria-hidden>
-            <span>{"\u00a0"}</span>
-          </div>
-        ))}
+        <div className="lines room" aria-hidden>
+          {Array.from({ length: own ? 2 : 4 }, (_, at) => (
+            <div className="row spare" key={at}>
+              <span>{"\u00a0"}</span>
+            </div>
+          ))}
+        </div>
       </div>
       <div className="foot">
         <p className={`note ${error ? "error" : ""}`}>{error || (several ? (quote.brings ? takesFirst(quote.brings) : `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions`) : "")}</p>
@@ -3818,20 +4050,49 @@ function ReceiveDollars({ data, dollars, coins, onClose }: { data: Overview; dol
   // How far what is on its way is: the one that is least far, where there are several
   const least = arriving.reduce<Deposit | null>((least, deposit) => (least && (least.step ?? 1) <= (deposit.step ?? 1) ? least : deposit), null);
   const step = least ? Math.min(DEPOSIT_STEPS.length - 1, Math.max(1, least.step ?? 1)) : null;
-  const onWay = `${units(String(arriving.reduce((total, deposit) => total + BigInt(deposit.amount), 0n)), token.decimals)} USDC`;
+  const onWay = `${units(String(arriving.reduce((total, deposit) => total + lands(deposit), 0n)), token.decimals)} USDC`;
   const came = deposits.filter((deposit) => deposit.status === "done" && watched.includes(deposit.id));
 
   if (came.length > 0 && arriving.length === 0) {
-    const from = [...new Set(came.map((deposit) => CHAIN_NAMES[deposit.chain]))];
+    // Where they were sent in: Solana is where they were paid, and the payer is somebody else
+    const on = [...new Set(came.map((deposit) => deposit.chain))];
+    const sum = (part: (deposit: Deposit) => bigint) => came.reduce((total, deposit) => total + part(deposit), 0n);
+    // What was paid in, what the desk kept for the coins it paid out for it, and the coins that
+    // came with it for the first network fees: what was sent less the fee is what came
+    const [sent, fee, gift] = [sum((deposit) => BigInt(deposit.amount)), sum((deposit) => BigInt(deposit.fee ?? "0")), sum((deposit) => BigInt(deposit.coins ?? "0"))];
     return (
       <Dialog onClose={onClose}>
         <div className="form" style={{ minHeight: tall.current }}>
           <Outcome title="Received" icon="receive">
-            <div className="sum">
-              {units(String(came.reduce((total, deposit) => total + BigInt(deposit.amount), 0n)), token.decimals)} <span className="unit">{token.ticker}</span>
-            </div>
-            <div className="muted">from {from.join(" and ")}</div>
+            <Sum dollar>
+              {units(String(sum(lands)), token.decimals)} <span className="unit">{token.ticker}</span>
+            </Sum>
+            <OnChains chains={on} />
           </Outcome>
+          {fee + gift > 0n && (
+            <div className="lines">
+              <div className="row">
+                <span className="muted">Sent</span>
+                <span>
+                  {units(String(sent), token.decimals)} {token.ticker}
+                </span>
+              </div>
+              <div className="row">
+                <span className="muted">Deposit fee</span>
+                <span>
+                  {units(String(fee), token.decimals)} {token.ticker}
+                </span>
+              </div>
+              {gift > 0n && (
+                <div className="row">
+                  <span className="muted">For network fees</span>
+                  <span>
+                    <Amount value={fromUnits(gift, 8)} price={dollars.price} />
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
           <div className="foot">
             <button className="btn primary wide big" onClick={onClose}>
               Done

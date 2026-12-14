@@ -54,7 +54,8 @@ use web_time::Instant;
 use crate::{
     Error, OwnedNote, Reserved, Utxo, Wallet, format_amount,
     market::{Market, Payout, Terms, Trade},
-    send::{Destination, Plan, Source, Unsealed, build_error, no_memo},
+    memo,
+    send::{Destination, Plan, Source, Unsealed, build_error},
     token::{
         Descriptor, LAUNCH_OUTPUT, MARKET, Opened, TOKEN_INPUT_BUDGET, TokenState, holding_spk, note_payload, owner_of,
         platform_script, spend_script,
@@ -77,7 +78,14 @@ pub const RESERVE_COINS: u64 = CARRY;
 /// has to bring coins there first: enough for the next few payments to find coins waiting (one that
 /// sends part of a holding takes a coin to go with it, and its fee). A wallet that does not have
 /// that much to spare brings what the payment needs alone.
-const FUEL: u64 = 5 * SOMPI_PER_KASPA;
+pub(crate) const FUEL: u64 = 5 * SOMPI_PER_KASPA;
+
+/// The least that is brought to the address that owns a holding: a sale pays its fee out of what it
+/// sells for and needs nothing there but a coin to open the holding with, which it gives back with
+/// what it sold for. A tenth of a coin: small enough that a wallet with little more than the coin
+/// that goes under tokens it makes public can still bring it, and large enough that the room it
+/// takes adds next to nothing to the fee of the payment that brings it.
+pub(crate) const OPENS: u64 = SOMPI_PER_KASPA / 10;
 
 /// More coins than the fee of any token payment takes, and what it leaves as change: what a payment
 /// is worked out on while the coins for it are still to come is this much over the coins the
@@ -449,16 +457,6 @@ pub(crate) fn gather_pick(mine: &[([u8; 32], u64)], needed: u64, pieces: usize) 
     let at_home: Vec<usize> = of_home(true).take(2).collect();
     let spent = if at_home.len() == 2 { at_home } else { of_home(false).take(1).collect() };
     (!spent.is_empty()).then_some((home, spent))
-}
-
-/// The note that goes with a private payment of a token: what the token is. The pool the payment is
-/// in already says which token, by its id; this lets whoever receives it show the token's name and
-/// know its rules without having seen its public side.
-fn token_memo(descriptor: &Descriptor) -> [u8; 512] {
-    let mut memo = [0; 512];
-    let marked = descriptor.to_marked_bytes();
-    memo[..marked.len()].copy_from_slice(&marked);
-    memo
 }
 
 impl Wallet {
@@ -1145,7 +1143,8 @@ impl Wallet {
         let takes = u64::try_from(i128::from(fee).saturating_add(i128::from(plan.coins)).max(0)).map_err(|_| Error::TooLarge)?;
         let mut least = 0;
         for fuel in [FUEL, 0] {
-            let brought = takes.saturating_add(fuel);
+            // Never less than a coin that opens the holding: a sale takes nothing more
+            let brought = takes.saturating_add(fuel).max(OPENS);
             least = brought;
             plan.fee = 0;
             self.fund_from(plan, &to_come(brought), feerate)?;
@@ -1464,7 +1463,7 @@ impl Wallet {
 
     /// The bundle of the plan's private coins: it spends them, and makes a note of what comes back
     fn coins_bundle(&self, plan: &TokenPlan) -> Result<(UnauthorizedBundle<i64>, Vec<SpendAuthorizingKey>), Error> {
-        let change = (plan.coin_change > 0).then(|| (Scope::Internal, self.keys.private_change_address(), plan.coin_change, no_memo()));
+        let change = (plan.coin_change > 0).then(|| (Scope::Internal, self.keys.private_change_address(), plan.coin_change, memo::of_coins(None)));
         self.pool_bundle(&self.state.tree, &plan.coin_notes, change.as_slice(), plan.coin_balance())
     }
 
@@ -1500,13 +1499,14 @@ impl Wallet {
                     }
                 }
             } else {
-                let memo = token_memo(&plan.descriptor);
+                // Every note of a token says what the token is: whoever is paid shows its name and
+                // knows its rules without having seen its public side. Only the payment has words.
                 let mut notes = Vec::new();
-                if let Destination::Private(address) = &plan.destination {
-                    notes.push((Scope::External, *address, plan.amount, memo));
+                if let Destination::Private(to) = &plan.destination {
+                    notes.push((Scope::External, to.address, plan.amount, memo::of_token(&plan.descriptor, to.memo.as_ref())));
                 }
                 if plan.token_change > 0 {
-                    notes.push((Scope::Internal, change_address, plan.token_change, memo));
+                    notes.push((Scope::Internal, change_address, plan.token_change, memo::of_token(&plan.descriptor, None)));
                 }
                 // A payment into the private side spends no note, and so needs no tree
                 let no_tree = NoteTree::default();

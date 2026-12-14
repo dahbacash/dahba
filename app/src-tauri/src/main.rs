@@ -197,6 +197,8 @@ const BEHIND_AFTER_THROUGH_SERVER: u64 = 150;
 const SERVER_LOOKED_AT_EVERY: Duration = Duration::from_secs(2);
 /// After the network's node was found to be no further than this app's own, how long until it is asked again
 const SERVER_NO_BETTER_FOR: Duration = Duration::from_secs(30);
+/// How long the wallet waits to ask again for notes it lacks, where the node gave nothing
+const MEMOS_AGAIN_AFTER: Duration = Duration::from_secs(30);
 /// How often the screen is told how many blocks a mining without an end has found
 const MINING_SAYS_EVERY: Duration = Duration::from_millis(250);
 /// How long the network's node is given to answer one question, through Tor
@@ -1140,6 +1142,9 @@ struct Status {
     /// Whether a wallet can be put in the place of the one that is here (`replace_wallet`): what
     /// the screens offer under a password that was forgotten. A program before 0.2.25 does not say.
     replaces: bool,
+    /// Whether a private payment can carry a note, and the history shows it (`memo`). A program
+    /// before 0.2.70 does not say: it would send the payment without it.
+    memos: bool,
 }
 
 #[derive(Serialize)]
@@ -1162,6 +1167,9 @@ struct ActivityRow {
     /// For a swap: what was paid for what came, which is the amount
     #[serde(skip_serializing_if = "Option::is_none")]
     paid: Option<Paid>,
+    /// The note that went with a private payment, for its two sides alone
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memo: Option<String>,
 }
 
 /// What a swap paid: an amount, and the ticker of the token it is of where it is not the coin
@@ -1184,17 +1192,19 @@ impl From<Line> for ActivityRow {
             time: line.time,
             asset: None,
             paid: None,
+            memo: None,
         }
     }
 }
 
 impl ActivityRow {
     /// A line of the whole history, which may be one of a token: its amounts as the wallet's
-    /// state writes them
+    /// state writes them, and the note that went with it
     fn of(state: &State, line: Line) -> Self {
         let shown = state.shown(&line);
         let paid = shown.paid.map(|(amount, asset)| Paid { amount, asset });
-        Self { amount: shown.amount, asset: shown.asset, paid, ..Self::from(line) }
+        let memo = state.memos.of(&line.transaction_id).map(str::to_owned);
+        Self { amount: shown.amount, asset: shown.asset, paid, memo, ..Self::from(line) }
     }
 }
 
@@ -1307,8 +1317,8 @@ struct CoinsAhead {
 /// How many transactions one question about what the node holds is of, at most
 const MOST_ASKED_OF: usize = 20;
 
-fn ahead_key(from: &str, to: Option<&str>, amount: &str) -> String {
-    format!("{from}\n{}\n{amount}", to.unwrap_or_default().trim())
+fn ahead_key(from: &str, to: Option<&str>, memo: Option<&str>, amount: &str) -> String {
+    format!("{from}\n{}\n{amount}\n{}", to.unwrap_or_default().trim(), memo.unwrap_or_default())
 }
 
 /// A payment worked out for the screens: what leaves at once, and where the wallet's other balance
@@ -1935,6 +1945,8 @@ struct App {
     through_server: AtomicBool,
     /// When the network's node was last found to be no further than this app's own
     server_no_better: Mutex<Option<Instant>>,
+    /// When the node last gave nothing for the notes the wallet lacks (see `App::fetch_memos`)
+    memos_failed: Mutex<Option<Instant>>,
     /// Whether this app's node holds the chain from its first block, and when it said so (see
     /// `own_node_is_whole`). That it does not is kept for as long as the app runs.
     whole: Mutex<Option<(bool, Instant)>>,
@@ -2044,6 +2056,7 @@ impl App {
             server_failed: Mutex::new(None),
             through_server: AtomicBool::new(false),
             server_no_better: Mutex::new(None),
+            memos_failed: Mutex::new(None),
             whole: Mutex::new(None),
             server_newest: AtomicU64::new(0),
             apart: Arc::new(AtomicBool::new(false)),
@@ -2400,6 +2413,7 @@ impl App {
             unlocked: session.is_some(),
             has_password: session.as_ref().map_or(has_wallet, |session| session.has_password),
             replaces: true,
+            memos: true,
         }
     }
 
@@ -2570,7 +2584,7 @@ impl App {
             combining: self.combining.load(Ordering::Relaxed),
             public_address: wallet.public_address().to_string(),
             private_address: wallet.private_address(),
-            activity: wallet.state.recent_payments(RECENT_PAYMENTS).into_iter().map(ActivityRow::from).collect(),
+            activity: wallet.state.recent_payments(RECENT_PAYMENTS).into_iter().map(|line| ActivityRow::of(&wallet.state, line)).collect(),
             network: match self.network {
                 NetworkType::Simnet => "Local testnet",
                 NetworkType::Testnet => "Testnet",
@@ -2614,8 +2628,9 @@ impl App {
         Ok(address)
     }
 
-    /// Works out a payment, as one transaction or as several. No address means the wallet's own other balance.
-    async fn plan(&self, wallet: &Wallet, from: &str, to: Option<&str>, amount: &str) -> CommandResult<Vec<Plan>> {
+    /// Works out a payment, as one transaction or as several. No address means the wallet's own
+    /// other balance. `memo`: the note that goes with it.
+    async fn plan(&self, wallet: &Wallet, from: &str, to: Option<&str>, memo: Option<&str>, amount: &str) -> CommandResult<Vec<Plan>> {
         let source = match from {
             "public" => Source::Public,
             "private" => Source::Private,
@@ -2625,6 +2640,7 @@ impl App {
             Some(address) => wallet.parse_destination(address).map_err(text)?,
             None => wallet.own_destination(source),
         };
+        let destination = destination.saying(memo.unwrap_or_default()).map_err(text)?;
         let amount = parse_amount(amount).ok_or("Enter an amount, with at most 8 decimals.")?;
         let feerate = self.feerate().await?;
         wallet.plan_all(source, destination, amount, feerate).map_err(text)
@@ -2633,9 +2649,9 @@ impl App {
     /// Works out a payment to an address as `plan` does, and what the wallet's other balance
     /// sends over first where the one picked does not hold it (`Wallet::plan_from_both`). A move
     /// between the wallet's own balances is out of the one it names alone.
-    async fn plan_both(&self, wallet: &Wallet, from: &str, to: Option<&str>, amount: &str) -> CommandResult<Paying> {
+    async fn plan_both(&self, wallet: &Wallet, from: &str, to: Option<&str>, memo: Option<&str>, amount: &str) -> CommandResult<Paying> {
         let Some(address) = to else {
-            let pays = self.plan(wallet, from, None, amount).await?;
+            let pays = self.plan(wallet, from, None, memo, amount).await?;
             return Ok(Paying { both: FromBoth { brings: vec![], pays, fee_then: 0, pays_then: 0 }, then: None });
         };
         let source = match from {
@@ -2643,7 +2659,7 @@ impl App {
             "private" => Source::Private,
             _ => return Err("Choose which balance to pay from.".into()),
         };
-        let destination = wallet.parse_destination(address).map_err(text)?;
+        let destination = wallet.parse_destination(address).and_then(|to| to.saying(memo.unwrap_or_default())).map_err(text)?;
         let amount = parse_amount(amount).ok_or("Enter an amount, with at most 8 decimals.")?;
         let feerate = self.feerate().await?;
         let both = wallet.plan_from_both(source, destination.clone(), amount, feerate).map_err(text)?;
@@ -2651,10 +2667,10 @@ impl App {
     }
 
     /// What a payment would cost, without sending it
-    async fn quote(&self, from: String, to: Option<String>, amount: String) -> CommandResult<Quote> {
+    async fn quote(&self, from: String, to: Option<String>, memo: Option<String>, amount: String) -> CommandResult<Quote> {
         let session = self.session.lock().await;
         let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
-        let Paying { both, then } = self.plan_both(wallet, &from, to.as_deref(), &amount).await?;
+        let Paying { both, then } = self.plan_both(wallet, &from, to.as_deref(), memo.as_deref(), &amount).await?;
         let fee = both.fee();
         let amount = then.as_ref().map_or_else(|| total_of(&both.pays).1, |(_, _, amount)| *amount);
         let to_private = match &then {
@@ -2810,14 +2826,14 @@ impl App {
     /// whenever it is made: it leaves this computer at the press, and not before. Asked again for
     /// another payment, the one before is dropped. Nothing is held back for it: what the wallet
     /// can spend reads as before, and a proof that the chain has moved past is made anew at the press.
-    async fn prove_ahead(&self, from: String, to: Option<String>, amount: String) -> CommandResult<()> {
-        let key = ahead_key(&from, to.as_deref(), &amount);
+    async fn prove_ahead(&self, from: String, to: Option<String>, memo: Option<String>, amount: String) -> CommandResult<()> {
+        let key = ahead_key(&from, to.as_deref(), memo.as_deref(), &amount);
         if self.sending.load(Ordering::Relaxed) || self.ahead.lock().unwrap().as_ref().is_some_and(|ahead| ahead.key == key) {
             return Ok(());
         }
         let plans = {
             let session = self.session.lock().await;
-            let paying = self.plan_both(&session.as_ref().ok_or(LOCKED)?.wallet, &from, to.as_deref(), &amount).await?;
+            let paying = self.plan_both(&session.as_ref().ok_or(LOCKED)?.wallet, &from, to.as_deref(), memo.as_deref(), &amount).await?;
             // A payment that waits for coins of the other balance is worked out when they came
             if !paying.both.brings.is_empty() {
                 return Ok(());
@@ -2859,13 +2875,14 @@ impl App {
         &self,
         from: String,
         to: Option<String>,
+        memo: Option<String>,
         amount: String,
         fee: String,
         progress: impl Fn(SendProgress),
     ) -> CommandResult<String> {
         self.can_send().await?;
         self.sending.store(true, Ordering::Relaxed);
-        let sent = self.send_now(from, to, amount, fee, progress).await;
+        let sent = self.send_now(from, to, memo, amount, fee, progress).await;
         self.sending.store(false, Ordering::Relaxed);
         sent
     }
@@ -2874,13 +2891,14 @@ impl App {
         &self,
         from: String,
         to: Option<String>,
+        memo: Option<String>,
         amount: String,
         fee: String,
         progress: impl Fn(SendProgress),
     ) -> CommandResult<String> {
         let Paying { both, then } = {
             let session = self.session.lock().await;
-            self.plan_both(&session.as_ref().ok_or(LOCKED)?.wallet, &from, to.as_deref(), &amount).await?
+            self.plan_both(&session.as_ref().ok_or(LOCKED)?.wallet, &from, to.as_deref(), memo.as_deref(), &amount).await?
         };
         let Some(shown) = parse_amount(&fee).filter(|shown| both.fee() <= *shown) else {
             return Err(FEE_WENT_UP.into());
@@ -2916,7 +2934,7 @@ impl App {
         let total = brought.saturating_add(plans.len());
         // What was proven ahead is used where it is of this very payment, out of the very same pieces
         let ahead = self.ahead.lock().unwrap().take().filter(|ahead| {
-            let same = ahead.key == ahead_key(&from, to.as_deref(), &amount)
+            let same = ahead.key == ahead_key(&from, to.as_deref(), memo.as_deref(), &amount)
                 && ahead.plans.len() == plans.len()
                 && ahead.plans.iter().zip(&plans).all(|(one, other)| one.same_as(other));
             if !same {
@@ -3022,7 +3040,15 @@ impl App {
     /// named first, and what that lacks out of the other, brought over first; with no part named,
     /// the public one first. Without `to` it goes to the wallet's own other part: a move, which is
     /// out of the part it names and no more than that holds.
-    async fn payment_of(&self, token: Hash, from: Option<&str>, to: Option<&str>, amount: &str, note: Option<&str>) -> CommandResult<Intent> {
+    async fn payment_of(
+        &self,
+        token: Hash,
+        from: Option<&str>,
+        to: Option<&str>,
+        amount: &str,
+        note: Option<&str>,
+        memo: Option<&str>,
+    ) -> CommandResult<Intent> {
         let session = self.session.lock().await;
         let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
         let amount = wallet.token(token).and_then(|descriptor| descriptor.parse(amount)).ok_or("Enter an amount of the token.")?;
@@ -3040,6 +3066,7 @@ impl App {
             (None, TokenFrom::Private) => wallet.own_token_destination(token, Source::Private),
             (None, TokenFrom::Either | TokenFrom::PrivateFirst) => return Err("Enter an address.".into()),
         };
+        let to = to.saying(memo.unwrap_or_default()).map_err(text)?;
         Ok(Intent::Pay { token, from, to, amount, note: note.unwrap_or_default().trim().as_bytes().to_vec() })
     }
 
@@ -3142,7 +3169,7 @@ impl App {
         };
         let to = to.map(str::trim).filter(|to| !to.is_empty());
         if to.is_some() || !to_come {
-            return self.payment_of(token, from, to, &smallest, None).await;
+            return self.payment_of(token, from, to, &smallest, None, None).await;
         }
         let session = self.session.lock().await;
         let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
@@ -3200,11 +3227,19 @@ impl App {
     /// where that one takes a proof: a payment out of the private part, or into it. The press then
     /// only has to send it. As with coins (`prove_ahead`), nothing is held back for it, and what
     /// the chain has moved past is proven anew at the press.
-    async fn token_prove_ahead(&self, token: Hash, from: Option<&str>, to: Option<&str>, amount: &str, note: Option<&str>) -> CommandResult<()> {
+    async fn token_prove_ahead(
+        &self,
+        token: Hash,
+        from: Option<&str>,
+        to: Option<&str>,
+        amount: &str,
+        note: Option<&str>,
+        memo: Option<&str>,
+    ) -> CommandResult<()> {
         if self.sending.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let intent = self.payment_of(token, from, to, amount, note).await?;
+        let intent = self.payment_of(token, from, to, amount, note, memo).await?;
         let plan = match self.next_step(&intent, false).await? {
             TokenStep::Coins(_) => return Ok(()),
             TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan) => plan,
@@ -3370,8 +3405,16 @@ impl App {
         Ok(Traded { id: id.to_string(), tokens: plan.descriptor.format(trade.tokens), coins: format_amount(trade.coins) })
     }
 
-    async fn token_quote(&self, token: Hash, from: Option<&str>, to: Option<&str>, amount: &str, note: Option<&str>) -> CommandResult<TokenQuote> {
-        let intent = self.payment_of(token, from, to, amount, note).await?;
+    async fn token_quote(
+        &self,
+        token: Hash,
+        from: Option<&str>,
+        to: Option<&str>,
+        amount: &str,
+        note: Option<&str>,
+        memo: Option<&str>,
+    ) -> CommandResult<TokenQuote> {
+        let intent = self.payment_of(token, from, to, amount, note, memo).await?;
         let forecast = self.forecast(&intent).await?;
         Ok(TokenQuote {
             ticker: forecast.descriptor.ticker.clone(),
@@ -3391,10 +3434,11 @@ impl App {
         to: Option<&str>,
         amount: &str,
         note: Option<&str>,
+        memo: Option<&str>,
         progress: impl Fn(SendProgress),
     ) -> CommandResult<String> {
         self.can_send().await?;
-        let intent = self.payment_of(token, from, to, amount, note).await?;
+        let intent = self.payment_of(token, from, to, amount, note, memo).await?;
         let transactions = self.forecast(&intent).await?.transactions;
         Ok(self.carry_out(&intent, transactions, None, progress).await?.0.to_string())
     }
@@ -4566,6 +4610,36 @@ impl App {
         let _ = std::fs::remove_file(self.file_of(SPENDS_FILES));
     }
 
+    /// Fetches the notes of the wallet's private payments that did not come with them: it passed
+    /// over the blocks they are in (see `dahba_wallet::Memos`). One part of the chain at a time,
+    /// from the node the wallet reads from, once it has read up to the newest block. Returns
+    /// whether it found any.
+    async fn fetch_memos(&self) -> bool {
+        if self.memos_failed.lock().unwrap().is_some_and(|failed| failed.elapsed() < MEMOS_AGAIN_AFTER) {
+            return false;
+        }
+        let question = {
+            let held = self.session.lock().await;
+            let Some(session) = held.as_ref().filter(|session| session.read_to.is_some()) else { return false };
+            let Some(question) = session.wallet.memo_question() else { return false };
+            question
+        };
+        // Asked with the wallet let go, as everything of the node's is
+        let Some(asked) = self.asked().await else { return false };
+        let Some(answer) = asking!(self, asked, |rpc| Wallet::memo_ask(rpc, &question).await) else {
+            *self.memos_failed.lock().unwrap() = Some(Instant::now());
+            return false;
+        };
+        *self.memos_failed.lock().unwrap() = None;
+        let mut held = self.session.lock().await;
+        let Some(session) = held.as_mut() else { return false };
+        let found = session.wallet.memo_apply(answer);
+        if found {
+            self.save_if_due(session);
+        }
+        found
+    }
+
     /// Reads on with the second wallet (see `Check`) until it has caught up with the one on
     /// screen, which then takes over what it has read. The wallet on screen keeps following the
     /// chain meanwhile. Returns whether anything changed.
@@ -4697,6 +4771,9 @@ impl App {
                     changed();
                 }
                 if self.check_rewards(&changed).await {
+                    changed();
+                }
+                if self.fetch_memos().await {
                     changed();
                 }
                 tokio::time::sleep(SETTLE).await;
@@ -4904,9 +4981,9 @@ async fn new_private_address(apps: tauri::State<'_, Running>, handle: AppHandle)
 }
 
 #[tauri::command]
-async fn quote(apps: tauri::State<'_, Running>, from: String, to: Option<String>, amount: String) -> CommandResult<Quote> {
+async fn quote(apps: tauri::State<'_, Running>, from: String, to: Option<String>, memo: Option<String>, amount: String) -> CommandResult<Quote> {
     let app = apps.settled().await;
-    app.quote(from, to, amount).await
+    app.quote(from, to, memo, amount).await
 }
 
 #[tauri::command]
@@ -4916,9 +4993,9 @@ async fn waits(apps: tauri::State<'_, Running>, ids: Vec<String>) -> CommandResu
 }
 
 #[tauri::command]
-async fn prove_ahead(apps: tauri::State<'_, Running>, from: String, to: Option<String>, amount: String) -> CommandResult<()> {
+async fn prove_ahead(apps: tauri::State<'_, Running>, from: String, to: Option<String>, memo: Option<String>, amount: String) -> CommandResult<()> {
     let app = apps.settled().await;
-    app.prove_ahead(from, to, amount).await
+    app.prove_ahead(from, to, memo, amount).await
 }
 
 #[tauri::command]
@@ -4927,12 +5004,13 @@ async fn send(
     handle: AppHandle,
     from: String,
     to: Option<String>,
+    memo: Option<String>,
     amount: String,
     fee: String,
 ) -> CommandResult<String> {
     let app = apps.settled().await;
     let id = app
-        .send(from, to, amount, fee, |progress| {
+        .send(from, to, memo, amount, fee, |progress| {
             let _ = handle.emit(SEND_PROGRESS, progress);
             let _ = handle.emit(CHANGED, ());
         })
@@ -4980,9 +5058,10 @@ async fn token_quote(
     to: Option<String>,
     amount: String,
     note: Option<String>,
+    memo: Option<String>,
 ) -> CommandResult<TokenQuote> {
     let app = apps.settled().await;
-    app.token_quote(token_id(&token)?, from.as_deref(), to.as_deref(), &amount, note.as_deref()).await
+    app.token_quote(token_id(&token)?, from.as_deref(), to.as_deref(), &amount, note.as_deref(), memo.as_deref()).await
 }
 
 #[tauri::command]
@@ -4993,9 +5072,10 @@ async fn token_prove_ahead(
     to: Option<String>,
     amount: String,
     note: Option<String>,
+    memo: Option<String>,
 ) -> CommandResult<()> {
     let app = apps.settled().await;
-    app.token_prove_ahead(token_id(&token)?, from.as_deref(), to.as_deref(), &amount, note.as_deref()).await
+    app.token_prove_ahead(token_id(&token)?, from.as_deref(), to.as_deref(), &amount, note.as_deref(), memo.as_deref()).await
 }
 
 /// `unaddressed`: the payment is to an address that is not typed yet
@@ -5026,13 +5106,14 @@ async fn token_send(
     to: Option<String>,
     amount: String,
     note: Option<String>,
+    memo: Option<String>,
 ) -> CommandResult<String> {
     let app = apps.settled().await;
     let told = |progress| {
         let _ = handle.emit(SEND_PROGRESS, progress);
         let _ = handle.emit(CHANGED, ());
     };
-    let sent = app.token_send(token_id(&token)?, from.as_deref(), to.as_deref(), &amount, note.as_deref(), told).await;
+    let sent = app.token_send(token_id(&token)?, from.as_deref(), to.as_deref(), &amount, note.as_deref(), memo.as_deref(), told).await;
     let _ = handle.emit(CHANGED, ());
     sent
 }
@@ -6375,14 +6456,14 @@ mod tests {
         assert!(app.mining_key().await.unwrap().starts_with("dahbaminesim1"));
 
         // Move 250 coins to the public balance
-        let quote = app.quote("private".into(), None, "250".into()).await.unwrap();
+        let quote = app.quote("private".into(), None, None, "250".into()).await.unwrap();
         assert!(!quote.to_private);
         assert_eq!(parse_amount(&quote.total), parse_amount(&quote.fee).map(|fee| fee + parse_amount("250").unwrap()));
-        assert!(app.quote("public".into(), None, "1".into()).await.err().unwrap().starts_with("Not enough funds"));
-        assert!(app.quote("private".into(), Some("nonsense".into()), "1".into()).await.is_err());
-        let too_low = app.send("private".into(), None, "250".into(), "0.00000001".into(), |_| ()).await;
+        assert!(app.quote("public".into(), None, None, "1".into()).await.err().unwrap().starts_with("Not enough funds"));
+        assert!(app.quote("private".into(), Some("nonsense".into()), None, "1".into()).await.is_err());
+        let too_low = app.send("private".into(), None, None, "250".into(), "0.00000001".into(), |_| ()).await;
         assert_eq!(too_low.err().as_deref(), Some("The network fee went up. Check the new fee and send again."));
-        let id = app.send("private".into(), None, "250".into(), quote.fee.clone(), |_| ()).await.unwrap();
+        let id = app.send("private".into(), None, None, "250".into(), quote.fee.clone(), |_| ()).await.unwrap();
         assert!(!app.overview().await.unwrap().landed.contains(&id), "no block has it yet");
         app.mine(2, |_| ()).await.unwrap();
         // The node says that the chain took the payment in: what the window that sent it goes by
@@ -6423,13 +6504,13 @@ mod tests {
         // (the largest piece is the one of eleven rewards combined above, so this takes sixteen pieces)
         let reward = parse_amount(&mined.rows[0].amount).unwrap();
         let large = format_amount(25 * reward);
-        let quote = app.quote("private".into(), None, large.clone()).await.unwrap();
+        let quote = app.quote("private".into(), None, None, large.clone()).await.unwrap();
         assert_eq!(quote.transactions, 2);
         // The node takes the first of the two and turns the second down. The refusal says how much
         // went and how much did not, and the screens were told the same after the first.
         *app.takes_more.lock().unwrap() = Some(1);
         let told = Mutex::new(vec![]);
-        let stopped = app.send("private".into(), None, large.clone(), quote.fee.clone(), |progress| told.lock().unwrap().push(progress)).await.unwrap_err();
+        let stopped = app.send("private".into(), None, None, large.clone(), quote.fee.clone(), |progress| told.lock().unwrap().push(progress)).await.unwrap_err();
         *app.takes_more.lock().unwrap() = None;
         let told = told.into_inner().unwrap();
         assert_eq!(told.len(), 1, "one transaction went out");
@@ -6440,9 +6521,9 @@ mod tests {
         // What is sent again is the rest: its pieces were let go, and with it the whole amount
         // arrived once and nothing of it twice
         let rest = format_amount(25 * reward - went);
-        let quote = app.quote("private".into(), None, rest.clone()).await.unwrap();
+        let quote = app.quote("private".into(), None, None, rest.clone()).await.unwrap();
         let told = Mutex::new(vec![]);
-        let id = app.send("private".into(), None, rest.clone(), quote.fee.clone(), |progress| told.lock().unwrap().push(progress)).await.unwrap();
+        let id = app.send("private".into(), None, None, rest.clone(), quote.fee.clone(), |progress| told.lock().unwrap().push(progress)).await.unwrap();
         let told = told.into_inner().unwrap();
         assert_eq!(told.len(), quote.transactions);
         assert_eq!(told.last().and_then(|last| last.paid.clone()), Some(rest), "after the last one all of it is paid");
@@ -6473,19 +6554,29 @@ mod tests {
         assert!(!Settings::load(&dir).auto_combine);
         assert!(!app.overview().await.unwrap().auto_combine);
 
-        // Pay a private address from the private balance: a new one of its own. The wallet finds the
-        // payment there, so all that leaves the balance is the fee.
+        // Pay a private address from the private balance: a new one of its own, with a note. The
+        // wallet finds the payment there, so all that leaves the balance is the fee. What was proven
+        // ahead of the press without the note is not what goes, and the note costs nothing.
         let fresh = app.new_private_address().await.unwrap();
         assert_ne!(fresh, moved.private_address);
         assert_eq!(app.overview().await.unwrap().private_address, fresh);
-        let quote = app.quote("private".into(), Some(fresh.clone()), "40".into()).await.unwrap();
-        let id = app.send("private".into(), Some(fresh.clone()), "40".into(), quote.fee.clone(), |_| ()).await.unwrap();
+        assert!(app.status().await.memos);
+        let note = "for the pizza on friday";
+        let quote = app.quote("private".into(), Some(fresh.clone()), Some(note.into()), "40".into()).await.unwrap();
+        let without = app.quote("private".into(), Some(fresh.clone()), None, "40".into()).await.unwrap();
+        assert_eq!(quote.fee, without.fee);
+        app.prove_ahead("private".into(), Some(fresh.clone()), None, "40".into()).await.unwrap();
+        let id = app.send("private".into(), Some(fresh.clone()), Some(note.into()), "40".into(), quote.fee.clone(), |_| ()).await.unwrap();
         app.mine(2, |_| ()).await.unwrap();
+        // Nor does a note go to a public address
+        let public = app.overview().await.unwrap().public_address;
+        assert!(app.quote("public".into(), Some(public), Some(note.into()), "1".into()).await.is_err());
 
         // Lock, unlock: what was read from the chain is still there, without reading it again
         let open = caught_up(&app).await;
         let row = open.activity.iter().find(|row| row.id == id).expect("the payment is in the activity");
         assert_eq!((row.kind, row.amount.as_str()), ("Sent privately", quote.fee.as_str()));
+        assert_eq!(row.memo.as_deref(), Some(note));
         assert_eq!(open.private_address, fresh);
         app.lock().await;
         let status = app.status().await;
@@ -6496,6 +6587,8 @@ mod tests {
         let reopened = app.overview().await.unwrap();
         assert_eq!((reopened.public, reopened.private, reopened.activity.len()), (open.public, open.private, open.activity.len()));
         assert!(reopened.up_to_date);
+        let row = reopened.activity.iter().find(|row| row.id == id).expect("the payment is in the activity");
+        assert_eq!(row.memo.as_deref(), Some(note), "the note is kept with the rest");
 
         follower.abort();
         app.node.stop();
@@ -6540,8 +6633,8 @@ mod tests {
         // It is paid at its private address and at its public one
         let (private_address, public_address) = (new.private_address(), new.public_address().to_string());
         for (to, amount) in [(private_address, "40"), (public_address, "25")] {
-            let quote = app.quote("private".into(), Some(to.clone()), amount.into()).await.unwrap();
-            app.send("private".into(), Some(to), amount.into(), quote.fee.clone(), |_| ()).await.unwrap();
+            let quote = app.quote("private".into(), Some(to.clone()), None, amount.into()).await.unwrap();
+            app.send("private".into(), Some(to), None, amount.into(), quote.fee.clone(), |_| ()).await.unwrap();
             app.mine(2, |_| ()).await.unwrap();
             caught_up(&app).await;
         }
@@ -6558,8 +6651,8 @@ mod tests {
 
         // It spends what it was paid: the node takes the proof made with its tree
         app.session.lock().await.as_mut().unwrap().wallet = new;
-        let quote = app.quote("private".into(), None, "10".into()).await.unwrap();
-        app.send("private".into(), None, "10".into(), quote.fee.clone(), |_| ()).await.unwrap();
+        let quote = app.quote("private".into(), None, None, "10".into()).await.unwrap();
+        app.send("private".into(), None, None, "10".into(), quote.fee.clone(), |_| ()).await.unwrap();
         app.mine(2, |_| ()).await.unwrap();
         let spent = caught_up(&app).await;
         assert_eq!(parse_amount(&spent.public), parse_amount("35"));
@@ -7013,8 +7106,8 @@ mod tests {
         app.mine(201, |_| ()).await.unwrap();
         caught_up(&app).await;
         let paid = parse_amount("250").unwrap();
-        let quote = app.quote("private".into(), Some(to.clone()), "250".into()).await.unwrap();
-        app.send("private".into(), Some(to), "250".into(), quote.fee.clone(), |_| ()).await.unwrap();
+        let quote = app.quote("private".into(), Some(to.clone()), None, "250".into()).await.unwrap();
+        app.send("private".into(), Some(to), None, "250".into(), quote.fee.clone(), |_| ()).await.unwrap();
         app.mine(PASSES_OVER_FROM as u32 + 30, |_| ()).await.unwrap();
         caught_up(&app).await;
         follower.abort();
@@ -7167,8 +7260,8 @@ mod tests {
         assert_eq!(parse_amount(&shown.private), Some(held));
 
         // It pays out of what it mined before, while the second wallet is still reading
-        let quote = app.quote("private".into(), Some(to.clone()), "3".into()).await.unwrap();
-        app.send("private".into(), Some(to), "3".into(), quote.fee.clone(), |_| ()).await.unwrap();
+        let quote = app.quote("private".into(), Some(to.clone()), None, "3".into()).await.unwrap();
+        app.send("private".into(), Some(to), None, "3".into(), quote.fee.clone(), |_| ()).await.unwrap();
         app.mine(3, |_| ()).await.unwrap();
 
         // The second wallet reads to the end, and the wallet on screen takes over what it found
@@ -7216,8 +7309,8 @@ mod tests {
         for order in ["the combining first", "the payment first", "both at once"] {
             let before = caught_up(&app).await;
             let held = parse_amount(&before.public).unwrap();
-            let quote = app.quote("private".into(), None, "250".into()).await.unwrap();
-            let pay = || app.send("private".into(), None, "250".into(), quote.fee.clone(), |_| ());
+            let quote = app.quote("private".into(), None, None, "250".into()).await.unwrap();
+            let pay = || app.send("private".into(), None, None, "250".into(), quote.fee.clone(), |_| ());
             let id = match order {
                 "the combining first" => {
                     assert!(app.combine_step().await);
@@ -9751,8 +9844,8 @@ mod tests {
             // The chain is quiet again
             tokio::time::sleep(Duration::from_secs(6)).await;
             let before = blocks().await;
-            let quote = app.quote("private".into(), None, "25".into()).await.unwrap();
-            let id = app.send("private".into(), None, "25".into(), quote.fee.clone(), |_| ()).await.unwrap().to_string();
+            let quote = app.quote("private".into(), None, None, "25".into()).await.unwrap();
+            let id = app.send("private".into(), None, None, "25".into(), quote.fee.clone(), |_| ()).await.unwrap().to_string();
             let sent = Instant::now();
             let (_, grew) =
                 wait_for("the blocks a payment is owed", Duration::from_secs(block_every - 3))(Box::new(move |overview| {
@@ -9858,8 +9951,8 @@ mod tests {
         };
 
         let amount = std::env::var("DAHBA_PAY_AMOUNT").expect("DAHBA_PAY_AMOUNT is how many coins");
-        let quote = app.quote("private".into(), Some(to.clone()), amount.clone()).await.unwrap();
-        let id = app.send("private".into(), Some(to.clone()), amount.clone(), quote.fee.clone(), |_| ()).await.unwrap().to_string();
+        let quote = app.quote("private".into(), Some(to.clone()), None, amount.clone()).await.unwrap();
+        let id = app.send("private".into(), Some(to.clone()), None, amount.clone(), quote.fee.clone(), |_| ()).await.unwrap().to_string();
         println!("sent {amount} to {to}, fee {}: {id}", quote.fee);
         let sent = Instant::now();
         loop {

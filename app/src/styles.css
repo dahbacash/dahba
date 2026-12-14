@@ -1736,10 +1736,35 @@ textarea {
 }
 
 .done .sum {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   font-size: 17px;
   line-height: 24px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+/* The coin's mark in front of the amount: no taller than the line, so nothing under it moves */
+.done .sum .coin-logo {
+  width: 22px;
+  height: 22px;
+}
+
+/* Under it, where it went or came in, or what was paid for it, each by its mark and its name:
+   "on [Solana's mark] Solana", "for [Dahba's mark] 1,500 DAH". A mark keeps to its name. */
+.done .on .named {
+  white-space: nowrap;
+}
+
+.done .on .coin-logo,
+.done .on .chain-logo {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  margin: 0 5px 0 2px;
+  vertical-align: -3px;
 }
 
 .done .kind-name {
@@ -2518,6 +2543,86 @@ button.coin:hover {
 
 .segments button .coin-tag {
   flex-direction: row;
+}
+
+/* A note for the two sides of a private payment: a quiet line under the amount until it is
+   pressed, and a box in its place once it is */
+.add-memo {
+  align-self: flex-start;
+  margin-top: -6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.add-memo:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.memo-input {
+  margin-top: -6px;
+  unicode-bidi: plaintext;
+}
+
+/* What a note says, where it is shown: somebody's own words, kept apart from the text around
+   them and to one line */
+.memo-said {
+  overflow: hidden;
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+  cursor: pointer;
+}
+
+/* Pressed: every word of it, over as many lines as it takes */
+.memo-said.whole {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.memo-said:focus-visible {
+  outline: 2px solid var(--gold-lo);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* A form's lines, and unseen in the same place the room of as many as it ever has: what stands
+   over them (a note's "+ Add note" and its box) takes what they leave */
+.lines-room {
+  display: grid;
+  gap: inherit;
+}
+
+.lines-room > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.lines-room > .noted {
+  display: flex;
+  flex-direction: column;
+  align-self: start;
+  gap: inherit;
+}
+
+.lines-room > .room {
+  visibility: hidden;
+}
+
+.table .tr > :nth-child(2) {
+  min-width: 0;
+}
+
+.table .memo {
+  display: flex;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
 }
 
 /* What can be spent, at the right of a field's name: a press fills the field with it */
