@@ -403,8 +403,13 @@ workflow-wasm = { version = "0.18.0" }
 # The fields and curves the privacy proofs are computed in, with a multiplication made for
 # browsers: there a proof is several times as slow as in the desktop app, and nearly all of it is
 # this one multiplication. What was changed, why, and how it is checked: vendor/pasta_curves/DAHBA.md
+#
+# The library that makes and checks the privacy proofs, with two parts of making one done with
+# less work: a third off the time a proof takes, and the proof is the same bytes. Checking a
+# proof is as published. What was changed, why, and how it is checked: vendor/halo2_proofs/DAHBA.md
 [patch.crates-io]
 pasta_curves = { path = "vendor/pasta_curves" }
+halo2_proofs = { path = "vendor/halo2_proofs" }
 
 [profile.release]
 lto = "thin"

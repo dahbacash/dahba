@@ -99,8 +99,28 @@ instances:
   ]);
 }
 
+// A browser opening, and the extension starting in it, is the computer's own work. How many blocks
+// the chain made meanwhile says nothing of it (a wait counted in blocks ends after its seconds
+// where the chain goes on), and beside the builds of a release it takes many times as long as on
+// a quiet computer: the second person's browser did not have its tab after 20 s there, and the
+// whole check failed for the computer's sake. So it has two minutes, however the chain goes.
+const OPENS_IN = 120_000;
+
+/** Waits for something of a browser's own start: the value `check` gives once it gives one */
+async function opened(what, check) {
+  const begun = Date.now();
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    const waited = Date.now() - begun;
+    if (waited > OPENS_IN) throw new Error(`Waited ${Math.round(waited / 1000)}s for: ${what}`);
+    await sleep(250);
+  }
+}
+
 /** A person with a browser of their own, the extension installed in it. The wallet's tab opens by itself. */
 async function person(name) {
+  const begun = Date.now();
   const context = await playwright.chromium.launchPersistentContext(path.join(dir, `browser-${name}`), {
     // The full browser: the headless shell runs no extensions
     channel: "chromium",
@@ -118,10 +138,12 @@ async function person(name) {
       navigator.clipboard.writeText = keep;
     }
   });
-  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker", { timeout: 20_000 }));
+  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker", { timeout: OPENS_IN }));
   const who = { name, context, worker, id: new URL(worker.url()).host, errors: [] };
   people.push(who);
-  who.tab = await until(`${name}'s wallet tab, opened by the install`, async () => context.pages().find((page) => page.url().endsWith("/tab.html")), 20_000);
+  who.tab = await opened(`${name}'s wallet tab, opened by the install`, async () => context.pages().find((page) => page.url().endsWith("/tab.html")));
+  // Said where it was slow, so that a run beside heavy work shows what a browser's start took there
+  if (Date.now() - begun > 5_000) log(`${name}'s browser and wallet tab took ${Math.round((Date.now() - begun) / 1000)} s to open`);
   watch(who, who.tab, "tab");
   return who;
 }

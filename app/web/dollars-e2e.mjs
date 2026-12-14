@@ -49,6 +49,13 @@ const PARTS = (process.env.E2E_PARTS ?? "alice,carol").split(",").map((part) => 
 // nearest to one that runs here.
 const BROWSER = process.env.E2E_BROWSER ?? "chromium";
 const CORES = Number(process.env.E2E_CORES ?? 0) || 0;
+// E2E_AGENT=iphone has the pages say they are an iPhone's. An iPhone tells of 4 cores and has 6,
+// and the wallet makes proofs on six threads there (web/worker.ts): with it the run goes as that
+// rule has it go on the phone. Nothing else in the page reads what browser it is in.
+const AGENTS = { iphone: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1" };
+const AGENT = AGENTS[process.env.E2E_AGENT ?? ""];
+/** How many threads the wallet makes proofs on where the pages say that: one line of its report for each */
+const THREADS = AGENT === AGENTS.iphone ? 6 : 0;
 // How long a swap out of the private balance may take after the press, in seconds, on this
 // computer: read before the press (its proof is made by then), pressed the moment its price shows
 // (it waits for its one proof), and pressed at once on a page just loaded (the key is still being
@@ -106,7 +113,7 @@ function solanaAddress() {
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 
 async function person(browser, name) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2, ...(AGENT ? { userAgent: AGENT } : {}) });
   if (CORES) await context.addInitScript((cores) => Object.defineProperty(Navigator.prototype, "hardwareConcurrency", { get: () => cores }), CORES);
   const page = await context.newPage();
   const errors = [];
@@ -365,7 +372,7 @@ try {
     },
   });
   browser = await playwright[BROWSER].launch();
-  log(`pages in ${BROWSER}${CORES ? `, told of ${CORES} cores` : ""}`);
+  log(`pages in ${BROWSER}${CORES ? `, told of ${CORES} cores` : ""}${AGENT ? `, as ${process.env.E2E_AGENT}` : ""}`);
 
   if (PARTS.includes("alice")) {
     const alice = await person(browser, "alice");
@@ -732,6 +739,9 @@ try {
     check("a swap out of private dollars read before the press waits for no proof", waited(read, "proofs") < 400 && read.seconds < AT_MOST.read);
     check(`a swap out of private dollars pressed at once is done in ${AT_MOST.hurried} seconds`, hurried.seconds < AT_MOST.hurried);
     check(`a swap out of private dollars on a page just loaded is done in ${AT_MOST.loaded} seconds`, loaded.seconds < AT_MOST.loaded);
+    // The engine times every one of its threads: as many figures as it has threads
+    const threads = (swapped) => (/\bcores ([\d ]+)/.exec(swapped.took)?.[1] ?? "").trim().split(" ").filter(Boolean).length;
+    if (THREADS) check(`the pages say they are an iPhone's, and proofs are made on ${THREADS} threads`, [hurried, read, loaded].every((swapped) => threads(swapped) === THREADS));
   }
 
   for (const who of people) check(`${who.name}'s page said nothing was wrong`, who.errors.length === 0 || (log(who.errors.join("\n")), false));

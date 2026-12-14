@@ -15,7 +15,7 @@ use kaspa_hashes::Hash;
 use orchard::{
     builder::{Builder, BundleType},
     bundle::{BundleVersion, Flags},
-    circuit::ProvingKey,
+    circuit::{ProvingKey, VerifyingKey},
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     value::NoteValue,
 };
@@ -608,4 +608,59 @@ fn notes_are_found_many_at_a_time() {
     // Bytes that are no nullifier or no commitment are no output
     assert!(scan::output(&[0xff; 32], &parts[1].1, &parts[1].2, &parts[1].3).is_none());
     assert!(scan::output(&parts[1].0, &[0xff; 32], &parts[1].2, &parts[1].3).is_none());
+}
+
+/// Numbers that follow from a seed, for a test that needs the same ones every time
+struct Seeded(u64);
+
+impl rand::rand_core::TryRng for Seeded {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok((self.try_next_u64()? >> 32) as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Ok(z ^ (z >> 31))
+    }
+
+    fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Self::Error> {
+        for chunk in bytes.chunks_mut(8) {
+            let next = self.try_next_u64()?.to_le_bytes();
+            chunk.copy_from_slice(&next[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+impl rand::rand_core::TryCryptoRng for Seeded {}
+
+/// The proofs are made by a copy of the proof library that is kept in this repository, with two
+/// changes to how fast it works (`vendor/halo2_proofs/DAHBA.md`). What it makes is the published
+/// library's proof, byte for byte: from the same random numbers, these are the proofs the
+/// published one made (0.4.1, before the copy was taken), told by their fingerprints.
+#[test]
+fn a_proof_is_the_published_library_s_byte_for_byte() {
+    let pk = ProvingKey::build(pool_version().circuit_version());
+    let vk = VerifyingKey::build(pool_version().circuit_version());
+    let to = full_viewing_key(7).1.address_at(0u32, Scope::External);
+    let published = [
+        (BundleType::UNPADDED, 1, "ec972488c5dcfb99727396cafcce228426fa1184818d9024eceaa3174d8da69b"),
+        (BundleType::DEFAULT, 2, "c803a984167261117617259506bb3864948e8420ee35a9c03dd0fbaf9da604ce"),
+    ];
+    for (kind, actions, published) in published {
+        let mut builder = Builder::new(kind, pool_version(), Flags::SPENDS_DISABLED, orchard::Anchor::empty_tree()).unwrap();
+        builder.add_output(None, to, NoteValue::from_raw(5000), [0; 512]).unwrap();
+        let (bundle, _) = builder.build::<i64>(Seeded(1)).unwrap().unwrap();
+        assert_eq!(bundle.actions().len(), actions);
+        let bundle = bundle.create_proof(&pk, Seeded(2)).unwrap().apply_signatures(Seeded(3), [0; 32], &[]).unwrap();
+        bundle.verify_proof(&vk).expect("the proof holds");
+        let proof = bundle.authorization().proof().as_ref();
+        let print = blake2b_simd::Params::new().hash_length(32).hash(proof).to_hex();
+        assert_eq!(print.as_str(), published, "a proof of {actions} action(s), {} bytes", proof.len());
+    }
 }

@@ -1502,7 +1502,23 @@ browser profile with the same balance.
   end first; a public payment has no proof and does not wait.
 - A browser may tell a page fewer cores than the processor has (Brave tells a
   number between two and the true one). The engine starts four workers at
-  least, and eight at most.
+  least, and eight at most. An iPhone tells every page of four cores and has
+  six, two fast ones and four slower: there the engine starts six
+  (`threadsFor` in `app/web/worker.ts`). Measured on an iPhone, one proof of
+  one action: 2.0 s on four workers, 1.8 s on six.
+- The library that makes the proofs is a copy kept in `vendor/halo2_proofs`,
+  with two steps of making a proof done with less work
+  (`vendor/halo2_proofs/DAHBA.md`): the circuit's gates are worked out over
+  the rows once for each different part of them, where each part was worked
+  out wherever it stood (3,285 multiplications a row, of which 1,085 are
+  different ones), and the generators of the opening proof are folded with one
+  multiplication of many points by one scalar. The proof that comes out is the
+  same bytes, which a test holds it to, and checking one is as published.
+  Measured in Safari's engine told of four cores, on six workers as on an
+  iPhone: one proof of one action 0.89 s before and 0.57 s with the two
+  changes; a swap of private dollars pressed on a page just loaded 2.5 s and
+  2.0 s. As a program of the computer itself, on six threads: 343 ms and
+  234 ms.
 - A day of chain is 864,000 blocks. The reading times are from a chain of
   60,000 blocks (20,000 for one core) with one reward each and nothing else,
   made on a local test network without proof of work; blocks with payments in

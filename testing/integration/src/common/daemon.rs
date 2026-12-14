@@ -114,11 +114,20 @@ pub struct Daemon {
     _appdir_tempdir: Option<TempDir>,
 }
 
+/// A port for a daemon of this test program to listen on, which nothing listens on now and no
+/// other daemon of it was given.
+///
+/// It is asked for the way a daemon takes it, on every address of the computer, and on this
+/// computer's own address too. Asked for on that one address alone, a port another daemon
+/// listens on reads as free on a Mac, and the daemon that is given it stops with "Address already
+/// in use". And none is given twice: a daemon opens its ports a moment after it is given them,
+/// and until then they read as free.
 fn free_port() -> u16 {
+    static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
     loop {
         let port = rand::random::<u16>() % (u16::MAX - 1024) + 1024;
-        if let Ok(listener) = std::net::TcpListener::bind(format!("127.0.0.1:{}", port)) {
-            drop(listener);
+        let free = ["0.0.0.0", "127.0.0.1"].iter().all(|address| std::net::TcpListener::bind((*address, port)).is_ok());
+        if free && GIVEN.lock().unwrap().insert(port) {
             return port;
         }
     }

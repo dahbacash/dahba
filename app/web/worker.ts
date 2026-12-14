@@ -160,17 +160,27 @@ type Engine = {
 const single = Object.values(import.meta.glob("./pkg/dahba_web_wallet.js"))[0] as (() => Promise<Engine>) | undefined;
 const several = Object.values(import.meta.glob("./pkg-threads/dahba_web_wallet.js"))[0] as (() => Promise<Engine>) | undefined;
 
+/**
+ * How many threads proofs are made on, for the cores the browser tells of. One core is left to
+ * the page. Never fewer than four threads: some browsers (Brave) tell a page fewer cores than
+ * there are, down to two, and a proof on one thread takes three times as long as on eight. On a
+ * processor that does have two cores the four share them.
+ *
+ * An iPhone tells a page of four cores whatever it has. Every iPhone that runs iOS 16 or later
+ * has six, two fast ones and four slower: there proofs are made on six threads.
+ */
+function threadsFor(cores: number, agent: string) {
+  const iphone = /iPhone OS (\d+)_/.exec(agent);
+  if (iphone && Number(iphone[1]) >= 16) return 6;
+  return Math.min(Math.max(cores - 1, 4), 8);
+}
+
 async function begin({ network, node, cores, keep: minutes }: Start, withThreads: boolean) {
   const load = withThreads ? several : single;
   if (!load) throw new Error("This page was built without the wallet engine.");
   const engine = await load();
   await engine.default();
-  if (withThreads) {
-    // One core is left to the page. Never fewer than four threads: some browsers (Brave) tell a
-    // page fewer cores than there are, down to two, and a proof on one thread takes three times
-    // as long as on eight. On a processor that does have two cores the four share them.
-    await engine.initThreadPool!(Math.min(Math.max(cores - 1, 4), 8));
-  }
+  if (withThreads) await engine.initThreadPool!(threadsFor(cores, navigator.userAgent));
   backend = new engine.Backend(host, network, node, withThreads);
   await backend.start();
   keep = minutes;
