@@ -192,6 +192,13 @@ async function place({ page }, name) {
   await page.locator(".sidebar .nav", { hasText: name }).click();
 }
 
+/** Locks the wallet: a row of Settings, and no button among the places */
+async function lock(who) {
+  if ((await who.page.locator(".sidebar .nav", { hasText: "Lock" }).count()) !== 0) throw new Error("the bar of places has a Lock");
+  await place(who, "Settings");
+  await who.page.locator(".item", { hasText: "Lock wallet" }).getByRole("button", { name: "Lock" }).click();
+}
+
 async function addresses(who) {
   const { page } = who;
   await place(who, "Home");
@@ -230,7 +237,12 @@ async function pay(who, { to, from, amount, both = false }) {
   // The window prices itself; the fee line fills in
   await until("a price for the payment", async () => (await dialog.locator(".lines .row").first().locator("span").nth(1).textContent()).trim() !== "", 30_000);
   // `both`: more than the balance it leaves from holds, so the other one sends the rest over first
-  if (both) await until("the payment to say it is two transactions", async () => (await dialog.locator("form .note").textContent()).trim() === "2 transactions", 30_000);
+  // and the form says how much it takes from it
+  if (both) {
+    const other = from === "public" ? "private" : "public";
+    const said = new RegExp(`^Takes [\\d,.]+ DAH from your ${other} balance first$`);
+    await until(`the payment to say what it takes from the ${other} balance first`, async () => said.test((await dialog.locator("form .note").textContent()).trim()), 30_000);
+  }
   // E2E_READS=<milliseconds>: the form stands that long before the press, as it does under a
   // person who reads it. The payment is proven meanwhile, and the press then only sends it.
   const reads = Number(process.env.E2E_READS ?? 0) || 0;
@@ -486,7 +498,7 @@ try {
   log("restored", restored, `in ${times.restore.toFixed(1)}s`);
 
   // A locked wallet opens with its password, and with nothing else
-  await again.page.locator(".sidebar .nav", { hasText: "Lock" }).click();
+  await lock(again);
   await again.page.locator(".secret input").fill("not the password");
   await button(again.page, "Unlock").click();
   await again.page.getByText("Wrong password.").waitFor();
@@ -495,7 +507,7 @@ try {
   await button(again.page, "Send").waitFor({ timeout: 60_000 });
 
   // A password that was forgotten. Going back from the steps leaves the wallet as it was ...
-  await again.page.locator(".sidebar .nav", { hasText: "Lock" }).click();
+  await lock(again);
   await button(again.page, "Forgot password?").click();
   await button(again.page, "Restore with seed phrase").click();
   await again.page.locator("textarea").fill(phrase);
@@ -506,7 +518,7 @@ try {
   await button(again.page, "Send").waitFor({ timeout: 60_000 });
   // ... and the seed phrase under a new password takes its place, once the box says so
   const NEW_PASSWORD = "another password";
-  await again.page.locator(".sidebar .nav", { hasText: "Lock" }).click();
+  await lock(again);
   await button(again.page, "Forgot password?").click();
   await shot(again, "7b-forgot");
   await button(again.page, "Restore with seed phrase").click();
@@ -520,7 +532,7 @@ try {
   await button(again.page, "Send").waitFor({ timeout: 60_000 });
   await until("the wallet that replaced the locked one to read the chain", async () => (await balances(again)).total === (await balances(alice)).total && (await again.page.locator(".status").textContent()).trim() !== "Syncing", 600_000);
   // The password of before opens nothing now, and a refresh keeps the new wallet open
-  await again.page.locator(".sidebar .nav", { hasText: "Lock" }).click();
+  await lock(again);
   await again.page.locator(".secret input").fill(PASSWORD);
   await button(again.page, "Unlock").click();
   await again.page.getByText("Wrong password.").waitFor();

@@ -70,6 +70,42 @@ pub struct Forecast {
     /// Coins that go under the holdings it makes, in sompi; negative for coins that come back from
     /// under the holdings it ends. The coins of a trade itself are not in it.
     pub under: i64,
+    /// What one of the wallet's two balances sends over to the other first, where the one the
+    /// trade or the payment is made from is short. It is a transaction more and a wait for its
+    /// block, and the form says so.
+    pub brings: Option<Brought>,
+}
+
+/// What crosses from one of the wallet's two balances to the other before a trade or a payment
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Brought {
+    /// The balance it comes out of
+    pub from: Source,
+    /// How much: in sompi for coins, in the token's smallest unit else
+    pub amount: u64,
+    /// Coins, for the fee or to open a holding; else the token itself
+    pub coins: bool,
+}
+
+impl Brought {
+    /// The coins a plan has sent first, where they come out of the private balance: the token's
+    /// public side is at a public address, and coins that go there from another public address
+    /// of the wallet cross nothing
+    fn coins_of(first: Option<&Plan>) -> Option<Self> {
+        first.filter(|first| first.source == Source::Private).map(|first| Brought { from: Source::Private, amount: first.amount, coins: true })
+    }
+}
+
+impl Forecast {
+    /// What is brought over first, for a form: how much, of what, out of which balance
+    pub fn brought(&self) -> Option<(String, String, &'static str)> {
+        let brought = self.brings?;
+        let from = if brought.from == Source::Private { "private" } else { "public" };
+        Some(match brought.coins {
+            true => (crate::format_amount(brought.amount), "DAH".into(), from),
+            false => (self.descriptor.format(brought.amount), self.descriptor.ticker.clone(), from),
+        })
+    }
 }
 
 /// What bringing pieces together comes to
@@ -339,6 +375,7 @@ impl Wallet {
                 transactions: 1usize.saturating_add(usize::from(plan.first.is_some())),
                 fee: plan.fees(),
                 under: plan.coins.saturating_sub(traded),
+                brings: Brought::coins_of(plan.first.as_ref()),
                 descriptor: plan.descriptor,
             })
         };
@@ -405,6 +442,7 @@ impl Wallet {
             transactions: made.transactions.saturating_add(payments).saturating_add(usize::from(first.is_some())),
             fee: made.fee.saturating_add(joins).saturating_add(last.fee).saturating_add(first.map_or(0, |first| first.fee)),
             under: holdings.saturating_mul(signed(CARRY)),
+            brings: Some(Brought { from: Source::Private, amount: short, coins: false }),
         })
     }
 
@@ -421,6 +459,7 @@ impl Wallet {
             transactions: transactions.saturating_add(usize::from(first.is_some())),
             fee: fee.saturating_add(first.map_or(0, |first| first.fee)),
             under: pieces.saturating_mul(signed(CARRY)),
+            brings: Brought::coins_of(first),
         }
     }
 
@@ -524,12 +563,15 @@ impl Wallet {
             settled => settled,
         };
         match settled {
+            // All of it is made public because a note is a public thing, and not because a balance
+            // is short: nothing is said to be brought over
             TokenFrom::Private if !note.is_empty() => {
-                return self.forecast_once_public(descriptor, amount, amount, pieces, None, None, note, feerate);
+                let forecast = self.forecast_once_public(descriptor, amount, amount, pieces, None, None, note, feerate)?;
+                return Ok(Forecast { brings: None, ..forecast });
             }
             TokenFrom::Private => {
                 let part = self.private_part(id, to, amount, feerate)?;
-                return Ok(Forecast { descriptor, trade: None, transactions: part.transactions, fee: part.fee, under: part.under });
+                return Ok(Forecast { descriptor, trade: None, transactions: part.transactions, fee: part.fee, under: part.under, brings: None });
             }
             // What the private part lacks comes over first, as a payment of the wallet to its own
             // private address, and then all of it is paid out of the private part
@@ -543,6 +585,7 @@ impl Wallet {
                     transactions: brought.transactions.saturating_add(part.transactions),
                     fee: brought.fee.saturating_add(part.fee),
                     under: brought.under.saturating_add(part.under),
+                    brings: Some(Brought { from: Source::Public, amount: short, coins: false }),
                 });
             }
             TokenFrom::Either => {
@@ -563,6 +606,7 @@ impl Wallet {
                 transactions: 1usize.saturating_add(usize::from(plan.first.is_some())),
                 fee: plan.fees(),
                 under: plan.coins,
+                brings: Brought::coins_of(plan.first.as_ref()),
                 descriptor: plan.descriptor,
             });
         };
@@ -687,6 +731,7 @@ mod tests {
         let alone = wallet.forecast_token_payment(id, TokenFrom::PrivateFirst, &to, 40, &[], 1.0).unwrap();
         let strict = wallet.forecast_token_payment(id, TokenFrom::Private, &to, 40, &[], 1.0).unwrap();
         assert_eq!((alone.transactions, alone.fee, alone.under), (strict.transactions, strict.fee, strict.under));
+        assert_eq!(alone.brings, None, "nothing is brought over for what the private part holds");
 
         // 70 of it: the 30 the private part lacks go to the wallet's own private address first
         let step = wallet.next_token_payment_step(id, TokenFrom::PrivateFirst, &to, 70, &[], 1.0).unwrap();
@@ -696,6 +741,9 @@ mod tests {
         assert!(wallet.prepare_token(&brings).is_ok(), "the first step is one that can be built");
         let forecast = wallet.forecast_token_payment(id, TokenFrom::PrivateFirst, &to, 70, &[], 1.0).unwrap();
         assert_eq!(forecast.transactions, 2);
+        // and the form can say so: 30 of the token, out of the public balance
+        assert_eq!(forecast.brings, Some(Brought { from: Source::Public, amount: 30, coins: false }));
+        assert_eq!(forecast.brought(), Some((wallet.token(id).unwrap().format(30), wallet.token(id).unwrap().ticker.clone(), "public")));
         // The payment after it is priced as one out of two notes: no less than the one out of one
         assert!(forecast.fee >= brings.fee + strict.fee, "{} against {} and {}", forecast.fee, brings.fee, strict.fee);
         assert!(forecast.fee < brings.fee + 2 * strict.fee, "{} against {} and {}", forecast.fee, brings.fee, strict.fee);
@@ -729,7 +777,9 @@ mod tests {
         let forecast = wallet.forecast_token_payment(id, TokenFrom::Either, &to, 70, &[], 1.0).unwrap();
         // Made public, the two pieces made one, and the payment
         assert_eq!(forecast.transactions, 3);
+        assert_eq!(forecast.brings, Some(Brought { from: Source::Private, amount: 10, coins: false }));
         let direct = wallet.forecast_token_payment(id, TokenFrom::Either, &to, 50, &[], 1.0).unwrap();
+        assert_eq!(direct.brings, None);
         assert!(forecast.fee > made.fee + direct.fee, "the last one carries a proof: {} against {} and {}", forecast.fee, made.fee, direct.fee);
         // All of what the private part holds, to a private address, stays private
         let step = wallet.next_token_payment_step(id, TokenFrom::Either, &to, 40, &[], 1.0).unwrap();

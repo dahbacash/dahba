@@ -1,4 +1,5 @@
 import { invoke as call } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { watched } from "./diagnostics";
 
 /** Every command goes through here, so that what was done and what failed can be told (see `diagnostics.ts`) */
@@ -128,7 +129,8 @@ export function scaled(value: number): [string, string] {
 export type Transactions = { rows: ActivityRow[]; more: boolean };
 
 /** `transactions` is how many the payment is sent as: more than one when private funds are in many pieces. */
-export type Quote = { transactions: number; fee: string; total: string; to_private: boolean };
+/** `brings`: how much the wallet's other balance sends over first, where the one paid from is short. A program before 0.2.68 does not say. */
+export type Quote = { transactions: number; fee: string; total: string; to_private: boolean; brings?: string };
 /** What combining pieces of the private balance came to: the new single piece and the fee paid */
 export type Combined = { id: string; amount: string; fee: string };
 export type Balance = "public" | "private";
@@ -189,12 +191,17 @@ export type SwapQuote = {
   price_now: number;
   price: number;
   price_after: number;
+  /** What the other balance sends over first. A program before 0.2.68 does not say. */
+  brings?: Brings;
 };
 
 export type Traded = { id: string; tokens: string; coins: string };
 
 /** What a payment of a token takes: `under` is the coins that go with it */
-export type TokenQuote = { ticker: string; network_fee: string; transactions: number; under: string };
+/** What one of the wallet's balances sends over to the other first, where the one a trade or a payment is made from is short */
+export type Brings = { amount: string; ticker: string; from: Balance };
+/** `brings`: a program before 0.2.68 does not say */
+export type TokenQuote = { ticker: string; network_fee: string; transactions: number; under: string; brings?: Brings };
 
 export type Swap = { token: string; side: Side; amount: string };
 /**
@@ -213,6 +220,21 @@ export type Payment = { from: Balance; to?: string; amount: string };
  * picks what a payment is paid from when it makes it, and two made at once could pick the same,
  * of which the node takes one.
  */
+/**
+ * A payment that goes as several transactions stopped part of the way: `paid` of it is with the
+ * node, under the transaction `id`, and `why` says how much went and how much did not. What is
+ * sent again is the rest, and not all of it.
+ */
+export class SentInPart extends Error {
+  constructor(
+    readonly why: string,
+    readonly paid: string,
+    readonly id: string,
+  ) {
+    super(why);
+  }
+}
+
 let turn: Promise<unknown> = Promise.resolve();
 function inTurn<T>(make: () => Promise<T>): Promise<T> {
   const mine = turn.then(make, make);
@@ -246,7 +268,23 @@ export const api = {
    * proof stays in the app until the payment is sent. An app from before this knows no such call.
    */
   proveAhead: (payment: Payment) => invoke<void>("prove_ahead", payment),
-  send: (payment: Payment, fee: string) => inTurn(() => invoke<string>("send", { ...payment, fee })),
+  /** Refused with `SentInPart` where part of it went out: the wallet says after each transaction how much is paid so far */
+  send: (payment: Payment, fee: string) =>
+    inTurn(async () => {
+      let part: { paid: string; id: string } | null = null;
+      const stop = await listen<{ paid?: string; id?: string }>("send-progress", ({ payload }) => {
+        if (payload.paid && payload.id) part = { paid: payload.paid, id: payload.id };
+      }).catch(() => () => undefined);
+      try {
+        return await invoke<string>("send", { ...payment, fee });
+      } catch (err) {
+        const went = part as { paid: string; id: string } | null;
+        if (went && typeof err === "string") throw new SentInPart(err, went.paid, went.id);
+        throw err;
+      } finally {
+        stop();
+      }
+    }),
   /** The tokens that trade, and what the wallet holds of each */
   tokens: () => invoke<Tokens>("tokens"),
   /** A buy's amount is in coins, all it pays; a sale's is in tokens */

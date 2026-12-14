@@ -5,8 +5,10 @@ import { createPortal } from "react-dom";
 import { Button } from "./button";
 import { setSharing, sharing, shownCode, walletIs, walletSays } from "./diagnostics";
 import {
+  SentInPart,
   type ActivityRow,
   type Balance,
+  type Brings,
   type Kind,
   type Miner,
   type MiningStats,
@@ -42,7 +44,7 @@ import {
 import { type Account, type Deposit, type Info, type Network, type PayoutFee, type Withdrawal, cents, cleanUnits, desk, deskOf, fromUnits, isAddressOn, live, toUnits, units, usd } from "./dollars";
 import logo from "./logo.svg";
 import wordmark from "./wordmark.svg";
-import { type OnWay, forgetOnWay, isMadeUp, keepOnWay, lostNow, madeNow, makingAny, makingNow, notMadeNow, onWayNow, onWayOn, stillOnWay, watchOnWay } from "./onway";
+import { type OnWay, forgetOnWay, isMadeUp, keepOnWay, lostNow, madeNow, makingAny, makingNow, notMadeNow, onWayNow, onWayOn, partlyMadeNow, stillOnWay, watchOnWay } from "./onway";
 import { SCANS, Scan } from "./scan";
 
 /** The places the sidebar leads to */
@@ -69,7 +71,7 @@ export type Extras = {
   settings?: ReactNode;
   /** Whether Settings shows the key a miner is given. Left out means yes. */
   miningKey?: boolean;
-  /** Whether Lock is one of the places' buttons. Left out means yes; a shell that says no gives its own in `settings`. */
+  /** Whether Settings has the row that locks the wallet. Left out means yes; a shell that says no gives its own in `settings`. */
   lock?: boolean;
   /** Whether the password can be typed the moment the locked wallet shows, as in a popup opened for it */
   typeAtOnce?: boolean;
@@ -121,7 +123,6 @@ const icons: Record<string, ReactNode> = {
       <circle cx="12" cy="12" r="3" />
     </>
   ),
-  lock: <path d="M7 11V8a5 5 0 0 1 10 0v3M5 11h14v9H5z" />,
   eye: <path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zm10-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6z" />,
   "eye-off": <path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zm10-3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM4 4l16 16" />,
   // The two kinds of balance: a globe for what everyone can see, a shield for what nobody can
@@ -1102,6 +1103,14 @@ function useLingering(on: boolean, ms: number): boolean {
     return () => clearTimeout(timer);
   }, [on, ms]);
   return on || lingering;
+}
+
+/**
+ * The line under a form whose payment or trade waits for the wallet's other balance: what comes
+ * over first, and from where. It says why this one takes longer than a payment in one transaction.
+ */
+function takesFirst(brings: Brings): string {
+  return `Takes ${pretty(brings.amount)} ${brings.ticker} from your ${brings.from} balance first`;
 }
 
 function message(error: unknown): string {
@@ -2319,6 +2328,22 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
       madeNow(making, { id, amount, from, own, time: Date.now() });
       setSentId(id);
     } catch (err) {
+      if (making && err instanceof SentInPart) {
+        // A payment in several transactions stopped part of the way. What went is on its way as
+        // any payment, and the form is back with the rest as its amount: sent again as it stands,
+        // it pays what is still owed and nothing twice. With the window closed the list has both.
+        const left = fromUnits((toUnits(amount, COIN_DECIMALS) ?? 0n) - (toUnits(err.paid, COIN_DECIMALS) ?? 0n), COIN_DECIMALS);
+        const went = { id: err.id, amount: err.paid, from, own, time: Date.now() };
+        if (open.current) {
+          madeNow(making, went);
+          refusedAs.current = JSON.stringify({ ...payment, amount: left });
+          setAll(false);
+          setAmount(left);
+          setError(err.why);
+          setStage("edit");
+        } else partlyMadeNow(making, went, left, err.why);
+        return;
+      }
       // Whoever is still at the window is told there, on the form as it was filled in. With the
       // window closed the list says "Not sent", and why.
       if (!making || open.current) {
@@ -2333,6 +2358,9 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
   const other = (kind: Balance): Balance => (kind === "public" ? "private" : "public");
   const sending = stage === "sending";
   const several = quote !== null && quote.transactions > 1;
+  // Under the form, where the payment is more than one transaction: that the other balance sends
+  // coins over first, and how much. It is what the payment waits for, so it is what is said.
+  const steps = !several ? "" : quote.brings ? takesFirst({ amount: quote.brings, ticker: TICKER, from: other(from) }) : `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions`;
   const title = own ? "Move" : "Send";
   // What the typed amount is worth, beside it in its box
   const typedWorth = worthOf(amount, worth);
@@ -2481,7 +2509,7 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
         </div>
       </div>
       <div className="foot">
-        <p className={`note ${error ? "error" : ""}`}>{error || (several ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
+        <p className={`note ${error ? "error" : ""}`}>{error || steps}</p>
         <Button busy={sending}>{title}</Button>
       </div>
       {scanning && (
@@ -3209,7 +3237,7 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
           )}
         </div>
         <div className="foot">
-          <p className={`note ${error || said ? "error" : ""}`}>{error || said || (several ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
+          <p className={`note ${error || said ? "error" : ""}`}>{error || said || (several ? (quote.brings ? takesFirst(quote.brings) : `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions`) : "")}</p>
           <Button busy={sending} disabled={short}>
             {impact !== null && impact >= IMPACT_IS_LARGE ? "Swap anyway" : "Swap"}
           </Button>
@@ -3614,7 +3642,7 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
         ))}
       </div>
       <div className="foot">
-        <p className={`note ${error ? "error" : ""}`}>{error || (several ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
+        <p className={`note ${error ? "error" : ""}`}>{error || (several ? (quote.brings ? takesFirst(quote.brings) : `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions`) : "")}</p>
         <Button busy={sending}>{own ? "Move" : "Send"}</Button>
       </div>
       {scanning && (
@@ -4373,7 +4401,7 @@ function useUpdate(): Update {
   return { status, progress, installing: installing || status?.installing === true, checking, said, failed, check, look, install, setAutomatic };
 }
 
-function Settings({ data, hasPassword, extras, update, syncing }: { data: Overview; hasPassword: boolean; extras: Extras; update: Update; syncing: boolean }) {
+function Settings({ data, hasPassword, extras, update, syncing, onLock }: { data: Overview; hasPassword: boolean; extras: Extras; update: Update; syncing: boolean; onLock?: () => void }) {
   const [password, setPassword] = useState("");
   const [phrase, setPhrase] = useState("");
   const [error, setError] = useState("");
@@ -4609,6 +4637,15 @@ function Settings({ data, hasPassword, extras, update, syncing }: { data: Overvi
           <Toggle on={shares} onChange={switchShares} label="Share diagnostics" />
         </div>
         {extras.settings}
+        {/* Locking is here and not among the places: a button there was pressed by mistake */}
+        {onLock && (
+          <div className="item">
+            <div className="name">Lock wallet</div>
+            <button type="button" className="btn" onClick={onLock}>
+              Lock
+            </button>
+          </div>
+        )}
       </div>
       {/* The node is the desktop app's; a browser has none to tell of */}
       {!__WEB__ && (
@@ -4970,12 +5007,6 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
         ) : (
           <div className="status" />
         )}
-        {hasPassword && extras.lock !== false && (
-          <button className="nav" onClick={onLock}>
-            <Icon name="lock" />
-            Lock
-          </button>
-        )}
         <div className="version">Dahba {__APP_VERSION__}</div>
       </aside>
       <main className="content" ref={content}>
@@ -5012,7 +5043,22 @@ function Wallet({ onLock, hasPassword, extras }: { onLock: () => void; hasPasswo
             stop={stopMining}
           />
         ) : (
-          <Settings data={data} hasPassword={hasPassword} extras={extras} update={update} syncing={syncing} />
+          <Settings
+            data={data}
+            hasPassword={hasPassword}
+            extras={extras}
+            update={update}
+            syncing={syncing}
+            // The wallet that is opened again opens at Home, not at the row that locked it
+            onLock={
+              hasPassword && extras.lock !== false
+                ? () => {
+                    setView("home");
+                    onLock();
+                  }
+                : undefined
+            }
+          />
         )}
       </main>
       {data && action === "receive" && (shown && dollar ? <ReceiveDollars data={data} dollars={shown} coins={coins} onClose={close} /> : <Receive data={data} coins={coins} onClose={close} />)}

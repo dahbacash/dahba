@@ -90,6 +90,15 @@ export function notMadeNow(making: string, why: string) {
   keep(list.map((entry) => (entry.id === making ? { ...entry, making: false, lost: true, why } : entry)));
 }
 
+/**
+ * Part of it is with the node (`sent`) and the rest, `left`, could not be sent, with nobody at its
+ * window to be told: the part goes on as any that was sent, and the list says of the rest that it
+ * was not sent, and why
+ */
+export function partlyMadeNow(making: string, sent: OnWay, left: string, why: string) {
+  keep(list.flatMap((entry) => (entry.id !== making ? [entry] : [sent, { ...entry, amount: left, making: false, lost: true, why }])));
+}
+
 /** Whether the wallet is making a payment this moment */
 export const makingAny = () => list.some((entry) => entry.making);
 

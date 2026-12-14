@@ -12,10 +12,10 @@
 
 use async_lock::Mutex;
 use dahba_wallet::{
-    BookSays, Destination, Forecast, FromBoth, Handed, Line, MAX_SPENDS, Market, MarketMove, NoPlace, Pace, Plan, ProvenCoins, Saved, Source, State,
-    Terms, TokenFrom, TokenPlan, TokenStep, Unsealed, Vault, Wallet,
+    BookSays, Destination, FEE_WENT_UP, Forecast, FromBoth, Handed, Line, MAX_SPENDS, Market, MarketMove, NO_ANSWER, NoPlace, Pace, Plan, ProvenCoins,
+    Saved, Source, State, Terms, TokenFrom, TokenPlan, TokenStep, Unsealed, Vault, Wallet,
     between_saves, rest_after_combining, rest_after_refusals,
-    format_amount, new_phrase, parse_amount,
+    format_amount, new_phrase, only_brought, parse_amount, sent_in_part,
     token::{Descriptor, PLATFORM_FEE_BPS},
 };
 use js_sys::{Date, Uint8Array};
@@ -510,10 +510,17 @@ fn ahead_key(from: &str, to: Option<&str>, amount: &str) -> String {
     format!("{from}\n{}\n{amount}", to.unwrap_or_default().trim())
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 struct SendProgress {
     done: usize,
     total: usize,
+    /// How much of a payment of coins is with the node so far, for one that goes as several
+    /// transactions: where it stops part of the way, the screens know what is left to send
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid: Option<String>,
+    /// The first transaction of the payment itself
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -529,6 +536,10 @@ struct Quote {
     fee: String,
     total: String,
     to_private: bool,
+    /// How much the wallet's other balance sends over first, where the one paid from does not
+    /// hold all of it: the form says so, since that is a transaction more and a wait for its block
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brings: Option<String>,
 }
 
 /// One token that trades in a market, and what the wallet holds of it
@@ -632,6 +643,23 @@ struct SwapQuote {
     price_now: f64,
     price: f64,
     price_after: f64,
+    /// What the wallet's other balance sends over first, where the one this is made from is short
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brings: Option<Brings>,
+}
+
+/// What one of the wallet's balances sends over to the other before a trade or a payment of a
+/// token: the form says it, since it is a transaction more and a wait for its block
+#[derive(Serialize)]
+struct Brings {
+    amount: String,
+    ticker: String,
+    /// "public" or "private": the balance it comes out of
+    from: &'static str,
+}
+
+fn brings_of(forecast: &Forecast) -> Option<Brings> {
+    forecast.brought().map(|(amount, ticker, from)| Brings { amount, ticker, from })
 }
 
 /// A payment of a token as the wallet's own screens show it
@@ -642,6 +670,9 @@ struct TokenQuote {
     transactions: usize,
     /// Coins that go with the payment, under the holding it makes
     under: String,
+    /// What the wallet's other balance sends over first, where the one this is made from is short
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brings: Option<Brings>,
 }
 
 /// What the wallet was asked to do with a token, from the first transaction of it to the last
@@ -1113,6 +1144,7 @@ impl Inner {
                     network_fee: format_amount(forecast.fee),
                     transactions: forecast.transactions,
                     under: signed_amount(forecast.under),
+                    brings: brings_of(&forecast),
                 })
             }
             "token_prove_ahead" => {
@@ -1569,7 +1601,8 @@ impl Inner {
             Some((_, destination, _)) => matches!(destination, Destination::Private(_)),
             None => both.pays.iter().any(|plan| matches!(plan.destination, Destination::Private(_))),
         };
-        Ok(Quote { transactions: both.transactions(), fee: format_amount(fee), total: format_amount(amount.saturating_add(fee)), to_private })
+        let brings = (!both.brings.is_empty()).then(|| format_amount(total_of(&both.brings).1));
+        Ok(Quote { transactions: both.transactions(), fee: format_amount(fee), total: format_amount(amount.saturating_add(fee)), to_private, brings })
     }
 
     /// The payment itself, once what the wallet's other balance sent over can be spent: a private
@@ -1634,6 +1667,17 @@ impl Inner {
 
     /// Builds one transaction of a payment and hands it to the node
     async fn send_plan(&self, plan: &Plan) -> CommandResult<TransactionId> {
+        let transaction = self.make_plan(plan).await?;
+        let sent = self.rpc.submit_transaction((&transaction).into(), false).await.map_err(text);
+        if sent.is_err() {
+            self.release(std::slice::from_ref(plan)).await;
+        }
+        sent
+    }
+
+    /// Builds one transaction of a payment, proof and all, and sets its funds aside. Nothing of
+    /// it has left this browser yet.
+    async fn make_plan(&self, plan: &Plan) -> CommandResult<Transaction> {
         let unsealed = {
             let mut session = self.session.lock().await;
             let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
@@ -1641,16 +1685,77 @@ impl Inner {
             wallet.reserve(plan);
             unsealed
         };
-        let sent = match self.seal(unsealed).await {
-            Ok(transaction) => self.rpc.submit_transaction((&transaction).into(), false).await.map_err(text),
-            Err(err) => Err(err),
-        };
-        if sent.is_err()
-            && let Some(session) = self.session.lock().await.as_mut()
-        {
-            session.wallet.release(plan);
+        let made = self.seal(unsealed).await;
+        if made.is_err() {
+            self.release(std::slice::from_ref(plan)).await;
         }
-        sent
+        made
+    }
+
+    /// Frees the funds of plans whose transactions did not go out after all
+    async fn release(&self, plans: &[Plan]) {
+        if let Some(session) = self.session.lock().await.as_mut() {
+            for plan in plans {
+                session.wallet.release(plan);
+            }
+        }
+    }
+
+    /// Whether the node holds a transaction for a block to take. None where the node cannot be
+    /// asked just now.
+    async fn holds(&self, id: TransactionId) -> Option<bool> {
+        match self.rpc.get_mempool_entry(id, true, false).await {
+            Ok(_) => Some(true),
+            // The node answers that it has no such transaction; a node that does not answer says nothing
+            Err(_) if self.rpc.is_connected() => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    /// One transaction of a payment, made and not yet handed to the node, its funds set aside:
+    /// the one proven ahead where there is one, else built and proven now
+    async fn make(&self, ahead: Option<&Ahead>, index: usize, plan: &Plan) -> CommandResult<Transaction> {
+        if let Some(ahead) = ahead {
+            let proven = loop {
+                if let Some(transaction) = ahead.sealed.borrow().get(index) {
+                    break Some(transaction.clone());
+                }
+                if ahead.ended.get() {
+                    break None;
+                }
+                sleep(Duration::from_millis(15)).await;
+            };
+            if let Some(transaction) = proven {
+                match self.session.lock().await.as_mut() {
+                    Some(session) => session.wallet.reserve(plan),
+                    None => return Err(LOCKED.into()),
+                }
+                return Ok(transaction);
+            }
+        }
+        self.make_plan(plan).await
+    }
+
+    /// Hands a transaction that was made to the node. A refusal the node still holds the
+    /// transaction after is no refusal: the answer was lost on the way, and saying "not sent"
+    /// would have the same coins sent twice. Where the node cannot say whether it holds it, that is
+    /// what is answered, and the funds stay set aside. One that was proven ahead (`anew`) and is
+    /// turned down is of a moment ago (a piece that was spent since): it is made anew, once.
+    async fn hand_over(&self, transaction: &Transaction, plan: &Plan, anew: bool) -> CommandResult<TransactionId> {
+        let refused = match self.rpc.submit_transaction(transaction.into(), false).await {
+            Ok(id) => return Ok(id),
+            Err(err) => text(err),
+        };
+        match self.holds(transaction.id()).await {
+            Some(true) => return Ok(transaction.id()),
+            Some(false) => self.release(std::slice::from_ref(plan)).await,
+            None => return Err(NO_ANSWER.into()),
+        }
+        if !anew {
+            return Err(refused);
+        }
+        let again = self.make_plan(plan).await?;
+        Box::pin(self.hand_over(&again, plan, false)).await
     }
 
     /// Of these transactions, the ones the node holds for a block to take. One it does not hold is
@@ -1726,35 +1831,14 @@ impl Inner {
         Ok(())
     }
 
-    /// Sends the transaction of a payment that was proven ahead, once it is proven. Where it was
-    /// not, or the node does not take it (it is of a moment ago: an older root of the tree, or a
-    /// piece that was spent since), the transaction is built and proven now, as without all this.
-    async fn send_ahead(&self, ahead: &Ahead, index: usize, plan: &Plan) -> CommandResult<TransactionId> {
-        let transaction = loop {
-            if let Some(transaction) = ahead.sealed.borrow().get(index) {
-                break Some(transaction.clone());
-            }
-            if ahead.ended.get() {
-                break None;
-            }
-            sleep(Duration::from_millis(15)).await;
-        };
-        let Some(transaction) = transaction else { return self.send_plan(plan).await };
-        match self.session.lock().await.as_mut() {
-            Some(session) => session.wallet.reserve(plan),
-            None => return Err(LOCKED.into()),
-        }
-        if let Ok(id) = self.rpc.submit_transaction((&transaction).into(), false).await {
-            return Ok(id);
-        }
-        if let Some(session) = self.session.lock().await.as_mut() {
-            session.wallet.release(plan);
-        }
-        self.send_plan(plan).await
-    }
-
     /// Sends a payment and returns the id of its first transaction. `fee` is the fee the screen
-    /// showed: the payment is not sent if it would now cost more.
+    /// showed: the payment is not sent if it would now cost more, and that holds for the whole of
+    /// it, also where it is worked out again after the wallet's other balance sent coins over. A
+    /// payment out of many pieces of private funds goes as several transactions. All of them are
+    /// made before the first is handed to the node, so that one that cannot be made stops the
+    /// payment with nothing sent; the screens are told after each how much is paid so far, and
+    /// where the node still stops it part of the way the refusal says how much went and how much
+    /// did not.
     async fn send(&self, from: String, to: Option<String>, amount: String, fee: String) -> CommandResult<String> {
         self.sending.set(true);
         let sent = self.send_now(from, to, amount, fee).await;
@@ -1764,13 +1848,16 @@ impl Inner {
 
     async fn send_now(&self, from: String, to: Option<String>, amount: String, fee: String) -> CommandResult<String> {
         let Paying { both, then } = self.plan_both(&from, to.as_deref(), &amount).await?;
-        if parse_amount(&fee).is_none_or(|shown| both.fee() > shown) {
-            return Err("The network fee went up. Check the new fee and send again.".into());
-        }
+        let Some(shown) = parse_amount(&fee).filter(|shown| both.fee() <= *shown) else {
+            return Err(FEE_WENT_UP.into());
+        };
         let forecast = both.transactions();
-        let after = |done: usize, total: usize, err: String| match done {
+        let own = then.is_none();
+        // What stops the payment before any of it went to the receiver: said as it is, and with
+        // it that coins were moved between the wallet's own balances where some were
+        let before = |brought: usize, err: String| match brought {
             0 => err,
-            done => format!("{done} of {total} transactions were sent, then: {err}"),
+            _ => only_brought(&err),
         };
         // The node tells when the chain has taken a payment in: asked before any goes
         self.hear_of_payments().await;
@@ -1778,15 +1865,20 @@ impl Inner {
         // wallet can spend it
         let brought = both.brings.len();
         for (done, bring) in both.brings.iter().enumerate() {
-            let id = self.send_plan(bring).await.map_err(|err| after(done, forecast, err))?;
+            let id = self.send_plan(bring).await.map_err(|err| before(done, err))?;
             self.handed.borrow_mut().handed(id, Instant::now());
-            self.host.tell(SEND_PROGRESS, &SendProgress { done: done.saturating_add(1), total: forecast });
+            self.host.tell(SEND_PROGRESS, &SendProgress { done: done.saturating_add(1), total: forecast, ..Default::default() });
         }
         let plans = match then.filter(|_| brought > 0) {
             Some((source, destination, amount)) => {
                 self.host.changed();
-                self.landed(|wallet| both.brings.iter().all(|bring| wallet.has_landed(bring))).await.map_err(|err| after(brought, forecast, err))?;
-                self.plan_once_brought(source, destination, amount).await.map_err(|err| after(brought, forecast, err))?
+                self.landed(|wallet| both.brings.iter().all(|bring| wallet.has_landed(bring))).await.map_err(|err| before(brought, err))?;
+                let pays = self.plan_once_brought(source, destination, amount).await.map_err(|err| before(brought, err))?;
+                // Worked out at the fee of this moment: all of it still costs no more than was shown
+                if both.fee_with(&pays) > shown {
+                    return Err(before(brought, FEE_WENT_UP.into()));
+                }
+                pays
             }
             None => both.pays,
         };
@@ -1802,17 +1894,36 @@ impl Inner {
             }
             same
         });
-        let mut first = None;
+        // Every transaction of the payment is made before the first is handed to the node
+        let mut made = Vec::with_capacity(plans.len());
         for (index, plan) in plans.iter().enumerate() {
-            let done = brought.saturating_add(index);
-            let sent = match &ahead {
-                Some(ahead) => self.send_ahead(ahead, index, plan).await,
-                None => self.send_plan(plan).await,
+            match self.make(ahead.as_deref(), index, plan).await {
+                Ok(transaction) => made.push(transaction),
+                Err(err) => {
+                    self.release(plans.get(..index).unwrap_or_default()).await;
+                    return Err(before(brought, err));
+                }
+            }
+        }
+        let asked = total_of(&plans).1;
+        let (mut first, mut paid) = (None, 0u64);
+        for (index, (plan, transaction)) in plans.iter().zip(&made).enumerate() {
+            let id = match self.hand_over(transaction, plan, ahead.is_some()).await {
+                Ok(id) => id,
+                Err(err) => {
+                    self.release(plans.get(index.saturating_add(1)..).unwrap_or_default()).await;
+                    self.host.changed();
+                    return Err(match paid {
+                        0 => before(brought, err),
+                        paid => sent_in_part(own, paid, asked, &err),
+                    });
+                }
             };
-            let id = sent.map_err(|err| after(done, total, err))?;
             self.handed.borrow_mut().handed(id, Instant::now());
-            first.get_or_insert(id);
-            self.host.tell(SEND_PROGRESS, &SendProgress { done: done.saturating_add(1), total });
+            let first = *first.get_or_insert(id);
+            paid = paid.saturating_add(plan.amount);
+            let done = brought.saturating_add(index).saturating_add(1);
+            self.host.tell(SEND_PROGRESS, &SendProgress { done, total, paid: Some(format_amount(paid)), id: Some(first.to_string()) });
         }
         self.host.changed();
         Ok(first.map(|id| id.to_string()).unwrap_or_default())
@@ -2162,14 +2273,14 @@ impl Inner {
         let total = |done: usize| transactions.max(done.saturating_add(1));
         let after = |done: usize, err: String| match done {
             0 => err,
-            done => format!("{done} of {} transactions were sent, then: {err}", total(done)),
+            _ => only_brought(&err),
         };
         loop {
             match self.next_step(intent, made_public).await.map_err(|err| after(done, err))? {
                 TokenStep::Coins(plan) => {
                     self.send_plan(&plan).await.map_err(|err| after(done, err))?;
                     done = done.saturating_add(1);
-                    self.host.tell(SEND_PROGRESS, &SendProgress { done, total: total(done) });
+                    self.host.tell(SEND_PROGRESS, &SendProgress { done, total: total(done), ..Default::default() });
                     self.host.changed();
                     self.landed(|wallet| wallet.has_landed(&plan)).await.map_err(|err| after(done, err))?;
                 }
@@ -2178,7 +2289,7 @@ impl Inner {
                     let (TokenStep::Gather(plan) | TokenStep::Public(plan)) = step else { continue };
                     self.send_token_plan(&plan).await.map_err(|err| after(done, err))?;
                     done = done.saturating_add(1);
-                    self.host.tell(SEND_PROGRESS, &SendProgress { done, total: total(done) });
+                    self.host.tell(SEND_PROGRESS, &SendProgress { done, total: total(done), ..Default::default() });
                     self.host.changed();
                     self.landed(|wallet| wallet.has_landed_token(&plan)).await.map_err(|err| after(done, err))?;
                     made_public |= public;
@@ -2194,7 +2305,7 @@ impl Inner {
                     }
                     match self.send_token_plan(&plan).await {
                         Ok(id) => {
-                            self.host.tell(SEND_PROGRESS, &SendProgress { done: total(done), total: total(done) });
+                            self.host.tell(SEND_PROGRESS, &SendProgress { done: total(done), total: total(done), ..Default::default() });
                             self.host.changed();
                             return Ok((id, plan));
                         }
@@ -2230,6 +2341,7 @@ impl Inner {
             price_now: market.map_or(0.0, |market| market.price(decimals)),
             price: if whole > 0.0 { trade.coins as f64 / 100_000_000.0 / whole } else { 0.0 },
             price_after: trade.next.price(decimals),
+            brings: brings_of(&forecast),
         })
     }
 

@@ -393,6 +393,60 @@ part(async (check) => {
   await page.close();
 });
 part(async (check) => {
+  // The stand-in wallet holds 480 privately: a private payment of 1250 takes the rest from the public balance first
+  const said = "a payment the other balance sends coins over for";
+  for (const [name, width, query] of [["the window", 1080, ""], ["the popup", 380, "shell=web&"]]) {
+    const page = await browser.newPage({ viewport: { width, height: name === "the popup" ? 600 : 720 } });
+    try {
+      await page.goto(`${base}?${query}${WALLET}`);
+      await page.locator(".page .actions .btn", { hasText: "Send" }).first().click({ timeout: 8000 });
+      const form = page.locator("dialog[open] .stack > .form");
+      await form.locator("input.mono").fill(PAID);
+      await form.locator(".amount-input input").fill("1250");
+      await page.waitForTimeout(900);
+      const note = await form.locator(".foot .note").evaluate((line) => ({ text: line.textContent.trim(), tall: line.getBoundingClientRect().height }));
+      check(`${said}: ${name} says how much is taken from which balance first, on one line`, /^Takes [\d,.]+ DAH from your public balance first$/.test(note.text) && note.tall <= 21, `${note.text} / ${note.tall} px`);
+      // The same of dollars: 40 of the 250 are private, and a private payment of 100 takes 60 from the public part first
+      await page.keyboard.press("Escape");
+      await page.locator(".page .actions .btn", { hasText: "Send" }).first().click({ timeout: 8000 });
+      const open = page.locator("dialog[open]");
+      await open.locator(".segments button", { hasText: "USDC" }).first().click({ timeout: 5000 });
+      await open.locator("input.mono:visible").first().fill(PAID);
+      await open.locator(".amount-input input:visible").first().fill("100");
+      await page.waitForTimeout(900);
+      const line = await open.locator(".foot .note:visible").first().evaluate((line) => ({ text: line.textContent.trim(), tall: line.getBoundingClientRect().height }));
+      check(`${said}: ${name} says the same of dollars`, line.text === "Takes 60 USDC from your public balance first" && line.tall <= 21, `${line.text} / ${line.tall} px`);
+    } catch (err) {
+      check(`${said}: ${name}`, false, String(err).split("\n")[0]);
+    }
+    await page.close();
+  }
+});
+part(async (check) => {
+  const page = await browser.newPage({ viewport: { width: 1080, height: 720 } });
+  const said = "a payment in several transactions that stops part of the way";
+  try {
+    let open = await sends(page, "making=1200&send=partly");
+    await open.locator(".done").waitFor({ timeout: 2000 });
+    await open.locator(".done").waitFor({ state: "detached", timeout: 5000 });
+    await page.waitForTimeout(700);
+    const back = await open.evaluate((dialog) => ({ text: dialog.innerText, amount: dialog.querySelector(".amount-input input")?.value ?? "" }));
+    check(`${said}: with the window open, the form is back with what is left as its amount and says how much went`, back.amount.replaceAll(",", "") === "833.33333334" && back.text.includes("416.66666666 DAH of 1250 DAH was sent") && back.text.includes("833.33333334 DAH was not sent"), `${back.amount} / ${back.text.replaceAll("\n", " | ")}`);
+    await page.locator(".nav", { hasText: "Transactions" }).first().click({ force: true }).catch(() => {});
+    open = await sends(page, "making=1200&send=partly");
+    await open.locator(".foot .btn", { hasText: "Done" }).click({ timeout: 2000 });
+    await page.locator(".nav", { hasText: "Transactions" }).first().click();
+    await page.locator(".table .tr .pending.failed").first().waitFor({ timeout: 6000 });
+    const lines = await page.locator(".table .tr").evaluateAll((rows) => rows.slice(0, 4).map((row) => ({ text: row.innerText.replaceAll("\n", " "), failed: !!row.querySelector(".pending.failed"), why: row.querySelector(".pending")?.getAttribute("title") ?? "" })));
+    const rest = lines.find((line) => line.failed);
+    const went = lines.find((line) => !line.failed && line.text.includes("-416.66 DAH"));
+    check(`${said}: with the window closed, Transactions has what went, and the rest as "Not sent" with why`, !!went && !!rest && rest.text.includes("-833.33 DAH") && rest.text.includes("Not sent") && rest.why.includes("was not sent"), JSON.stringify(lines));
+  } catch (err) {
+    check(said, false, String(err).split("\n")[0]);
+  }
+  await page.close();
+});
+part(async (check) => {
   const page = await browser.newPage({ viewport: { width: 1080, height: 720 } });
   const said = "a payment the node turns down";
   try {

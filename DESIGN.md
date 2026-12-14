@@ -738,6 +738,21 @@ wallet made before this keeps opening with.
   be spent once an anchor covers them (ten seconds at most). One transaction
   spends up to eleven pieces. A payment that needs more goes as several
   transactions, up to fifty (`plan_all`); the receiver is paid in as many parts.
+- **A payment in several transactions** is not one thing on the chain: each
+  transaction lands by itself. So the wallet makes all of them, proofs and all,
+  before it hands the first to the node: one that cannot be made stops the
+  payment with nothing sent. The fee the form showed is the most the whole
+  payment costs, also where the wallet's other balance sends coins over first
+  and the payment is worked out again once they came (`FromBoth::fee_with`):
+  at a higher fee it stops there, with the coins moved between the wallet's own
+  balances and nothing sent. Where the node still turns a transaction down part
+  of the way, the wallet asks whether the node holds it after all (an answer
+  lost on the way is no refusal), and else says how much went and how much did
+  not (`sent_in_part`). The screens are told the amount paid after each
+  transaction, keep what went as a payment on its way, and put the rest in the
+  form: sent again as it stands, it pays what is still owed and nothing twice.
+  Where the node stops answering right as a transaction is handed over, the
+  wallet says that it does not know, and to look at Transactions first.
 - **Combining.** `plan_combine` turns the eleven smallest pieces into one.
   With its setting on, the app does it in the background while the balance is
   in more than eleven pieces: one transaction on its way at a time, not while mining. A proof runs

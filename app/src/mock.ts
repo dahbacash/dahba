@@ -306,7 +306,7 @@ mockIPC(
         const pieced = (args as Payment).from === "private" && pieces > PIECES_PER_PAYMENT && amount > 300n * SOMPI ? 3 : 1;
         // What the other balance sends over first is one more, and its fee is in `fee` already
         const [transactions, fees] = brings > 0n ? [2, fee] : [pieced, fee * BigInt(pieced)];
-        return { transactions, fee: coins(fees), total: coins(amount + fees), to_private: toPrivate };
+        return { transactions, fee: coins(fees), total: coins(amount + fees), to_private: toPrivate, ...(brings > 0n ? { brings: coins(brings) } : {}) };
       }
       case "send": {
         const payment = args as Payment;
@@ -317,6 +317,17 @@ mockIPC(
         await pause(query.has("making") ? Number(query.get("making")) : payment.from === "private" || toPrivate ? 2500 : 300);
         if (query.get("send") === "refused") throw "The node did not take the payment. Nothing left your wallet.";
         const own = payment.to === undefined;
+        // `?send=partly` is a payment in three transactions of which the node takes the first alone
+        if (query.get("send") === "partly") {
+          const part = amount / 3n;
+          const first: ActivityRow = { id: id(), kind: "Sent privately", type: "sent_privately", direction: "out", amount: coins(part), private: true, time: Date.now() };
+          void emit("send-progress", { done: 1, total: 3, paid: coins(part), id: first.id });
+          await pause(100);
+          wallet.private -= part + fee;
+          activity.unshift(first);
+          void emit("wallet-changed");
+          throw `${coins(part)} DAH of ${coins(amount)} DAH was sent. ${coins(amount - part)} DAH was not sent: The node did not take the payment.`;
+        }
         const kind = own ? (payment.from === "public" ? "Moved to private" : "Moved to public") : payment.from === "private" ? "Sent privately" : "Sent";
         const type = kind.toLowerCase().replaceAll(" ", "_");
         const row: ActivityRow = { id: id(), kind, type, direction: own ? "move" : "out", amount: payment.amount, private: payment.from === "private" || own, time: Date.now() };
@@ -429,7 +440,8 @@ mockIPC(
         const proven = from === "private" || toPrivate;
         const count = steps + (from === "private" && args.note ? 1 : 0) + brought;
         const fee = (proven || brought ? sompi("0.18") : sompi("0.00031")) * BigInt(count);
-        return { ticker: "USDC", network_fee: coins(fee), transactions: count, under: toPrivate || amount === part ? "0" : "1" };
+        const brings = brought ? { brings: { amount: dollarsOf(amount - named), ticker: "USDC", from: from === "private" ? "public" : "private" } } : {};
+        return { ticker: "USDC", network_fee: coins(fee), transactions: count, under: toPrivate || amount === part ? "0" : "1", ...brings };
       }
       case "token_send": {
         const to = ((args.to as string | undefined) ?? "").trim();

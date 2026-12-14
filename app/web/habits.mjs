@@ -251,6 +251,73 @@ async function scans(browser, name, phone, own = false) {
   await context.close();
 }
 
+/**
+ * A phone's browser zooms the page in when a box with letters under 16px takes the keyboard, and
+ * leaves it zoomed. On a touch screen no box to type into, and no pick, has smaller letters: on
+ * the first screens, the locked screen, Send for each coin, Swap and Settings.
+ */
+async function zooms(browser, name) {
+  const tag = `${name}, phone:`;
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 }, hasTouch: true });
+  const page = await context.newPage();
+  const small = () =>
+    page.evaluate(() =>
+      [...document.querySelectorAll("input:not([type=checkbox]):not([type=radio]), textarea, select")]
+        .filter((box) => !box.closest("[inert]") && box.getBoundingClientRect().width > 0)
+        .filter((box) => parseFloat(getComputedStyle(box).fontSize) < 16)
+        .map((box) => `${box.placeholder || box.getAttribute("aria-label") || box.tagName} ${getComputedStyle(box).fontSize}`),
+    );
+  const seen = [];
+  let at = "the first screen";
+  const look = async (where) => {
+    at = where;
+    seen.push(...(await small()).map((box) => `${where}: ${box}`));
+  };
+  try {
+    await page.goto(`${base}?shell=web&wallet=none&network=main&reading=never`);
+    await page.getByRole("button", { name: "Create a new wallet" }).click();
+    await page.locator(".secret input").first().waitFor();
+    await look("a new wallet");
+    await page.goto(`${base}?shell=web&wallet=none&network=main&reading=never`);
+    await page.getByRole("button", { name: /restore|seed phrase|already have/i }).first().click();
+    await page.locator("textarea").waitFor();
+    await look("Restore");
+    await page.goto(`${base}?shell=web&network=main&reading=never`);
+    await page.locator("input[type=password]").first().waitFor();
+    await look("the locked screen");
+    await page.locator("input[type=password]").first().fill(PASSWORD);
+    await page.keyboard.press("Enter");
+    await page.locator(".nav.active").waitFor();
+    await page.waitForTimeout(250);
+    for (const window of ["Send", "Swap"]) {
+      const opens = page.locator(".actions .btn", { hasText: window }).first();
+      if (!(await opens.count())) continue;
+      at = `opening ${window}`;
+      await opens.click();
+      await page.locator("dialog[open] .sheet").waitFor();
+      await page.waitForTimeout(250);
+      await look(window);
+      // The window's other coin, where it has a pick of coins
+      const other = page.locator('dialog[open] [aria-label="Coin"] button:not(.on)').first();
+      if (await other.isVisible().catch(() => false)) {
+        await other.click();
+        await page.waitForTimeout(250);
+        await look(`${window}, the other coin`);
+      }
+      await page.keyboard.press("Escape");
+      await page.locator("dialog[open]").waitFor({ state: "detached" });
+    }
+    at = "opening Settings";
+    await page.locator(".nav", { hasText: "Settings" }).first().click();
+    await page.locator(".item").first().waitFor();
+    await look("Settings");
+    check(`${tag} no box to type into makes a phone zoom in (letters of 16px or more)`, seen.length === 0, seen.join(" | "));
+  } catch (error) {
+    check(`${tag} the boxes' letters were all looked at`, false, `after ${at}: ${error.message.split("\n")[0].slice(0, 200)}`);
+  }
+  await context.close();
+}
+
 async function run(name, phone) {
   const browser = await playwright[name].launch(name === "webkit" && process.env.WEBKIT ? { executablePath: process.env.WEBKIT } : {});
   const page = await browser.newPage({ viewport: phone ? { width: 390, height: 780 } : { width: 1100, height: 800 } });
@@ -398,6 +465,21 @@ async function run(name, phone) {
       }
       check(`${tag} what the keyboard is on is outlined`, rings.every(Boolean), rings.join(" "));
     }
+    /* -- locking: a row of Settings, and no button among the places -- */
+    {
+      const places = (await page.locator(".nav").allInnerTexts()).map((one) => one.trim()).join(",");
+      check(`${tag} no Lock among the places`, places === "Home,Transactions,Settings", places);
+      await page.locator(".item", { hasText: "Lock wallet" }).getByRole("button", { name: "Lock" }).click();
+      await page.locator(".secret input").first().waitFor({ timeout: 5000 }).catch(() => {});
+      check(`${tag} Lock wallet in Settings locks`, (await page.locator(".secret input").count()) === 1 && (await page.locator(".nav").count()) === 0);
+      await page.locator(".secret input").first().fill(PASSWORD);
+      await page.keyboard.press("Enter");
+      await page.locator(".nav.active").waitFor({ timeout: 8000 }).catch(() => {});
+      await settle();
+      check(`${tag} and the wallet opened again is at Home`, (await at()) === "Home", await at());
+      await press("Settings");
+      await settle();
+    }
     /* -- a page whose engine is still starting: the locked screen is whole from its first moment -- */
     {
       await page.evaluate(() => localStorage.setItem("dahba.was", "locked"));
@@ -424,6 +506,7 @@ async function run(name, phone) {
     check(`${tag} ran to its end`, false, `${error.message.split("\n")[0].slice(0, 200)} (at ${await at().catch(() => "?")})`);
   }
   await scans(browser, name, phone);
+  if (phone) await zooms(browser, name);
   // Chromium reads codes itself: the page's own reader, which an iPhone gets, is tried there too
   if (phone && name === "chromium") await scans(browser, name, phone, true);
   await browser.close();

@@ -31,6 +31,22 @@ body {
   overscroll-behavior: none;
 }
 
+/*
+ * A phone's browser zooms the page in when a box with letters smaller than 16px takes the
+ * keyboard, and leaves it zoomed. So on a touch screen every box to type into, and every pick,
+ * has letters of 16px. Pinching still zooms.
+ */
+@media (any-pointer: coarse) {
+  input,
+  textarea,
+  select,
+  /* The boxes of addresses and of seed words have letters of their own size, which would win */
+  input.mono,
+  textarea.mono {
+    font-size: 16px;
+  }
+}
+
 /* A page has no window buttons to clear */
 .sidebar {
   padding-top: 22px;

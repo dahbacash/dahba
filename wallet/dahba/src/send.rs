@@ -54,6 +54,33 @@ pub const MAX_TRANSACTIONS: usize = 50;
 /// coin, so that a fee that went up while it came is still paid
 const SPARE: u64 = kaspa_consensus_core::constants::SOMPI_PER_KASPA;
 
+/// Said where the whole of a payment would cost more than the fee its form showed
+pub const FEE_WENT_UP: &str = "The network fee went up. Check the new fee and send again.";
+
+/// Said where the node stopped answering right as a transaction was handed to it: whether it has
+/// it is then not known
+pub const NO_ANSWER: &str = "The node stopped answering as the payment was handed to it. Look at Transactions in a minute before you send again.";
+
+fn sentence(why: &str) -> String {
+    let mut letters = why.trim().chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// What is said where a payment or a trade stopped after the wallet moved coins between its own
+/// balances for it, and before any of it went to the receiver or the market
+pub fn only_brought(why: &str) -> String {
+    format!("Nothing left your wallet. Coins only moved between your own balances. {}", sentence(why))
+}
+
+/// What is said where a payment that goes as several transactions stopped part of the way: how
+/// much of it is with the receiver (`paid` of `amount`, in sompi) and how much is not, so that what
+/// is sent again is the rest and not all of it. `own`: it is a move to the wallet's other balance.
+pub fn sent_in_part(own: bool, paid: u64, amount: u64, why: &str) -> String {
+    let (paid, left, amount) = (format_amount(paid), format_amount(amount.saturating_sub(paid)), format_amount(amount));
+    let done = if own { "moved" } else { "sent" };
+    format!("{paid} DAH of {amount} DAH was {done}. {left} DAH was not {done}: {}", sentence(why))
+}
+
 /// A payment out of the side picked and, where that side is short, what the wallet's other side
 /// sends over to it first ([`Wallet::plan_from_both`])
 #[derive(Clone, Debug)]
@@ -81,6 +108,12 @@ impl FromBoth {
     /// The fees of all of it
     pub fn fee(&self) -> u64 {
         self.brings.iter().chain(&self.pays).fold(self.fee_then, |fee, plan| fee.saturating_add(plan.fee))
+    }
+
+    /// The fees of all of it once the payment itself was worked out (`pays`), after what was
+    /// brought came: held against the fee the form showed before any of the payment goes out
+    pub fn fee_with(&self, pays: &[Plan]) -> u64 {
+        self.brings.iter().chain(pays).fold(0u64, |fee, plan| fee.saturating_add(plan.fee))
     }
 }
 
@@ -767,6 +800,17 @@ mod tests {
 
     const PHRASE: &str = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
 
+    #[test]
+    fn a_payment_that_stopped_part_of_the_way_says_how_much_went_and_how_much_did_not() {
+        const COIN: u64 = kaspa_consensus_core::constants::SOMPI_PER_KASPA;
+        assert_eq!(
+            sent_in_part(false, 30 * COIN, 100 * COIN, "the node did not take it."),
+            "30 DAH of 100 DAH was sent. 70 DAH was not sent: The node did not take it."
+        );
+        assert_eq!(sent_in_part(true, COIN / 2, COIN, NO_ANSWER), format!("0.5 DAH of 1 DAH was moved. 0.5 DAH was not moved: {NO_ANSWER}"));
+        assert_eq!(only_brought(FEE_WENT_UP), format!("Nothing left your wallet. Coins only moved between your own balances. {FEE_WENT_UP}"));
+    }
+
     /// A wallet holding `count` pieces of private funds worth 100 each, all of them anchored
     fn wallet_with_pieces(count: u64) -> Wallet {
         let mut wallet = Wallet::new(PHRASE, NetworkType::Simnet, State::default()).unwrap();
@@ -918,6 +962,15 @@ mod tests {
                 assert_eq!(pays.iter().map(|plan| plan.amount).sum::<u64>(), amount);
                 let fees = pays.iter().map(|plan| plan.fee).sum::<u64>();
                 assert!(fees <= both.fee_then, "{fees} against {}", both.fee_then);
+                // The fee the form showed holds for all of it once the payment is worked out again
+                assert!(both.fee_with(&pays) <= both.fee(), "{} against {}", both.fee_with(&pays), both.fee());
+                // and a payment worked out at a fee that went up meanwhile is over it, and is not sent
+                // (where what came does not cover the higher fee, the wallet refuses it by itself)
+                match after.plan_all(Source::Private, destination.clone(), amount, 3.0) {
+                    Ok(dearer) => assert!(both.fee_with(&dearer) > both.fee(), "{} against {}", both.fee_with(&dearer), both.fee()),
+                    Err(Error::InsufficientFunds { .. }) => {}
+                    Err(err) => panic!("dearer, {amount}: {err}"),
+                }
             }
 
             let short = wallet.plan_from_both(Source::Private, destination.clone(), 220 * COIN, 1.0).unwrap_err();

@@ -114,6 +114,11 @@
     await press(".nav", place);
     await sleep(600);
   };
+  /** Locks the wallet: a row of Settings, and no button among the places */
+  const lock = async () => {
+    await go("Settings");
+    await press(".item .btn", "Lock");
+  };
   const fact = (label) => text(one("b", all(".facts .item").find((row) => text(one("span", row)) === label)));
   // The whole figure is written on each, whether the screen shows it whole or in short (8.4B)
   const exact = (element) => Number(element?.dataset.exact ?? "");
@@ -384,7 +389,7 @@
     await step("the locked screen offers it, and going back leaves the wallet as it was", async () => {
       await until("the wallet's screens", () => one(".total"), 60000);
       first = (await invoke("overview")).public_address;
-      await press(".nav", "Lock");
+      await lock();
       await until("the lock screen", () => one(".hero") && !one(".total"), 10000);
       await press(".forgot", "Forgot password?");
       await until("the two ways on", () => withText(".btn", "Restore with seed phrase") && withText(".btn", "Create a new wallet"));
@@ -399,7 +404,7 @@
       check((await invoke("overview")).public_address === first, "going back changed the wallet");
     });
     await step("a new wallet takes its place, once the box says so", async () => {
-      await press(".nav", "Lock");
+      await lock();
       await until("the lock screen", () => one(".hero") && !one(".total"), 10000);
       await press(".forgot", "Forgot password?");
       await press(".btn", "Create a new wallet");
@@ -422,7 +427,7 @@
       return `${first.slice(0, 16)}... gave way to ${now.slice(0, 16)}...`;
     });
     await step("the password of before opens nothing, the new one does", async () => {
-      await press(".nav", "Lock");
+      await lock();
       await until("the lock screen", () => one(".hero") && !one(".total"), 10000);
       await type(one("input"), PASSWORD);
       await press(".btn", "Unlock");
@@ -436,8 +441,16 @@
     return;
   }
   // The web view's storage is shared with the owner's own copy of the app: put the remembered
-  // Receive pick back at the end, whatever the steps set it to.
+  // Receive pick back at the end, whatever the steps set it to. Two more picks are set aside for
+  // the run and put back at the end: the kinds the owner left out of his Transactions list (the
+  // steps count on a list that shows every kind but the quiet one), and whether his Send starts
+  // on Private (the steps count on a switch that starts on, and a run that fails leaves it off).
   const receivePick = localStorage.getItem("dahba.receive");
+  const SET_ASIDE = ["dahba.transactions.2", "dahba.transactions", "dahba.send.private"];
+  const asidePicks = SET_ASIDE.map((key) => localStorage.getItem(key));
+  for (const key of SET_ASIDE) localStorage.removeItem(key);
+  // (said, so that a run that is stopped before its end leaves what to put back by hand)
+  if (asidePicks.some((pick) => pick !== null)) await say(`     picks set aside for the run: ${JSON.stringify(asidePicks)}`);
   await until("the first screen", () => one(".hero") || one(".total"), 60000);
 
   /* ---------- first launch ---------- */
@@ -463,7 +476,9 @@
       await type(one("textarea"), EXPECT.phrase);
       await press(".btn", "Restore wallet");
       await until("Home", () => one(".total"), 60000);
-      check(!withText(".nav", "Lock"), "a wallet without a password shows no Lock");
+      await go("Settings");
+      check(!withText(".item .name", "Lock wallet"), "a wallet without a password shows no Lock");
+      await go("Home");
       return `wrong words say "${refused}"`;
     });
     await step("the restored wallet has the same first addresses", async () => {
@@ -544,7 +559,7 @@
       await go("Transactions");
       check(text(one(".empty")) === "No transactions yet", "the empty list of transactions says something else");
       await go("Home");
-      check(all(".nav").map(text).join(",") === "Home,Transactions,Mining,Settings,Lock", `sidebar: ${all(".nav").map(text)}`);
+      check(all(".nav").map(text).join(",") === "Home,Transactions,Mining,Settings", `sidebar: ${all(".nav").map(text)}`);
       return `network line: ${text(one(".status"))}`;
     });
     await step("first addresses", async () => {
@@ -675,7 +690,8 @@
       await type(address, facts.privateAddress);
       await until("the fee", () => !one("dialog .note.error") && text(all("dialog .lines .row")[0].lastElementChild), 10000);
       check(text(one("dialog .field .kind-name")) === "Private", "a private address is not marked as one");
-      await type(amount, "99999999");
+      // More than both balances hold: an amount the public one lacks is no refusal, the private one sends it over
+      await type(amount, "99999999999");
       const short = await until("a refusal of too much", () => one("dialog .note.error") && note(dialog()), 10000);
       await sleep(PACE);
       await type(amount, "40");
@@ -778,7 +794,7 @@
     await step("lock and unlock", async () => {
       await go("Home");
       const [open, hidden, rows] = [balance(0), balance(1), all(".tr").length];
-      await press(".nav", "Lock");
+      await lock();
       await until("the lock screen", () => one(".hero") && !one(".total"), 10000);
       await press(".btn", "Unlock");
       check(one(".secret.missed"), "the empty password is not marked");
@@ -838,6 +854,7 @@
   await sleep(1200);
   if (receivePick === null) localStorage.removeItem("dahba.receive");
   else localStorage.setItem("dahba.receive", receivePick);
+  SET_ASIDE.forEach((key, i) => (asidePicks[i] === null ? localStorage.removeItem(key) : localStorage.setItem(key, asidePicks[i])));
   await say(`frames watched: ${frames}`);
   for (const blink of [...new Set(blinks)]) await say(`BLINK ${blink}`);
   await say(failed ? "DONE with a failure" : "DONE all passed");
