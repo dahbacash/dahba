@@ -13,7 +13,7 @@ optional privacy from Zcash, and keeps Kaspa's path to smart contracts.
 | Shielded pool (private notes, zero-knowledge proofs) | `orchard` crate 0.16 (Zcash's shielded pool, Halo 2, no trusted setup), set to its newest pool version, Ironwood v3 | MIT / Apache-2.0 | in consensus, tested through real blocks |
 | Quantum-safe signature of public addresses | `slh-dsa` crate 0.2.0 (RustCrypto): SLH-DSA-SHA2-128s, the hash-based signature standardized as NIST FIPS 205 | MIT / Apache-2.0 | in consensus (`OpCheckSigSlhDsa`), tested through real blocks |
 | A second quantum-safe signature, kept beside it | `ml-dsa` crate 0.1.2 (RustCrypto): ML-DSA-44, the lattice signature standardized as NIST FIPS 204 | MIT / Apache-2.0 | in consensus (`OpCheckSigMlDsa`), tested through real blocks |
-| Smart contracts | Kaspa "Toccata" features already in v2.1.0: covenants, the `OpZkPrecompile` opcode (Groth16 proofs; RISC Zero's are refused, see "Smart contracts"), sequencing commitments with lanes (KIP-16, 17, 20, 21) | ISC | inherited, nothing to build yet |
+| Smart contracts | Kaspa "Toccata" features already in v2.1.0: covenants, the `OpZkPrecompile` opcode (Groth16 proofs; RISC Zero's are refused, see "Smart contracts"), sequencing commitments with lanes (KIP-16, 17, 20, 21) | ISC | inherited; tokens and their markets run on them, see "Tokens with a private side" |
 
 Nothing cryptographic is invented here. The new engineering is the glue between
 the shielded pool and a block DAG, described below.
@@ -1894,9 +1894,8 @@ accept the refused kind. Every node has to run a build with this change.
 
 ## Tokens with a private side
 
-**Off on the main network.** Everything in this section is in the code behind a
-switch (`token_pools_activation`) that is set to never there, and on from the
-first block on the test networks. See "The switch" below.
+**On since DAA score 1,270,000 on Mainnet (December 7, 2026)**, and from the
+first block on Testnet. See "The switch" below.
 
 A token on this chain is a covenant id (KIP-20): the chain tracks which outputs
 descend from a launch transaction, and the script on those outputs says what a
@@ -1996,6 +1995,27 @@ holding enough, and two moves out that pick the same reserve in the same block
 are a double spend, of which one waits. It is a script anyone could publish, not
 a rule of the chain, and it has had no outside review.
 
+### The tokens in use
+
+The toy shows the idea alone. Every token a wallet launches or shows follows the
+rules in `wallet/dahba/src/token.rs`, 903 bytes of script that are the same for
+all of them. The head of that file has them in words. They are the reserves
+above, and besides:
+
+- **The owner is an address**, any kind of it, the quantum-safe ones included. A
+  holding moves in a transaction that spends coins of that address, so the keys
+  that hold a wallet's coins hold its tokens.
+- **A market** is a holding that nobody owns, which trades the token against
+  coins at a price its script checks. The script works the price out with a
+  second new opcode, `OpMulDivMod` (0xf7): given a, b and c it pushes a * b / c,
+  the whole part and the remainder, with the product kept in 128 bits.
+  `wallet/dahba/src/market.rs` has the same sums in plain code. There are two
+  kinds of market, and `token.rs` says what whoever launched one may do with it.
+
+These are scripts too, not rules of the chain, and have had no outside review.
+The first such token on Mainnet is USDC. It stands for USDC that its keeper holds
+on Solana and Base (`keeper/`).
+
 ### In the UTXO set
 
 Like the coin's pool, a token's pool is records no transaction can spend:
@@ -2016,21 +2036,37 @@ tells two entries at one outpoint apart.
 ### The switch
 
 `token_pools_activation` in the network's parameters: a DAA score from which
-lists of bundles and `OpCovPoolBalance` are valid. Before it both are turned
-down exactly as before the change, by the same error and before any proof is
-looked at (a block: first thing in the body checks; a transaction at a node:
-before anything is looked up). It is set to never on the main network, so a
-build with this code follows today's rules there.
+lists of bundles, `OpCovPoolBalance` and `OpMulDivMod` are valid. Before it all
+three are turned down exactly as before the change, by the same error, and a
+list before any proof is looked at (a block: first thing in the body checks; a
+transaction at a node: before anything is looked up). The score is 1,270,000 on
+Mainnet (`TOKEN_POOLS_FROM`) and the first block on every other network.
 
-Switching it on is a rule change: every miner, node and wallet has to run a
-build that names the score before the chain gets there. Builds that do not are
-left behind on the first block that holds such a transaction. This section's
-code has had no outside review.
+It was a rule change: a miner, node or wallet of a build that does not name the
+score is left behind on the first block that holds such a transaction. This
+section's code has had no outside review.
+
+### In the wallets
+
+The wallet engine (`wallet/dahba/src/tokens.rs`) follows every token under the
+rules in use: the wallet's own holdings, every reserve and market, and for each
+pool its tree and the wallet's notes in it. It believes no sender. It works a
+token's id and the script of each holding out again, and keeps only what comes
+to what the chain has. A token under other rules it does not show. A wallet made
+new takes the reserves, the markets and the trees as they stand from its node
+(`chain_place.rs`; `placer/` writes them there) and reads on from that block.
+
+The apps show one token, USDC, with a public and a private balance: send,
+receive, move between the two, and swap for coins. Through the extension the
+launchpad's website can list every token that trades, launch one and trade; the
+wallet asks the person each time before it sends (`app/ext/README.md`,
+"Websites").
 
 ### What it costs
 
-Measured by `private_token_in_the_script_engine` (weight; a fee is paid by
-weight, and a plain payment weighs 2,049):
+Measured with the toys by `toy_token_in_the_script_engine` and
+`private_token_in_the_script_engine` (weight; a fee is paid by weight, and a
+plain payment weighs 2,049):
 
 | Transaction | Weight |
 |---|---|
@@ -2043,6 +2079,10 @@ weight, and a plain payment weighs 2,049):
 A private token payment is two bundles of two actions each, so it weighs twice
 a private coin payment, and a block has room for two of them (ten blocks a
 second).
+
+The toys' coins are at addresses that are a key alone. A wallet's address asks
+for a hash-based signature as well, and that is most of what its public payments
+weigh (see "Speed"): a swap on Mainnet weighs about 18,600.
 
 ### Tested
 
@@ -2071,6 +2111,11 @@ second).
   private notes spent as another's. Without the rule that ties a move to an
   output of the token it accepts tokens paid into a pool by a transaction that
   spends none. Each time `private_token_through_a_node` fails at that cheat.
+- The tokens in use: every check of their script taken out in turn
+  (`the_rules_take_what_they_allow_and_every_check_stops_its_cheat` in
+  `wallet/dahba/src/token.rs`), and a wallet, a market, the market of a token
+  like USDC and its keeper, each through a node (`wallet_tokens`,
+  `market_through_a_node`, `pool_through_a_node`, `keeper_through_a_node`).
 - Unit tests beside the code: `a_token_pool_is_a_pool_of_its_own`
   (`shielded/src/tests.rs`), `pool_balance_introspection`
   (`crypto/txscript/src/opcodes/mod.rs`), `token_pool_records`,
@@ -2244,16 +2289,14 @@ seconds.
   recovery itself is not built, here or on Zcash (see "Quantum computers").
   It needs Zcash's recovery protocol and a rule that switches the pool's
   elliptic-curve spending off.
-- **Switching token pools on.** The rules of "Tokens with a private side" are
-  off on the main network. Before a score is set: every miner, node and wallet
-  (desktop, browser, extension, phone) on a build that knows the rule, since
-  builds that do not are left behind.
-- **Tokens in the wallets.** No wallet shows a token, public or private. For
-  private ones a wallet has to follow each token's own tree as it follows the
-  coin's, know a token's rules before it shows a private holding of it, and
-  write the transactions with two bundles. The node has no call yet that hands
-  a wallet the head of a token's pool (`get_shielded_frontier` answers for the
-  coin's pool), and no index of holdings by token.
+- **Other tokens on the wallet's own screens.** They show USDC and no other. The
+  engine follows every token (see "In the wallets"); the screens for the rest
+  are what is missing.
+- **Tokens in a wallet that starts late.** A wallet that began at its node's
+  oldest block (`Wallet::start_late`) shows no tokens: it has not seen their
+  pools from the first payment on. It would need the head of each token's pool
+  at that block, and `get_shielded_frontier` answers for the coin's pool alone;
+  and its own older holdings, and the node has no index of holdings by token.
 - **Wallet extras.** Send everything ("max"), memos on private payments, an
   address book, several accounts, hardware wallets, and a fee picker. The
   command-line wallet (`dahba-cli`) is still Kaspa's and knows nothing private.

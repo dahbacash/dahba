@@ -110,7 +110,6 @@ The version is `package.json`'s; the store takes each version once.
 
 ## Not built
 
-A way for a connected site to ask for a payment, a token launch or a swap, and tokens in this
-wallet at all. Any site but the launchpad: what MetaMask and Phantom put into every page would
-need access to every website.
+A way for a connected site to ask for a payment. Any site but the launchpad: what MetaMask and
+Phantom put into every page would need access to every website.
 Firefox and Safari: neither has `offscreen`; the engine would run in a background page there.
