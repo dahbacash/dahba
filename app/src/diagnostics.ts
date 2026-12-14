@@ -6,8 +6,9 @@
  *
  * What is never told:
  * - the seed phrase, a password, a key, a balance;
- * - the amount or the receiver of a payment that touches the private balance. Such a payment is
- *   told as "a private payment went through" or "failed, and why", with how long it took;
+ * - the amount, the receiver or the transaction of a payment that touches the private balance.
+ *   Such a payment is told as "a private payment went through" or "failed, and why", with how
+ *   long it took. Nothing in a report says which transaction on the chain it was;
  * - an internet address. The server that takes this in keeps the country and the provider's name
  *   and not the address (see its own description).
  *
@@ -161,10 +162,16 @@ const isPublic = (address: unknown) => typeof address === "string" && /^dahba[a-
  * address "<ip>". `figures`: every number goes too, for an error about a private payment.
  */
 export function plain(error: unknown, figures = false, most = 400): string {
+  return plainly(error, figures, figures, most);
+}
+
+/** `plain`, and with `ids` a transaction's name (64 hex digits) is taken out as well */
+function plainly(error: unknown, figures: boolean, ids: boolean, most: number): string {
   let said = typeof error === "string" ? error : error instanceof Error ? `${error.name}: ${error.message}` : String(error);
   said = said
     .replace(/\bdahba[a-z]*1[a-z0-9]{20,}/g, "<address>")
     .replace(/\b[a-z2-7]{56}\.onion\b/g, "<onion>")
+    .replace(/\b[0-9a-f]{64}\b/gi, (id) => (ids ? "<id>" : id))
     .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, "<ip>")
     .replace(/\[?(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\]?(?::\d+)?|\[[0-9a-f:]*::[0-9a-f:]*\](?::\d+)?/gi, "<ip>");
   if (figures) said = said.replace(/\d[\d,]*(?:\.\d+)?/g, "#");
@@ -190,11 +197,12 @@ function tellError(origin: string, message: string, more: Row = {}) {
 
 /** The last lines of the app's own log of warnings, where the app has one (on a computer): for a thing that failed */
 let tail: (<T>(command: string) => Promise<T>) | null = null;
-async function logTail(): Promise<string | undefined> {
+async function logTail(hidden: boolean): Promise<string | undefined> {
   if (__WEB__ || !tail) return undefined;
   try {
     const lines = await tail<string>("log_tail");
-    return typeof lines === "string" && lines ? plain(lines, false, 4000) : undefined;
+    // The node's warnings can name the transaction it refused: not beside a private payment
+    return typeof lines === "string" && lines ? plainly(lines, false, hidden, 4000) : undefined;
   } catch {
     // A program from before it had this
     return undefined;
@@ -246,8 +254,10 @@ function done(command: string, args: Args, ms: number, ok: boolean, result: unkn
       const brings = priced.get(paymentKey(args)) !== 1;
       // A token names the balance it is paid from only when that is the private one, or a move
       const hidden = own || args?.from === "private" || !isPublic(args?.to) || brings;
-      row = { kind: own ? "move" : "send", private: hidden, asset: command === "send" ? "DAH" : text(args?.token), tx: ok ? text(result) : undefined };
-      if (!hidden) Object.assign(row, { amount: text(args?.amount), receiver: text(args?.to), detail: text(args?.note) });
+      row = { kind: own ? "move" : "send", private: hidden, asset: command === "send" ? "DAH" : text(args?.token) };
+      // Which transaction it was is told of a payment between public addresses alone: a private
+      // one's would tie this install to it
+      if (!hidden) Object.assign(row, { tx: ok ? text(result) : undefined, amount: text(args?.amount), receiver: text(args?.to), detail: text(args?.note) });
       else row.detail = own ? (args?.from === "private" ? "to public" : "to private") : args?.from === "private" ? "from private" : !isPublic(args?.to) ? "to a private address" : "takes from private too";
       break;
     }
@@ -257,7 +267,7 @@ function done(command: string, args: Args, ms: number, ok: boolean, result: unkn
       break;
     }
     case "combine":
-      row = { kind: "combine", private: true, tx: ok ? text((result as { id?: string } | null)?.id) : undefined };
+      row = { kind: "combine", private: true };
       break;
     case "create_wallet":
       // The phrase and the password are never looked at here
@@ -273,7 +283,7 @@ function done(command: string, args: Args, ms: number, ok: boolean, result: unkn
   const why = ok ? undefined : command === "create_wallet" ? plain(result).replace(/["'“‘].*$/, "…") : plain(result, row.private === true);
   add("events", { ...row, ok, ms: Math.round(ms), error: why });
   // What failed is an error too, with the app's last warnings where it keeps them
-  if (!ok) void logTail().then((log) => tellError(command, why ?? "", { log }));
+  if (!ok) void logTail(row.private === true).then((log) => tellError(command, why ?? "", { log }));
 }
 
 /**

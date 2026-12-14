@@ -38,7 +38,9 @@ export function headers(nodes: string[], desks: string[] = Object.values(DESKS))
     "Cross-Origin-Resource-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
-    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    // The camera is the page's own to ask for, and no frame's: Send reads an address off a QR code
+    // with it, on a phone. Everything else a page could ask a device for is refused outright.
+    "Permissions-Policy": "camera=(self), microphone=(), geolocation=(), payment=(), usb=()",
     // "no-transform" tells the host to send the files as they are. Cloudflare otherwise writes the
     // tag of its own visitor counter into the page on the way out (seen on wallet.dahba.cash; the
     // policy above refused to load it, but nothing has to be added to this page at all). The rest

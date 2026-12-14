@@ -72,6 +72,161 @@ const outOfReach = (page) =>
     return lost;
   });
 
+/**
+ * The camera in Send. A phone's browser has the button and a computer's has none; the camera's
+ * picture takes the form's place and the window keeps its size; the address in a QR code held up
+ * to it goes into the box; Back, Escape and Cancel give the camera up and leave the window; a
+ * camera that is refused says so in the picture's place; and the camera is off whenever its
+ * picture is not on screen. The camera is a stand-in that shows the wallet's own Receive code.
+ * `own`: with the browser's reader of codes taken away, so the page's reader is the one tried
+ * (Safari has none to take away).
+ */
+async function scans(browser, name, phone, own = false) {
+  const tag = `${name}${phone ? ", phone" : ""}${own ? ", the page's own reader" : ""}:`;
+  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 780 } : { width: 1100, height: 800 }, hasTouch: phone });
+  if (own) await context.addInitScript(() => delete window.BarcodeDetector);
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message.slice(0, 140)));
+  const settle = () => page.waitForTimeout(250);
+  try {
+    await page.goto(`${base}?shell=web&network=main&reading=never`);
+    await page.locator("input[type=password]").first().fill(PASSWORD);
+    await page.keyboard.press("Enter");
+    await page.locator(".nav.active").waitFor();
+    await settle();
+    const button = page.locator("dialog[open] .form:not([inert] *) .address-input .scan");
+    if (!phone) {
+      await page.getByRole("button", { name: /^Send/ }).first().click();
+      await page.locator("dialog[open] .address-input input").first().waitFor();
+      check(`${tag} Send has no camera button where there is no touch screen`, (await button.count()) === 0);
+      await context.close();
+      return;
+    }
+    // The code the camera will be shown, and the address in it
+    await page.getByRole("button", { name: /^Receive/ }).first().click();
+    const code = page.locator("dialog[open] .qr svg").last();
+    await code.waitFor();
+    await settle();
+    const png = (await code.screenshot()).toString("base64");
+    const address = "dahba1qrxf48dgrdkjxllxczek3uweuldtan9nanzjsavk0ak9ynwn0zsayjjh7upez";
+    await page.locator("dialog[open] .close").click();
+    await settle();
+    await page.evaluate(async (png) => {
+      const code = await createImageBitmap(await (await fetch(`data:image/png;base64,${png}`)).blob());
+      const canvas = document.createElement("canvas");
+      canvas.width = 640;
+      canvas.height = 480;
+      const context = canvas.getContext("2d");
+      let turn = 0;
+      // A picture that changes a little each time, as a camera's does: a still one sends no frames
+      const draw = () => {
+        context.fillStyle = (turn += 1) % 2 ? "#6f7072" : "#707173";
+        context.fillRect(0, 0, 640, 480);
+        if (window.cameraSees === "nothing") return;
+        context.fillStyle = "#fff";
+        context.fillRect(150, 70, 340, 340);
+        context.imageSmoothingEnabled = false;
+        context.drawImage(code, 170, 90, 300, 300);
+      };
+      draw();
+      setInterval(draw, 60);
+      // What the camera sees changes at once: a picture that still held the code a moment after
+      // it was taken away was read, and the camera was gone before Back was pressed
+      window.cameraShows = (what) => {
+        window.cameraSees = what;
+        draw();
+      };
+      window.cameras = [];
+      navigator.mediaDevices.getUserMedia = async () => {
+        const camera = canvas.captureStream(15);
+        window.cameras.push(camera);
+        return camera;
+      };
+    }, png);
+    const camerasOff = () => page.evaluate(() => window.cameras.length > 0 && window.cameras.every((camera) => camera.getTracks().every((track) => track.readyState === "ended")));
+    const windowSize = async () => {
+      const box = await page.locator("dialog[open]").boundingBox();
+      return `${Math.round(box.width)}x${Math.round(box.height)}`;
+    };
+    const picture = page.locator("dialog[open] .scan-view");
+    const box = page.locator("dialog[open] .form:not([inert] *) .address-input input");
+
+    // A place to come back to, to see at the end what Back finds
+    await page.locator(".nav", { hasText: "Transactions" }).first().click();
+    await settle();
+    await page.locator(".nav", { hasText: "Home" }).first().click();
+    await settle();
+    await page.getByRole("button", { name: /^Send/ }).first().click();
+    await box.waitFor();
+    await settle();
+    check(`${tag} Send has the camera button`, (await button.count()) === 1 && (await button.isVisible()));
+    const before = await windowSize();
+    await page.evaluate(() => window.cameraShows("nothing"));
+    await button.click();
+    await picture.locator("video").waitFor();
+    await settle();
+    check(`${tag} the camera's picture takes the form's place and the window keeps its size`, (await windowSize()) === before && !(await box.isVisible()), `${before} then ${await windowSize()}`);
+    const lost = await outOfReach(page);
+    check(`${tag} with the camera on, nothing is cut off`, lost.length === 0, lost.join(", "));
+    await page.evaluate(() => window.cameraShows("code"));
+    await picture.waitFor({ state: "detached", timeout: 10000 }).catch(() => {});
+    check(`${tag} the address in the code goes into the box`, (await box.inputValue()) === address, await box.inputValue().catch(() => "no box"));
+    check(`${tag} and the camera is off`, await camerasOff());
+    check(`${tag} the window is the size it was`, (await windowSize()) === before, `${before} then ${await windowSize()}`);
+
+    await page.evaluate(() => window.cameraShows("nothing"));
+    await button.click();
+    await picture.locator("video").waitFor();
+    await settle();
+    await page.goBack();
+    await settle();
+    const after = async () => `${await page.locator("dialog[open]").count()} window, ${await picture.count()} picture, the box ${(await box.isVisible()) ? "seen" : "unseen"}, cameras ${(await camerasOff()) ? "off" : "on"}`;
+    const GIVEN_UP = "1 window, 0 picture, the box seen, cameras off";
+    check(`${tag} Back gives up the camera and the window stays`, (await after()) === GIVEN_UP, await after());
+    await button.click();
+    await picture.locator("video").waitFor();
+    await settle();
+    await page.keyboard.press("Escape");
+    await settle();
+    check(`${tag} so does Escape`, (await after()) === GIVEN_UP, await after());
+    await button.click();
+    await picture.locator("video").waitFor();
+    await page.locator("dialog[open] > .sheet > header .close").click();
+    await settle();
+    check(`${tag} the window's cross closes the window, and the camera is off`, (await page.locator("dialog[open]").count()) === 0 && (await camerasOff()));
+    await page.goBack();
+    await settle();
+    const at = await page.evaluate(() => `${document.querySelector(".nav.active")?.innerText.trim() ?? "?"}${location.hash}${document.querySelector("dialog[open]") ? " +window" : ""}`);
+    check(`${tag} and none of it leaves a step behind`, at === "Transactions#transactions", at);
+
+    await page.goto(`${base}?shell=web&network=main&reading=never`);
+    await page.locator("input[type=password]").first().fill(PASSWORD);
+    await page.keyboard.press("Enter");
+    await page.locator(".nav.active").waitFor();
+    await settle();
+    await page.evaluate(() => {
+      navigator.mediaDevices.getUserMedia = async () => {
+        throw new DOMException("refused", "NotAllowedError");
+      };
+    });
+    await page.getByRole("button", { name: /^Send/ }).first().click();
+    await box.waitFor();
+    await settle();
+    await button.click();
+    const said = picture.locator(".note.error");
+    await said.waitFor({ timeout: 4000 }).catch(() => {});
+    check(`${tag} a camera that is refused says so in the picture's place`, /camera/i.test(await said.innerText().catch(() => "")), await said.innerText().catch(() => "nothing said"));
+    await picture.getByRole("button", { name: "Cancel" }).click();
+    await settle();
+    check(`${tag} and Cancel goes back to the form`, (await picture.count()) === 0 && (await box.isVisible()));
+    check(`${tag} no error on the page`, errors.length === 0, errors.join(" | "));
+  } catch (error) {
+    check(`${tag} the camera's checks ran to their end`, false, error.message.split("\n")[0].slice(0, 200));
+  }
+  await context.close();
+}
+
 async function run(name, phone) {
   const browser = await playwright[name].launch(name === "webkit" && process.env.WEBKIT ? { executablePath: process.env.WEBKIT } : {});
   const page = await browser.newPage({ viewport: phone ? { width: 390, height: 780 } : { width: 1100, height: 800 } });
@@ -244,6 +399,9 @@ async function run(name, phone) {
   } catch (error) {
     check(`${tag} ran to its end`, false, `${error.message.split("\n")[0].slice(0, 200)} (at ${await at().catch(() => "?")})`);
   }
+  await scans(browser, name, phone);
+  // Chromium reads codes itself: the page's own reader, which an iPhone gets, is tried there too
+  if (phone && name === "chromium") await scans(browser, name, phone, true);
   await browser.close();
 }
 

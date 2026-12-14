@@ -43,6 +43,7 @@ import { type Account, type Deposit, type Info, type Network, type PayoutFee, ty
 import logo from "./logo.svg";
 import wordmark from "./wordmark.svg";
 import { type OnWay, forgetOnWay, isMadeUp, keepOnWay, lostNow, madeNow, makingAny, makingNow, notMadeNow, onWayNow, onWayOn, stillOnWay, watchOnWay } from "./onway";
+import { SCANS, Scan } from "./scan";
 
 /** The places the sidebar leads to */
 type View = "home" | "transactions" | "mining" | "settings";
@@ -152,6 +153,13 @@ const icons: Record<string, ReactNode> = {
     <>
       <circle cx="12" cy="12" r="9" />
       <path d="M12 11.2v5.3M12 7.7h.01" />
+    </>
+  ),
+  // Scan a QR code: the corners of a camera's frame around the squares of a code
+  scan: (
+    <>
+      <path d="M3.5 8V5.5a2 2 0 0 1 2-2H8M16 3.5h2.5a2 2 0 0 1 2 2V8M20.5 16v2.5a2 2 0 0 1-2 2H16M8 20.5H5.5a2 2 0 0 1-2-2V16" />
+      <path d="M8 8h2.6v2.6H8zM13.4 8H16v2.6h-2.6zM8 13.4h2.6V16H8zM13.6 13.6h.01M16 13.6h.01M13.6 16h.01M16 16h.01" strokeWidth="1.6" />
     </>
   ),
   // Another one in its place
@@ -2088,6 +2096,33 @@ const COIN_DECIMALS = 8;
  * `sizer`: the form alone, for another window to be as tall as this one (see `Stack`). `beside`: the
  * form of the window's other coin, for this one to be as tall as it.
  */
+/**
+ * The box an address is typed or pasted into. On a phone's or a tablet's browser it has the camera
+ * at its end (`SCANS`): a press on it is `onScan`, and the form puts `Scan` over itself.
+ */
+function AddressInput({ value, onChange, placeholder, missing, missed, disabled, onScan }: { value: string; onChange: (value: string) => void; placeholder: string; missing: boolean; missed: number; disabled: boolean; onScan: () => void }) {
+  return (
+    <div className={SCANS ? "address-input scans" : "address-input"}>
+      <input
+        className={`mono ${missedClass(missing, missed)}`}
+        placeholder={placeholder}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        spellCheck={false}
+        autoCapitalize="off"
+        autoCorrect="off"
+        disabled={disabled}
+        data-first
+      />
+      {SCANS && (
+        <button type="button" className="scan" onClick={onScan} disabled={disabled} aria-label="Scan a QR code">
+          <Icon name="scan" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** Whether Send pays privately, kept for the next time it opens: one pick for every coin */
 const SEND_PRIVATE = "dahba.send.private";
 
@@ -2125,6 +2160,8 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
     if (!sizer) void api.warmUp().catch(() => undefined);
   }, []);
   const [to, setTo] = useState("");
+  // The camera is over the form, looking for the QR code of an address
+  const [scanning, setScanning] = useState(false);
   const [amount, setAmount] = useState("");
   // The last price stays on screen while the next one is worked out, so the figures never blink.
   // `quoted` is the payment it was worked out for: only a price for what is on screen now is sent.
@@ -2369,7 +2406,7 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
   const body = (
     <form
       ref={form}
-      className="form"
+      className={scanning ? "form scanning" : "form"}
       onSubmit={(event) => {
         event.preventDefault();
         void send();
@@ -2402,17 +2439,7 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
             To
             {quote?.to_private && <Kind kind="private" />}
           </span>
-          <input
-            className={`mono ${missedClass(noAddress, missed)}`}
-            placeholder="Address"
-            value={to}
-            onChange={(event) => setTo(event.target.value)}
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            disabled={sending}
-            data-first
-          />
+          <AddressInput value={to} onChange={setTo} placeholder="Address" missing={noAddress} missed={missed} disabled={sending} onScan={() => setScanning(true)} />
         </label>
       )}
       <label className="field">
@@ -2457,6 +2484,15 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
         <p className={`note ${error ? "error" : ""}`}>{error || (several ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
         <Button busy={sending}>{title}</Button>
       </div>
+      {scanning && (
+        <Scan
+          onRead={(address) => {
+            setTo(address);
+            setScanning(false);
+          }}
+          onClose={() => setScanning(false)}
+        />
+      )}
     </form>
   );
   if (sizer) return body;
@@ -3212,6 +3248,8 @@ const SEND_CHAIN = "dahba.send.chain";
 function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, onClose }: { data: Overview; dollars: Dollars; coins: ReactNode; own?: boolean; sizer?: boolean; beside?: ReactNode; onClose: () => void }) {
   const { token, info, at, price } = dollars;
   const [to, setTo] = useState("");
+  // The camera is over the form, looking for the QR code of an address
+  const [scanning, setScanning] = useState(false);
   const [amount, setAmount] = useState("");
   // What paying out to the address costs, for an address of another chain
   const [payout, setPayout] = useState<PayoutFee | null>(null);
@@ -3487,7 +3525,7 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
   const body = (
     <form
       ref={form}
-      className="form"
+      className={scanning ? "form scanning" : "form"}
       onSubmit={(event) => {
         event.preventDefault();
         void send();
@@ -3519,17 +3557,7 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
           )}
           <label className="field">
             To
-            <input
-              className={`mono ${missedClass(noAddress, missed)}`}
-              placeholder={`${CHAIN_NAMES[chain]} address`}
-              value={to}
-              onChange={(event) => setTo(event.target.value)}
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              disabled={sending}
-              data-first
-            />
+            <AddressInput value={to} onChange={setTo} placeholder={`${CHAIN_NAMES[chain]} address`} missing={noAddress} missed={missed} disabled={sending} onScan={() => setScanning(true)} />
           </label>
         </>
       )}
@@ -3589,6 +3617,15 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
         <p className={`note ${error ? "error" : ""}`}>{error || (several ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
         <Button busy={sending}>{own ? "Move" : "Send"}</Button>
       </div>
+      {scanning && (
+        <Scan
+          onRead={(address) => {
+            setTo(address);
+            setScanning(false);
+          }}
+          onClose={() => setScanning(false)}
+        />
+      )}
     </form>
   );
   // The form alone, for the window of the other coin to be as tall as this one

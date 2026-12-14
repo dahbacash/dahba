@@ -105,6 +105,7 @@ try {
   check("the three payments that touch the private balance are told", hidden.length === 3 && hidden.every((row) => row.ok === true), JSON.stringify(hidden));
   check("one of them is the payment from the public balance that took the rest from the private one", hidden.some((row) => row.detail === "takes from private too"), hidden.map((row) => row.detail).join(" | "));
   check("a private payment is told without amount and receiver", hidden.every((row) => !("amount" in row) && !("receiver" in row)), JSON.stringify(hidden));
+  check("a private payment is told without its transaction", hidden.every((row) => !("tx" in row)) && events.filter((row) => row.kind === "move" || row.kind === "combine").every((row) => !("tx" in row)), JSON.stringify(hidden));
   const refused = rows("errors").find((row) => /Not enough funds/.test(row.message));
   check("what the wallet refused is told as an error, without its figures", refused?.origin === "quote" && !/\d/.test(refused.message), JSON.stringify(refused));
 
@@ -112,6 +113,7 @@ try {
   check("no word of the seed phrase was sent", !PHRASE.split(" ").some((word) => everything.includes(word)));
   check("the password was not sent", !everything.includes(PASSWORD));
   check("no private address was sent", !/dahba[a-z]*1z/.test(everything));
+  check("no transaction but the public payment's was sent", (everything.match(/\b[0-9a-f]{64}\b/gi) ?? []).every((id) => id === open?.tx), JSON.stringify(everything.match(/\b[0-9a-f]{64}\b/gi)));
   check("the private amounts were not sent", !everything.includes("7.25") && !everything.includes("3.75") && !everything.includes("2300.5") && !everything.includes("99999999"));
   check("a report is sent as plain text, so the browser asks nothing first", posts.every((post) => /^text\/plain/.test(post.type)));
   const first = told()[0];

@@ -692,6 +692,89 @@ textarea {
   line-height: 1.6;
 }
 
+/* The box of an address, with the camera at its end on a phone */
+.address-input {
+  position: relative;
+}
+
+.address-input.scans input {
+  padding-right: 46px;
+}
+
+.address-input .scan {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--muted);
+}
+
+.address-input .scan:hover:not(:disabled),
+.address-input .scan:active:not(:disabled) {
+  color: var(--text);
+}
+
+.address-input .scan svg {
+  width: 21px;
+  height: 21px;
+}
+
+/* The camera's picture, over a window's form and as large as it: the window keeps its size. The
+   form under it is out of sight and out of reach meanwhile. */
+.form.scanning {
+  position: relative;
+}
+
+.form.scanning > :not(.scan-view) {
+  visibility: hidden;
+}
+
+.scan-view {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  background: var(--panel);
+  outline: none;
+}
+
+.scan-picture {
+  position: relative;
+  flex: 1;
+  min-height: 180px;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  background: #000;
+  overflow: hidden;
+}
+
+.scan-picture video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Why there is no picture, in its place */
+.scan-picture .note {
+  position: relative;
+  margin: 0;
+  padding: 0 22px;
+  text-align: center;
+}
+
 .amount-input {
   position: relative;
 }

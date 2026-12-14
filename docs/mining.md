@@ -118,8 +118,10 @@ every 6,000 blocks that is one coin a payout for each address it names.
 The network changes its rules at set blocks now and then. A node or miner that was not
 updated in time is on a chain of its own from that block, and what it mines there is worth
 nothing. The app updates itself. For a rig, take the newest kit from https://dahba.cash/mining
-when one is out. The rule changes so far and their blocks are listed in
-[`review.md`](review.md).
+when one is out. Every release is posted at https://github.com/dahbacash/dahba/releases, and
+one that changes the rules names the block it changes them at: watch the repository there
+(Watch, Custom, Releases) to be told by mail. The rule changes so far and their blocks are
+listed in [`review.md`](review.md).
 
 ## Questions
 

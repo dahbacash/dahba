@@ -1318,9 +1318,11 @@ more place its pages may talk to).
   and one line a day while it runs, never a row per block. On a computer, the
   end of the node's log of warnings goes with a failure.
 - **What is never told.** The seed phrase, a password, a key, a balance. The
-  amount and the receiver of a payment that touches the private balance: such
-  a payment is told as made or failed, with its transaction, and no more, and
-  the figures in what the wallet said about it are taken out. A payment between
+  amount, the receiver and the transaction of a payment that touches the
+  private balance: such a payment is told as made or failed, and no more, so
+  that no report ties an install to a private transaction on the chain. The
+  figures and any transaction named in what the wallet said about it are taken
+  out, and the server drops a transaction an older app still sends with one. A payment between
   public addresses is on the chain for anyone, and is told as it is there.
   Addresses and internet addresses inside error words and log lines are
   replaced before anything is sent.
@@ -1330,7 +1332,8 @@ more place its pages may talk to).
 - **The server** keeps the country and the provider's name of the connection a
   report came on, and not its address: only the address scrambled with a key
   that is written down nowhere, to tell several installs on one connection.
-  Reports are deleted after 90 days; the counts of a day are kept.
+  Reports are deleted after 90 days, and so is an install that sent none for
+  90 days; the counts of a day are kept.
 - **Nothing depends on it.** A report waits a few seconds for others, is sent
   once, and is dropped if it cannot be. Switched off, nothing is sent and
   nothing is kept to be sent later. The screens run for development or driven

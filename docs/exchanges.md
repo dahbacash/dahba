@@ -80,7 +80,9 @@ if it should take connections.
 The node is ready when `getBlockDagInfo` shows the chain moving and `getSyncStatus` says it is
 synced. The network changes its rules at set blocks now and then, and a node that was not
 updated in time follows another chain. Keep the node up to date: the newest one is at
-https://dahba.cash/run-a-node.
+https://dahba.cash/run-a-node. Every release is posted at
+https://github.com/dahbacash/dahba/releases, and one that changes the rules names the block it
+changes them at. Watch the repository there (Watch, Custom, Releases) to be told by mail.
 
 ## 2. `dahba-signer`
 
