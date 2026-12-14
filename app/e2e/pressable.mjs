@@ -299,7 +299,7 @@ for (const [name, width, height, query, surface] of [
       const tall = (await open.boundingBox()).height;
       const pressed = Date.now();
       await form.locator(".foot .btn").click({ timeout: 5000 });
-      await open.locator(".done").waitFor({ timeout: 15000 });
+      await open.locator(SHOWN_END).waitFor({ timeout: 15000 });
       const turned = Date.now() - pressed;
       // Where everything stands, once what comes in softly has come in
       const places = () =>
@@ -358,6 +358,10 @@ for (const [name, width, height, query, surface] of [
 // turns down brings the form back with the reason while the window is open, and with the window
 // closed its line says "Not sent" and why.
 const PAID = "dahba1qr0lr4ml9fn3chekrqmjdkergxl93l4wrk3dankcgvjq776s9wn9jkdskewva";
+// The end a paying window shows once it was pressed. (Its form holds the same end unseen, and
+// that of its other coin, for the window to be as tall as them from the start: `.done` alone
+// finds those too.)
+const SHOWN_END = ".sheet > .form > .done";
 const sends = async (page, query) => {
   await page.goto(`${base}?${WALLET}&${query}`);
   await page.locator(".page .actions.four").waitFor({ timeout: 8000 });
@@ -427,8 +431,8 @@ part(async (check) => {
   const said = "a payment in several transactions that stops part of the way";
   try {
     let open = await sends(page, "making=1200&send=partly");
-    await open.locator(".done").waitFor({ timeout: 2000 });
-    await open.locator(".done").waitFor({ state: "detached", timeout: 5000 });
+    await open.locator(SHOWN_END).waitFor({ timeout: 2000 });
+    await open.locator(SHOWN_END).waitFor({ state: "detached", timeout: 5000 });
     await page.waitForTimeout(700);
     const back = await open.evaluate((dialog) => ({ text: dialog.innerText, amount: dialog.querySelector(".amount-input input")?.value ?? "" }));
     check(`${said}: with the window open, the form is back with what is left as its amount and says how much went`, back.amount.replaceAll(",", "") === "833.33333334" && back.text.includes("416.66666666 DAH of 1250 DAH was sent") && back.text.includes("833.33333334 DAH was not sent"), `${back.amount} / ${back.text.replaceAll("\n", " | ")}`);
@@ -451,11 +455,11 @@ part(async (check) => {
   const said = "a payment the node turns down";
   try {
     let open = await sends(page, "making=1200&send=refused");
-    await open.locator(".done").waitFor({ timeout: 2000 });
+    await open.locator(SHOWN_END).waitFor({ timeout: 2000 });
     const tall = (await open.boundingBox()).height;
-    await open.locator(".done").waitFor({ state: "detached", timeout: 5000 });
+    await open.locator(SHOWN_END).waitFor({ state: "detached", timeout: 5000 });
     await page.waitForTimeout(400);
-    const back = await open.evaluate((dialog) => ({ text: dialog.innerText, done: !!dialog.querySelector(".done"), tall: dialog.getBoundingClientRect().height, amount: dialog.querySelector(".amount-input input")?.value ?? "" }));
+    const back = await open.evaluate((dialog) => ({ text: dialog.innerText, done: !!dialog.querySelector(".sheet > .form > .done"), tall: dialog.getBoundingClientRect().height, amount: dialog.querySelector(".amount-input input")?.value ?? "" }));
     check(`${said}: with the window open, the form is back with the reason and what was typed`, !back.done && back.text.includes("The node did not take the payment") && back.amount.replaceAll(",", "") === "1250" && Math.abs(back.tall - tall) <= 1, `${back.amount} / ${tall} then ${back.tall}`);
     await page.locator(".nav", { hasText: "Transactions" }).first().click({ force: true }).catch(() => {});
     open = await sends(page, "making=1200&send=refused");
@@ -499,6 +503,46 @@ for (const action of ["Move", "Send", "Receive"]) part(async (check) => {
   await page.close();
 });
 
+// At the press the form gives way to the window's end (a ring, the amount, what it cost, the
+// transaction), which has more lines than a short form: Send once grew by 50px and Move by 66px
+// under the hand, in a wallet with no dollars beside its coins, and Move by 2px in one with them.
+// The window is as tall as its end from the moment it opens.
+for (const [wallet, query] of [["a wallet without dollars", "password=none&network=main"], ["a wallet with dollars", WALLET]]) part(async (check) => {
+  for (const [where, width, height, shell] of [["the window", 1080, 720, ""], ["the popup", 380, 600, "shell=web&"]]) {
+    for (const [action, coin] of [["Send", "DAH"], ["Move", "DAH"], ["Send", "USDC"], ["Move", "USDC"]]) {
+      if (coin === "USDC" && wallet === "a wallet without dollars") continue;
+      const said = `${wallet}, ${where}: ${action} of ${coin} is as tall at the press and at its end as it opened`;
+      const page = await browser.newPage({ viewport: { width, height } });
+      try {
+        await page.goto(`${base}?${shell}${query}&making=900`);
+        await page.locator(".page .actions .btn", { hasText: action }).first().click({ timeout: 8000 });
+        const open = page.locator("dialog[open]");
+        const tall = () => open.evaluate((dialog) => dialog.getBoundingClientRect().height);
+        await page.waitForTimeout(600);
+        if (coin === "USDC") {
+          await open.locator(".segments button", { hasText: "USDC" }).first().click({ timeout: 5000 });
+          await page.waitForTimeout(300);
+        }
+        const opened = await tall();
+        if (action === "Send") await open.locator("input.mono:visible").first().fill(PAID);
+        await open.locator(".amount-input input:visible").first().fill("5");
+        await page.waitForTimeout(1200);
+        const filled = await tall();
+        await open.locator("form:visible .foot .btn").first().click({ timeout: 5000 });
+        await open.locator(SHOWN_END).waitFor({ timeout: 4000 });
+        const pressed = await tall();
+        await open.locator(".done h1", { hasText: action === "Send" ? "Sent" : "Moved" }).waitFor({ timeout: 15000 });
+        await page.waitForTimeout(600);
+        const ended = await tall();
+        check(said, [filled, pressed, ended].every((now) => Math.abs(now - opened) < 0.5), `${opened}px, filled in ${filled}px, at the press ${pressed}px, at its end ${ended}px`);
+      } catch (error) {
+        check(`${said}: ran to its end`, false, error.message.split("\n")[0].slice(0, 200));
+      }
+      await page.close();
+    }
+  }
+});
+
 /* ---------- a button says its own work ---------- */
 
 // Unlock, Send, Move, Swap and the wallet's first buttons show their work in themselves (`Button`):
@@ -525,7 +569,7 @@ part(async (check) => {
     await page.waitForTimeout(700);
     const look = await form.locator(".btn.working").evaluate((button) => ({
       ring: getComputedStyle(button.querySelector(".ring")).opacity,
-      words: getComputedStyle(button.querySelector(".words")).opacity,
+      words: getComputedStyle(button.querySelector(".says")).opacity,
       button: getComputedStyle(button).opacity,
       off: button.disabled,
     })).catch(() => null);

@@ -45,6 +45,7 @@ import { type Account, type Deposit, type Info, type Network, type PayoutFee, ty
 import logo from "./logo.svg";
 import wordmark from "./wordmark.svg";
 import { type OnWay, forgetOnWay, isMadeUp, keepOnWay, lostNow, madeNow, makingAny, makingNow, notMadeNow, onWayNow, onWayOn, partlyMadeNow, stillOnWay, watchOnWay } from "./onway";
+import { PULLS, pullToRefresh } from "./pull";
 import { SCANS, Scan } from "./scan";
 
 /** The places the sidebar leads to */
@@ -86,6 +87,9 @@ export type Extras = {
    */
   forgot?: () => void;
 };
+
+// On a touch screen the page is loaded again at a pull down from its top
+if (PULLS) pullToRefresh();
 
 const BALANCES = ["public", "private"] as const;
 
@@ -930,17 +934,27 @@ function Outcome({ title, state = "done", progress, icon = "send", children }: {
 
 /**
  * A window's form with, unseen in the same place, the form the window shows for its other coin
- * (`beside`): the window is as tall as the taller of the two, whatever is in them, so it does not
- * change size when the coin is switched. Nothing of the unseen one can be reached.
+ * (`beside`) and what the window turns into at the press (`end`): the window is as tall as the
+ * tallest of them, whatever is in them, so it does not change size when the coin is switched, nor
+ * when the payment goes out. Nothing of the unseen ones can be reached.
  */
-function Stack({ beside, children }: { beside?: ReactNode; children: ReactNode }) {
-  if (!beside) return <>{children}</>;
+function Stack({ beside, end, unseen = false, children }: { beside?: ReactNode; end?: ReactNode; unseen?: boolean; children: ReactNode }) {
+  if (!beside && !end) return <>{children}</>;
   return (
-    <div className="stack">
+    // (`unseen`: the whole of it is another window's sizer. It has a name of its own, so that
+    // `.stack > .form` stays the one form that is there to be filled in)
+    <div className={unseen ? "pile" : "stack"}>
       {children}
-      <div className="sizer" aria-hidden inert>
-        {beside}
-      </div>
+      {beside && (
+        <div className="sizer" aria-hidden inert>
+          {beside}
+        </div>
+      )}
+      {end && (
+        <div className="sizer" aria-hidden inert>
+          {end}
+        </div>
+      )}
     </div>
   );
 }
@@ -2365,18 +2379,21 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
   // What the typed amount is worth, beside it in its box
   const typedWorth = worthOf(amount, worth);
 
-  if (stage === "sent") {
+  // What the window turns into at the press. `unseen`: under the form, where it only gives the
+  // window its height (see `Stack`): the end has more lines than a short form, and a window that
+  // opened as tall as its form grew by them under the hand when the payment went out.
+  const end = (unseen = false) => {
     // The node has it; it is done when the chain has taken it in. The node says so within a second
     // (`landed`), and the activity shows it once the wallet has read that far, some seconds later.
     // Before that the wallet is still making it (`sentId` is empty): nothing was sent yet, and it says so
     const made = sentId !== "";
     const landed = made && ((data.landed ?? []).includes(sentId) || data.activity.some((row) => row.id === sentId));
     return (
-      <Dialog onClose={onClose}>
-        <div className="form" style={{ minHeight: formHeight }}>
+      <>
+        <div className="form" style={unseen ? undefined : { minHeight: formHeight }}>
           <Outcome title={landed ? (own ? "Moved" : "Sent") : made ? "On its way" : own ? "Moving" : "Sending"} state={landed ? "done" : "coming"} icon={own ? "move" : "send"}>
             <div className="sum">
-              <Amount value={amount} price={worth} />
+              <Amount value={unseen ? amount || "0" : amount} price={worth} />
             </div>
             {own && (
               <div className="muted">
@@ -2427,9 +2444,10 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
             </button>
           </div>
         </div>
-      </Dialog>
+      </>
     );
-  }
+  };
+  if (stage === "sent") return <Dialog onClose={onClose}>{end()}</Dialog>;
 
   const body = (
     <form
@@ -2523,10 +2541,18 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
       )}
     </form>
   );
-  if (sizer) return body;
+  // (as a sizer: the form and its end, for the window of the other coin to be as tall as both)
+  if (sizer)
+    return (
+      <Stack unseen end={end(true)}>
+        {body}
+      </Stack>
+    );
   return (
     <Dialog title={title} busy={sending} onClose={onClose}>
-      <Stack beside={beside}>{body}</Stack>
+      <Stack beside={beside} end={end(true)}>
+        {body}
+      </Stack>
     </Dialog>
   );
 }
@@ -3463,7 +3489,9 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
   // Coins that go along with the dollars, where the payment carries some
   const under = shown !== null && shown.under !== "0" && !shown.under.startsWith("-");
 
-  if (stage === "sent") {
+  // What the window turns into at the press. `unseen`: under the form, where it only gives the
+  // window its height (see `Stack`)
+  const end = (unseen = false) => {
     const paid = out?.status === "paid";
     const held = out?.status === "held" ? out.why || "It was not paid out." : "";
     const confirming = out?.status === "confirming" ? out : null;
@@ -3471,8 +3499,8 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
     const made = sentId !== "";
     const title = !made ? (own ? "Moving" : "Sending") : own ? "Moved" : !payout ? "Sent" : paid ? "Paid" : held ? "Not paid" : "On its way";
     return (
-      <Dialog onClose={onClose}>
-        <div className="form" style={{ minHeight: formHeight }}>
+      <>
+        <div className="form" style={unseen ? undefined : { minHeight: formHeight }}>
           <Outcome
             title={title}
             state={!made ? "coming" : !payout || paid ? "done" : held ? "failed" : "coming"}
@@ -3546,9 +3574,10 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
             </button>
           </div>
         </div>
-      </Dialog>
+      </>
     );
-  }
+  };
+  if (stage === "sent") return <Dialog onClose={onClose}>{end()}</Dialog>;
 
   const body = (
     <form
@@ -3656,11 +3685,18 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
       )}
     </form>
   );
-  // The form alone, for the window of the other coin to be as tall as this one
-  if (sizer) return body;
+  // The form and its end, for the window of the other coin to be as tall as both
+  if (sizer)
+    return (
+      <Stack unseen end={end(true)}>
+        {body}
+      </Stack>
+    );
   return (
     <Dialog title={own ? "Move" : "Send"} busy={sending} onClose={onClose}>
-      <Stack beside={beside}>{body}</Stack>
+      <Stack beside={beside} end={end(true)}>
+        {body}
+      </Stack>
     </Dialog>
   );
 }

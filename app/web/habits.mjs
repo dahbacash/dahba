@@ -318,6 +318,97 @@ async function zooms(browser, name) {
   await context.close();
 }
 
+/**
+ * Pull down to refresh. On a touch screen a finger that drags down from the top of the page
+ * brings the coin with it, and letting go past the mark loads the page again, at the place it
+ * was: on the wallet's screens and on the locked one. A short pull, a drag upward, a pull in a
+ * window over the page and a pull on a list that was scrolled down load nothing. Without a touch
+ * screen there is no such thing.
+ */
+async function pulls(browser, name, phone) {
+  const tag = `${name}${phone ? ", phone" : ""}:`;
+  const context = await browser.newContext({ viewport: phone ? { width: 390, height: 780 } : { width: 1100, height: 800 }, hasTouch: phone });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message.slice(0, 140)));
+  /** A finger down at `from`, dragged to `to` (heights on the screen) on `on`, and lifted: whether the page under it was held still */
+  const drag = (from, to, on = ".content") =>
+    page.evaluate(
+      ([from, to, on]) => {
+        const target = document.querySelector(on) ?? document.body;
+        const send = (type, y) => {
+          const event = new Event(type, { bubbles: true, cancelable: true });
+          Object.defineProperty(event, "touches", { value: type === "touchend" ? [] : [{ clientX: 195, clientY: y }] });
+          target.dispatchEvent(event);
+          return event.defaultPrevented;
+        };
+        let held = false;
+        send("touchstart", from);
+        const step = to > from ? 10 : -10;
+        for (let y = from + step; step > 0 ? y <= to : y >= to; y += step) held = send("touchmove", y) || held;
+        send("touchend", to);
+        return held;
+      },
+      [from, to, on],
+    );
+  /** Whether the page was loaded again since `stays` */
+  const stays = () => page.evaluate(() => (window.stayed = true));
+  const loadedAgain = async (within = 900) => {
+    await page.waitForFunction(() => !window.stayed, null, { timeout: within }).catch(() => {});
+    return !(await page.evaluate(() => window.stayed).catch(() => false));
+  };
+  const open = async () => {
+    await page.locator("input[type=password]").first().fill(PASSWORD);
+    await page.keyboard.press("Enter");
+    await page.locator(".nav.active").waitFor();
+    await page.waitForTimeout(250);
+  };
+  try {
+    await page.goto(`${base}?shell=web&network=main&reading=never`);
+    await open();
+    if (!phone) {
+      await stays();
+      await drag(300, 520);
+      check(`${tag} without a touch screen a drag down loads nothing`, !(await loadedAgain()) && (await page.locator(".pull").count()) === 0);
+      await context.close();
+      return;
+    }
+    await stays();
+    await drag(300, 370);
+    check(`${tag} a short pull loads nothing, and the coin goes back`, !(await loadedAgain()) && (await page.locator(".pull").evaluate((mark) => mark.style.getPropertyValue("--pulled"))) === "0px");
+    check(`${tag} a drag upward is the page's own`, !(await drag(420, 300)) && !(await loadedAgain(400)));
+    await page.locator(".actions .btn", { hasText: "Send" }).first().click();
+    await page.locator("dialog[open] .sheet").waitFor();
+    check(`${tag} a pull in a window over the page loads nothing`, !(await drag(300, 520, "dialog[open] .sheet")) && !(await loadedAgain(400)) && (await page.locator("dialog[open]").count()) === 1);
+    await page.keyboard.press("Escape");
+    await page.locator("dialog[open]").waitFor({ state: "detached" });
+    await page.locator(".nav", { hasText: "Settings" }).first().click();
+    await page.waitForTimeout(250);
+    await page.setViewportSize({ width: 390, height: 480 });
+    const scrolled = await page.evaluate(() => {
+      const list = document.querySelector(".content");
+      list.scrollTop = 60;
+      return list.scrollTop;
+    });
+    check(`${tag} a list that was scrolled down scrolls back first`, scrolled > 0 && !(await drag(200, 420)) && !(await loadedAgain(400)), `scrolled ${scrolled}`);
+    await page.setViewportSize({ width: 390, height: 780 });
+    await page.evaluate(() => (document.querySelector(".content").scrollTop = 0));
+    await stays();
+    const held = await drag(300, 520);
+    const again = await loadedAgain(5000);
+    check(`${tag} a pull down from the top holds the page still and loads it again`, held && again, `${held ? "held" : "not held"}, ${again ? "loaded" : "not loaded"}`);
+    await page.locator("input[type=password]").first().waitFor();
+    check(`${tag} at the place it was`, (await page.evaluate(() => location.hash)) === "#settings", await page.evaluate(() => location.hash));
+    await stays();
+    await drag(300, 520, "body");
+    check(`${tag} the locked screen is pulled as well`, await loadedAgain(5000));
+    check(`${tag} no error on the page`, errors.length === 0, errors.join(" | "));
+  } catch (error) {
+    check(`${tag} the pull's checks ran to their end`, false, error.message.split("\n")[0].slice(0, 200));
+  }
+  await context.close();
+}
+
 async function run(name, phone) {
   const browser = await playwright[name].launch(name === "webkit" && process.env.WEBKIT ? { executablePath: process.env.WEBKIT } : {});
   const page = await browser.newPage({ viewport: phone ? { width: 390, height: 780 } : { width: 1100, height: 800 } });
@@ -507,6 +598,7 @@ async function run(name, phone) {
   }
   await scans(browser, name, phone);
   if (phone) await zooms(browser, name);
+  await pulls(browser, name, phone);
   // Chromium reads codes itself: the page's own reader, which an iPhone gets, is tried there too
   if (phone && name === "chromium") await scans(browser, name, phone, true);
   await browser.close();

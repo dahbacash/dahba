@@ -47,6 +47,99 @@ body {
   }
 }
 
+/*
+ * Pull down to refresh (src/pull.ts): the coin comes down from the top edge with the finger,
+ * turning once on its way and catching the light. Past the mark it is whole and lit; let go there
+ * and it keeps turning until the page is back.
+ */
+.pull {
+  --pulled: 0px;
+  --part: 0;
+  position: fixed;
+  top: env(safe-area-inset-top, 0px);
+  left: 50%;
+  z-index: 60;
+  width: 46px;
+  height: 46px;
+  margin-left: -23px;
+  pointer-events: none;
+  opacity: min(1, calc(var(--part) * 1.6));
+  transform: translateY(calc(var(--pulled) * 1.25 - 58px));
+  transition:
+    transform 0.22s ease-out,
+    opacity 0.22s ease-out;
+  perspective: 260px;
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.55));
+}
+
+/* Under the finger it follows at once */
+.pull.held {
+  transition: none;
+}
+
+.pull-coin {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  overflow: hidden;
+  transform: rotateY(calc((1 - var(--part)) * -180deg)) scale(calc(0.7 + var(--part) * 0.3));
+}
+
+.pull-coin img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* The light that passes over the coin as it comes down */
+.pull-coin span {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(115deg, transparent 38%, rgba(255, 255, 255, 0.85) 50%, transparent 62%) no-repeat;
+  background-size: 260% 100%;
+  background-position: calc(100% - var(--part) * 62%) 0;
+  mix-blend-mode: screen;
+}
+
+.pull.ready .pull-coin {
+  box-shadow: inset 0 0 0 1.5px rgba(255, 246, 190, 0.9);
+}
+
+.pull.going {
+  --pulled: 70px;
+  --part: 1;
+}
+
+.pull.going .pull-coin {
+  animation: pull-turn 0.9s linear infinite;
+}
+
+.pull.going .pull-coin span {
+  animation: pull-light 0.9s linear infinite;
+}
+
+@keyframes pull-turn {
+  to {
+    transform: rotateY(360deg);
+  }
+}
+
+@keyframes pull-light {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pull.going .pull-coin {
+    animation: none;
+  }
+}
+
 /* A page has no window buttons to clear */
 .sidebar {
   padding-top: 22px;

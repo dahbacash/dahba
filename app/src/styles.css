@@ -553,7 +553,7 @@ button {
   position: relative;
 }
 
-.btn.works > .words {
+.btn.works > .says {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -586,7 +586,7 @@ button {
   transition: filter 0.15s ease-in 0.15s;
 }
 
-.btn.working > .words {
+.btn.working > .says {
   opacity: 0;
   transition: opacity 0.15s ease-in 0.15s;
 }
@@ -1422,13 +1422,15 @@ textarea {
   padding: 18px 22px var(--under);
 }
 
-/* A form and, unseen in the same place, the form of the window's other coin: the window is as tall
-   as the taller of the two */
-.stack {
+/* A form and, unseen in the same place, the form of the window's other coin and what the window
+   turns into at the press: the window is as tall as the tallest of them */
+.stack,
+.pile {
   display: grid;
 }
 
-.stack > * {
+.stack > *,
+.pile > * {
   grid-area: 1 / 1;
   min-width: 0;
 }
@@ -1436,6 +1438,12 @@ textarea {
 .stack > .sizer {
   visibility: hidden;
   pointer-events: none;
+}
+
+/* What is unseen moves nothing either: no ring turns there, nothing comes in */
+.stack > .sizer * {
+  animation: none !important;
+  transition: none !important;
 }
 
 /* The shorter of the two keeps its button at the foot of the window */

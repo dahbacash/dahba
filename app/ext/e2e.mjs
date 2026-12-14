@@ -14,7 +14,7 @@
 // Everything it starts it stops, and its files live in $E2E_DIR (default: a new temp folder).
 
 import { spawn, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, openSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, openSync, writeFileSync, rmSync, existsSync, readSync, closeSync, fstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -32,6 +32,10 @@ const extension = path.join(dir, "extension");
 // Two of these at once on one computer (two checkouts, each testing its own change) took each
 // other's node: E2E_PORTS=<number> moves every port of this one up by that much
 const MOVED = Number(process.env.E2E_PORTS ?? 0) || 0;
+// How many threads mine. Every wait here is a count of blocks (a reward can be spent after some
+// hundred, a wallet shows a payment thirty behind the newest), so the miner's speed is the test's.
+// The network makes ten blocks a second; four threads here make two to three.
+const MINERS = Number(process.env.E2E_MINERS ?? 4) || 4;
 const PORTS = Object.fromEntries(Object.entries({ p2p: 46711, grpc: 46710, borsh: 47710, stratum: 45655, prom: 42214 }).map(([name, port]) => [name, port + MOVED]));
 const NODE = `ws://127.0.0.1:${PORTS.borsh}`;
 const PASSWORD = "correct horse battery";
@@ -89,7 +93,7 @@ instances:
   );
   return start("bridge", path.join(bin, "stratum-bridge"), [
     "--config", "bridge.yaml", "--node-mode", "external", "--mine-when-not-synced",
-    "--internal-cpu-miner", "--internal-cpu-miner-address", miningKey, "--internal-cpu-miner-threads", "1",
+    "--internal-cpu-miner", "--internal-cpu-miner-address", miningKey, "--internal-cpu-miner-threads", String(MINERS),
   ]);
 }
 
@@ -204,13 +208,54 @@ async function balances(page) {
 // E2E_PATIENCE=3 waits three times as long (as web/e2e.mjs does)
 const PATIENCE = Number(process.env.E2E_PATIENCE ?? 1) || 1;
 
+// What the node has taken in so far, by its log: how many blocks, and when the last one came
+const chain = { blocks: 0, last: 0, read: 0, rest: "" };
+function chainNow() {
+  const file = path.join(dir, "node.log");
+  if (!existsSync(file)) return chain;
+  const log = openSync(file, "r");
+  try {
+    const size = fstatSync(log).size;
+    if (size > chain.read) {
+      const more = Buffer.alloc(size - chain.read);
+      readSync(log, more, 0, more.length, chain.read);
+      chain.read = size;
+      const lines = (chain.rest + more.toString("utf8")).split("\n");
+      chain.rest = lines.pop();
+      for (const line of lines) {
+        const found = /^(\S+) (\S+) .*Accepted (?:(\d+) blocks|block) /.exec(line);
+        if (!found) continue;
+        chain.blocks += Number(found[3] ?? 1);
+        chain.last = Date.parse(`${found[1]}T${found[2]}`) || Date.now();
+      }
+    }
+  } finally {
+    closeSync(log);
+  }
+  return chain;
+}
+// Blocks a second from a miner that gets its share of the computer. Nearly every wait here is a
+// count of blocks. Beside heavy builds the miner makes them slowly, and a wait counted in
+// seconds alone then fails for the computer's sake and the whole test starts over. So a wait's
+// time is up only when the chain has also made the blocks it makes in that time at ease, or has
+// stood still for a minute, or six times the time has gone by.
+const AT_EASE = 1;
+
 async function until(what, check, timeout = 180_000) {
   const begun = Date.now();
+  const had = chainNow().blocks;
   timeout *= PATIENCE;
   for (;;) {
     const value = await check();
     if (value) return value;
-    if (Date.now() - begun > timeout) throw new Error(`Waited ${timeout / 1000}s for: ${what}`);
+    const waited = Date.now() - begun;
+    if (waited > timeout) {
+      const now = chainNow();
+      const made = now.blocks - had;
+      if (made >= (timeout / 1000) * AT_EASE || Date.now() - now.last > 60_000 || waited > timeout * 6) {
+        throw new Error(`Waited ${Math.round(waited / 1000)}s and ${made} blocks for: ${what}`);
+      }
+    }
     await sleep(500);
   }
 }

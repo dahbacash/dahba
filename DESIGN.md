@@ -2326,6 +2326,12 @@ seconds.
   that stay without the coin pick until they are opened again: taken on in the
   open window, its row made Move 66px taller under the hand (found by the
   Windows window test on December 13, 2026).
+  The window is also as tall as its own end from the start. At the press the
+  form gives way to a ring, the amount, what it cost and the transaction, which
+  is more lines than a short form has, so Send and Move grew under the hand
+  when the payment went out. The form holds that end unseen in its place
+  (`end` of `Stack` in `app/src/App.tsx`), as it holds the form of the
+  window's other coin.
 - **Relay right after sync.** In the pruning-sync test, a transaction submitted
   to the node that had just finished syncing reached its own mempool but was not
   passed on to its peer within five seconds. Both nodes accept the transaction
@@ -2389,14 +2395,35 @@ cargo test --release -p dahba-app
   (`app/web/build-engine.sh --threads`) and `dahbad` and `stratum-bridge`
   built with the feature `rkstratum_cpu_miner`.
 
-Always test with `--release`: creating a proof takes minutes without
-optimizations.
+Always test with optimizations (`--release`, or the tests' own settings below):
+creating a proof takes minutes without them.
 
 Every package's tests except the app's, 85 test programs:
 
 ```
-cargo test --release --workspace --exclude dahba-app --lib --bins --tests
+testing/tests.sh                       # all of them
+testing/tests.sh -p dahba-shielded     # one package; what follows is cargo test's own
 ```
+
+`testing/tests.sh` is `cargo test --release --workspace --exclude dahba-app --lib --bins --tests`
+with link-time optimization off (`CARGO_PROFILE_RELEASE_LTO=off`), as GitHub runs it. That pass
+optimizes each program as a whole, and every one of the 85 test programs took it after any change:
+the code, the overflow checks and the tests are the same without it, and the build is a fraction
+of what it was. It builds into `target/tests`, so the tests and the programs that ship
+(`target/release`) do not rebuild each other's libraries. `cargo test --release ...` by itself
+still works and proves the same; it is the slow build.
+
+Where several work copies build on one computer:
+
+- `testing/worktree.sh <name>` makes a work copy whose build folders start as copies of the newest
+  ones another work copy has, so that its first build is of this repository's own code alone and
+  not of the libraries from outside.
+- `testing/turn.sh <command>` runs a heavy command when it is its turn: two run at a time, one
+  more waits and says for which. `testing/tests.sh` takes a turn by itself; `app/release.sh`
+  takes one and never waits.
+- The tests on a real node (`app/web/e2e.mjs`, `app/ext/e2e.mjs`) wait for blocks at every step:
+  for a reward that can be spent, and for the thirty blocks a wallet stays behind before it shows
+  a payment. Their miner runs on four threads (`E2E_MINERS`), which is what sets how long they take.
 
 ### Libraries with known faults
 

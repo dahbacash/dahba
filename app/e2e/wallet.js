@@ -155,7 +155,8 @@
   // but this app, so the block is mined here, behind the open window, through the backend.
   const landedAs = async (title) => {
     // The window says "Sending" or "Moving" from the press, while the payment is made behind it
-    await until("the payment to go out", () => one("dialog .done") && !["Sending", "Moving"].includes(text(one("dialog h1"))), 180000);
+    // (the end the window shows, not the unseen one its form holds for its height)
+    await until("the payment to go out", () => one("dialog .sheet > .form > .done") && !["Sending", "Moving"].includes(text(one("dialog h1"))), 180000);
     const reads = () => text(one("dialog h1"));
     for (let blocks = 0; reads() !== title; blocks++) {
       if (reads() !== "On its way") throw new Error(`the window reads "${reads()}", not "On its way" or "${title}"`);
@@ -470,7 +471,8 @@
       await type(await until("the words box", () => one("textarea")), `${EXPECT.phrase} ${EXPECT.phrase}`);
       await press(".btn", "Restore wallet");
       await until("a refusal of 24 words", () => one(".note.error") && note() === "A seed phrase has 12 words.", 10000);
-      await type(one("textarea"), "not a real phrase at all but twelve words long it is so");
+      // (twelve words, none of them a seed phrase's: one more or less would be the refusal above)
+      await type(one("textarea"), "not a real phrase at all but twelve words long it is");
       await press(".btn", "Restore wallet");
       const refused = await until("a refusal of wrong words", () => one(".note.error") && note() !== "A seed phrase has 12 words." && note(), 10000);
       await type(one("textarea"), EXPECT.phrase);
