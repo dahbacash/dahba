@@ -9,7 +9,7 @@ use crate::{
     wallet_token_tests::{coins, confirm, pay},
 };
 use dahba_keeper::{Ask, Keeper, Part, Refusal, Step, read_back};
-use dahba_wallet::{Destination, Kind, Source, State, TokenFrom, TokenPlan, TokenStep, Wallet, new_phrase};
+use dahba_wallet::{CARRY, Destination, Kind, Source, State, TokenFrom, TokenPlan, TokenStep, Wallet, new_phrase};
 use kaspa_grpc_client::GrpcClient;
 use kaspa_addresses::{Address, Version};
 use kaspa_consensus::params::SIMNET_PARAMS;
@@ -635,8 +635,10 @@ async fn keeper_through_a_node() {
 
     // A first deposit for a private address, with the 2 coins that come with a first deposit and
     // no other: Erin swaps half of her dollars for coins at one press. The dollars are made
-    // public, a small coin comes to their address to open them, and the sale goes out, each with
-    // what the 2 coins leave. (A wallet once asked for a payment of no coins at all for that coin.)
+    // public with a small coin beside them at their address, which opens them, out of what the 2
+    // coins leave; then the sale goes out. Two transactions: the coin coming in a payment of its
+    // own was a third, with a proof of its own and a block more to wait for. (A wallet once asked
+    // for a payment of no coins at all for that coin.)
     let mut erin = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
     let first = Ask { reference: "solana:7kQe2x:0".into(), address: erin.private_address(), amount: 40 * TOKEN, coins: 2 * COIN };
     hand_out_whole(&mut keeper, &client, &blank_address, &first, 90_200).await;
@@ -646,13 +648,32 @@ async fn keeper_through_a_node() {
     let forecast = erin.forecast_trade(id, false, 20 * TOKEN, None, feerate).unwrap();
     let (steps, fees, sale) =
         press(&client, &blank_address, &mut erin, |erin, _| erin.next_trade_step(id, false, 20 * TOKEN, None, feerate).unwrap()).await;
-    assert_eq!(steps, ["before", "coins", "last"]);
+    assert_eq!(steps, ["before", "last"]);
     assert_eq!(steps.len(), forecast.transactions);
     assert!(sale.market.is_some());
     assert!(fees <= forecast.fee, "{fees} of {}", forecast.fee);
     assert_eq!((held(&erin, id), held_privately(&erin, id)), (0, 20 * TOKEN));
     let trade = forecast.trade.unwrap();
     assert_eq!(coins(&erin) as i64, (2 * COIN) as i64 + trade.coins as i64 - forecast.under - fees as i64);
+
+    // Her second swap, as a wallet holds it after a first: what that sold for is public, at the
+    // address the dollars are made public at, and the private coins left do not hold the coin
+    // that goes under a holding. The dollars are made public paid by those public coins, one
+    // proof, and the sale is opened by their change: two transactions again. Out of the private
+    // coins it was three: public coins brought into the private balance first.
+    let (before, private_coins) = (coins(&erin), erin.balance().private);
+    assert!(private_coins < CARRY, "{private_coins}");
+    let forecast = erin.forecast_trade(id, false, 10 * TOKEN, None, feerate).unwrap();
+    let (steps, fees, sale) =
+        press(&client, &blank_address, &mut erin, |erin, _| erin.next_trade_step(id, false, 10 * TOKEN, None, feerate).unwrap()).await;
+    assert_eq!(steps, ["before", "last"]);
+    assert_eq!(steps.len(), forecast.transactions);
+    assert!(sale.market.is_some());
+    assert!(fees <= forecast.fee, "{fees} of {}", forecast.fee);
+    assert_eq!((held(&erin, id), held_privately(&erin, id)), (0, 10 * TOKEN));
+    assert_eq!(erin.balance().private, private_coins, "no private coin paid for it");
+    let trade = forecast.trade.unwrap();
+    assert_eq!(coins(&erin) as i64, before as i64 + trade.coins as i64 - forecast.under - fees as i64);
 
     // What was done with the token is in the wallet's list, each line in the token: what came
     // in, what was paid, and what was moved between its two parts

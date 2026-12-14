@@ -1317,6 +1317,13 @@ struct CoinsAhead {
 /// How many transactions one question about what the node holds is of, at most
 const MOST_ASKED_OF: usize = 20;
 
+impl Ahead {
+    /// Whether it is of the one payment `plan`: the coins a trade or a payment of a token waits for
+    fn is_of(&self, plan: &Plan) -> bool {
+        self.plans.len() == 1 && self.plans.iter().all(|one| one.same_as(plan))
+    }
+}
+
 fn ahead_key(from: &str, to: Option<&str>, memo: Option<&str>, amount: &str) -> String {
     format!("{from}\n{}\n{amount}\n{}", to.unwrap_or_default().trim(), memo.unwrap_or_default())
 }
@@ -2840,6 +2847,12 @@ impl App {
             }
             paying.both.pays
         };
+        self.prove_plans_ahead(key, plans).await;
+        Ok(())
+    }
+
+    /// Proves `plans` in their order, as [`Ahead`] for `key`, until another payment takes their place
+    async fn prove_plans_ahead(&self, key: String, plans: Vec<Plan>) {
         let ahead = Arc::new(Ahead { key, plans, sealed: Mutex::new(vec![]), wanted: AtomicBool::new(true), ended: AtomicBool::new(false) });
         if let Some(before) = self.ahead.lock().unwrap().replace(ahead.clone()) {
             before.wanted.store(false, Ordering::Relaxed);
@@ -2860,7 +2873,6 @@ impl App {
             ahead.sealed.lock().unwrap().push(transaction);
         }
         ahead.ended.store(true, Ordering::Relaxed);
-        Ok(())
     }
 
     /// Sends a payment and returns the id of its first transaction. `fee` is the fee the screen
@@ -3188,10 +3200,14 @@ impl App {
             return;
         }
         let Ok(intent) = self.smallest_payment_of(token, from, to, to_come).await else { return };
-        let plan = match self.next_step(&intent, false).await {
-            Ok(TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan)) => plan,
-            _ => return,
-        };
+        if let Ok(TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan)) = self.next_step(&intent, false).await {
+            self.prove_coins_bundle_ahead(plan).await;
+        }
+    }
+
+    /// Proves the coins bundle of `plan` ahead (`token_coins_ahead`), where it has one that is not
+    /// proven already
+    async fn prove_coins_bundle_ahead(&self, plan: TokenPlan) {
         if self.coins_ahead.lock().unwrap().as_ref().is_some_and(|ahead| ahead.plan.same_coins_as(&plan)) {
             return;
         }
@@ -3240,12 +3256,18 @@ impl App {
             return Ok(());
         }
         let intent = self.payment_of(token, from, to, amount, note, memo).await?;
-        let plan = match self.next_step(&intent, false).await? {
-            TokenStep::Coins(_) => return Ok(()),
-            TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan) => plan,
-        };
+        match self.next_step(&intent, false).await? {
+            TokenStep::Coins(_) => {}
+            TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan) => self.prove_token_plan_ahead(plan).await,
+        }
+        Ok(())
+    }
+
+    /// Proves a token's transaction ahead of the press (`token_prove_ahead`), where it takes a
+    /// proof and is not proven already
+    async fn prove_token_plan_ahead(&self, plan: TokenPlan) {
         if !plan.is_proven() || self.token_ahead.lock().unwrap().as_ref().is_some_and(|ahead| ahead.plan.same_as(&plan)) {
-            return Ok(());
+            return;
         }
         let ahead = Arc::new(TokenAhead { plan, sealed: Mutex::new(None), wanted: AtomicBool::new(true), ended: AtomicBool::new(false) });
         if let Some(before) = self.token_ahead.lock().unwrap().replace(ahead.clone()) {
@@ -3262,7 +3284,6 @@ impl App {
         };
         *ahead.sealed.lock().unwrap() = sealed;
         ahead.ended.store(true, Ordering::Relaxed);
-        Ok(())
     }
 
     /// The transaction of `plan` where it was proven ahead, once it is proven
@@ -3318,7 +3339,7 @@ impl App {
         loop {
             match self.next_step(intent, made_public).await.map_err(|err| after(done, err))? {
                 TokenStep::Coins(plan) => {
-                    self.send_plan(&plan, None).await.map_err(|err| after(done, err))?;
+                    self.send_coins_step(&plan).await.map_err(|err| after(done, err))?;
                     done = done.saturating_add(1);
                     progress(SendProgress { done, total: total(done), ..Default::default() });
                     self.landed(|wallet| wallet.has_landed(&plan)).await.map_err(|err| after(done, err))?;
@@ -3392,6 +3413,20 @@ impl App {
         least: Option<&str>,
         progress: impl Fn(SendProgress),
     ) -> CommandResult<Traded> {
+        self.sending.store(true, Ordering::Relaxed);
+        let swapped = self.swap_now(token, side, amount, least, progress).await;
+        self.sending.store(false, Ordering::Relaxed);
+        swapped
+    }
+
+    async fn swap_now(
+        &self,
+        token: Hash,
+        side: &str,
+        amount: &str,
+        least: Option<&str>,
+        progress: impl Fn(SendProgress),
+    ) -> CommandResult<Traded> {
         self.can_send().await?;
         let intent = self.trade_of(token, side, amount).await?;
         let forecast = self.forecast(&intent).await?;
@@ -3403,6 +3438,67 @@ impl App {
         let (id, plan) = self.carry_out(&intent, forecast.transactions, least, progress).await?;
         let Some(MarketMove::Buy(trade) | MarketMove::Sell(trade)) = plan.market else { return Err("That is no trade.".into()) };
         Ok(Traded { id: id.to_string(), tokens: plan.descriptor.format(trade.tokens), coins: format_amount(trade.coins) })
+    }
+
+    /// Proves what a swap takes while its window is read, as `token_prove_ahead` does for a
+    /// payment of a token: the press then only has to send it. With no amount typed yet, what a
+    /// sale out of private dollars takes first: they are made public, and where the private coins
+    /// pay for that, their bundle is the same whatever is sold, so it is proven on the smallest
+    /// such sale. With an amount, the first transaction that takes a proof, the coins a buy brings
+    /// out of the private balance included. As with every proof ahead, nothing is held back for it.
+    async fn swap_ahead(&self, token: Hash, side: &str, amount: &str) {
+        if self.sending.load(Ordering::Relaxed) {
+            return;
+        }
+        let typed = !amount.trim().is_empty();
+        let intent = match typed {
+            true => self.trade_of(token, side, amount).await.ok(),
+            false if side == "sell" => self.smallest_sale_made_public(token).await,
+            false => None,
+        };
+        let Some(intent) = intent else { return };
+        match self.next_step(&intent, false).await {
+            Ok(TokenStep::Coins(plan)) if typed => self.prove_coins_step_ahead(plan).await,
+            Ok(TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan)) if typed => {
+                self.prove_token_plan_ahead(plan).await;
+            }
+            Ok(TokenStep::Gather(plan) | TokenStep::Public(plan) | TokenStep::Last(plan)) => self.prove_coins_bundle_ahead(plan).await,
+            Ok(TokenStep::Coins(_)) | Err(_) => {}
+        }
+    }
+
+    /// The smallest sale of a token that makes some of it public first: one unit more than the
+    /// public side holds. None where the private side holds none of it to make public.
+    async fn smallest_sale_made_public(&self, token: Hash) -> Option<Intent> {
+        let session = self.session.lock().await;
+        let balance = session.as_ref()?.wallet.token_balances().into_iter().find(|balance| balance.id == token)?;
+        let amount = balance.public_spendable.saturating_add(1);
+        (balance.private_spendable > 0).then_some(Intent::Trade { token, buy: false, amount })
+    }
+
+    /// Proves the coins a trade waits for out of the private balance, the payment that brings them
+    /// to the public side, ahead of the press (`swap_ahead`, `send_coins_step`)
+    async fn prove_coins_step_ahead(&self, plan: Plan) {
+        if self.ahead.lock().unwrap().as_ref().is_some_and(|ahead| ahead.is_of(&plan)) {
+            return;
+        }
+        self.prove_plans_ahead(String::new(), vec![plan]).await;
+    }
+
+    /// Sends the coins a trade or a payment of a token waits for: as they were proven ahead where
+    /// they are these very ones (`prove_coins_step_ahead`), else made now
+    async fn send_coins_step(&self, plan: &Plan) -> CommandResult<TransactionId> {
+        let ahead = self.ahead.lock().unwrap().take();
+        let ahead = ahead.filter(|ahead| {
+            let same = ahead.is_of(plan);
+            if !same {
+                ahead.wanted.store(false, Ordering::Relaxed);
+            }
+            same
+        });
+        let Some(ahead) = ahead else { return self.send_plan(plan, None).await };
+        let transaction = self.make(Some(&*ahead), 0, plan).await?;
+        self.hand_over(&transaction, plan, true).await
     }
 
     async fn token_quote(
@@ -5092,6 +5188,14 @@ async fn token_coins_ahead(
     Ok(())
 }
 
+/// `amount`: none yet, where the window has just opened
+#[tauri::command]
+async fn swap_ahead(apps: tauri::State<'_, Running>, token: String, side: String, amount: Option<String>) -> CommandResult<()> {
+    let app = apps.settled().await;
+    app.swap_ahead(token_id(&token)?, &side, amount.as_deref().unwrap_or_default()).await;
+    Ok(())
+}
+
 /// The key private payments are proven with is built when this app starts: nothing is left to do
 /// when a form asks for it, as the screens do for the engine in a browser
 #[tauri::command]
@@ -5824,6 +5928,7 @@ fn main() {
             token_quote,
             token_prove_ahead,
             token_coins_ahead,
+            swap_ahead,
             warm_up,
             token_send,
             combine,

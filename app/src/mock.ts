@@ -309,6 +309,7 @@ mockIPC(
         return privateAddress;
       case "token_prove_ahead":
       case "token_coins_ahead":
+      case "swap_ahead":
       case "warm_up":
       case "prove_ahead":
         return null;

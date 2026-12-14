@@ -288,12 +288,11 @@ async function pay(who, { to, from, amount, both = false, memo }) {
   }
   // The window prices itself; the fee line fills in
   await until("a price for the payment", async () => (await dialog.locator(".lines .row").first().locator("span").nth(1).textContent()).trim() !== "", 30_000);
-  // `both`: more than the balance it leaves from holds, so the other one sends the rest over first
-  // and the form says how much it takes from it
+  // `both`: more than the balance it leaves from holds, so the other one sends the rest over first.
+  // The form says nothing of that: it goes by itself
   if (both) {
-    const other = from === "public" ? "private" : "public";
-    const said = new RegExp(`^Takes [\\d,.]+ DAH from your ${other} balance first$`);
-    await until(`the payment to say what it takes from the ${other} balance first`, async () => said.test((await dialog.locator("form .note").textContent()).trim()), 30_000);
+    const note = (await dialog.locator("form .note").textContent()).trim();
+    if (note !== "") throw new Error(`the form says "${note}" of what the other balance sends over first`);
   }
   // E2E_READS=<milliseconds>: the form stands that long before the press, as it does under a
   // person who reads it. The payment is proven meanwhile, and the press then only sends it.

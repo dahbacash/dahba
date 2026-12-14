@@ -139,11 +139,23 @@ function zone(): string {
 function post() {
   timer = undefined;
   if (!telling() || !(waiting.events.length || waiting.errors.length || waiting.mining.length)) return drop();
-  const body = JSON.stringify({ install: supportCode(), app: APP, version: __APP_VERSION__, system: system(), language: navigator.language ?? "", zone: zone(), network, ...waiting });
+  // The day's first opening says, in a browser, how the wallet's engine runs there
+  const events = APP === "web" ? waiting.events.map((row) => (row.kind === "open" && row.detail === undefined ? { ...row, detail: engine() } : row)) : waiting.events;
+  const body = JSON.stringify({ install: supportCode(), app: APP, version: __APP_VERSION__, system: system(), language: navigator.language ?? "", zone: zone(), network, ...waiting, events });
   drop();
   // "text/plain" is sent without the browser asking the server first. `keepalive`: it still goes
   // out when the window is closed right after.
   void fetch(DOOR!, { method: "POST", headers: { "content-type": "text/plain" }, body, keepalive: body.length < 60_000, credentials: "omit", referrerPolicy: "no-referrer" }).catch(() => undefined);
+}
+
+/**
+ * How a browser runs the wallet's engine: proofs on several cores, or on one where the browser
+ * would not share memory between workers, which makes each proof take three times as long and
+ * nothing proven ahead of the press. With the cores the browser says it has.
+ */
+function engine(): string {
+  const kind = { threads: "on several cores", single: "on one core" }[document.documentElement.dataset.engine ?? ""] ?? "not started yet";
+  return `engine ${kind}, ${navigator.hardwareConcurrency || "?"} cores told`;
 }
 
 /** Once a day, and once more after a newer version: that the app was opened */
@@ -211,9 +223,9 @@ async function logTail(hidden: boolean): Promise<string | undefined> {
 
 /**
  * The commands whose refusals are a person's own slip (a wrong password) or say words of a seed
- * phrase, and the two that only get work done ahead, which an app from before them refuses: never told
+ * phrase, and the ones that only get work done ahead, which an app from before them refuses: never told
  */
-const SILENT = new Set(["unlock", "seed_phrase", "new_seed_phrase", "log_tail", "touched", "screens_ready", "warm_up", "token_coins_ahead"]);
+const SILENT = new Set(["unlock", "seed_phrase", "new_seed_phrase", "log_tail", "touched", "screens_ready", "warm_up", "token_coins_ahead", "swap_ahead"]);
 /** The commands that are done for a person, as against asked over and over: each is one row */
 const DONE = new Set(["send", "token_send", "swap", "combine", "create_wallet", "install_update", "set_test_network"]);
 
@@ -225,6 +237,9 @@ type Args = Record<string, unknown> | undefined;
  */
 const priced = new Map<string, number>();
 const paymentKey = (args: Args) => [args?.token, args?.from, args?.to, args?.amount].map((field) => (typeof field === "string" ? field : "")).join("\n");
+/** Of each swap priced lately, whether what it takes comes out of the private balance too (its price says what it brings over first, and from where) */
+const swapsPrivately = new Map<string, boolean>();
+const swapKey = (args: Args) => [args?.token, args?.side, args?.amount].map((field) => (typeof field === "string" ? field : "")).join("\n");
 
 /** Whether the wallet being made is one restored from its seed phrase: said by the screen right before it is made */
 let restoring = false;
@@ -263,7 +278,12 @@ function done(command: string, args: Args, ms: number, ok: boolean, result: unkn
     }
     case "swap": {
       const traded = (ok ? result : null) as { id?: string; tokens?: string; coins?: string } | null;
-      row = { kind: "swap", private: false, side: text(args?.side), asset: text(args?.token), amount: text(args?.amount), tx: text(traded?.id), detail: traded ? `tokens ${traded.tokens}, coins ${traded.coins}` : `least ${text(args?.least) ?? ""}` };
+      // As with a payment: one that takes out of the private balance too says no amount and no
+      // transaction, and one whose price was not seen counts as one that does
+      const hidden = swapsPrivately.get(swapKey(args)) !== false;
+      row = { kind: "swap", private: hidden, side: text(args?.side), asset: text(args?.token) };
+      if (!hidden) Object.assign(row, { amount: text(args?.amount), tx: text(traded?.id), detail: traded ? `tokens ${traded.tokens}, coins ${traded.coins}` : `least ${text(args?.least) ?? ""}` });
+      else row.detail = "takes from private";
       break;
     }
     case "combine":
@@ -304,6 +324,11 @@ export function watched(call: <T>(command: string, args?: Record<string, unknown
             quietly(() => {
               if (priced.size > 50) priced.clear();
               priced.set(paymentKey(args), Number((result as { transactions?: number } | null)?.transactions));
+            });
+          } else if (command === "swap_quote") {
+            quietly(() => {
+              if (swapsPrivately.size > 50) swapsPrivately.clear();
+              swapsPrivately.set(swapKey(args), (result as { brings?: { from?: string } } | null)?.brings?.from === "private");
             });
           }
         },

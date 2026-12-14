@@ -169,7 +169,9 @@ pub struct TokenPlan {
     holdings: Vec<(TransactionOutpoint, Holding)>,
     /// The holdings it makes, each with the coins it sits on
     outputs: Vec<(TokenState, u64)>,
-    /// Coins it pays right after those: the fees of a market, to whom they are owed
+    /// Coins it pays right after those: the fees of a market, to whom they are owed; or, where it
+    /// makes private tokens public for the wallet to spend right after, the coin beside them that
+    /// opens them ([`Wallet::plan_token_opening`])
     payments: Vec<(ScriptPublicKey, u64)>,
     /// The public coins it spends. Where it spends a holding of the wallet's, the first is at the
     /// address that owns that holding.
@@ -224,6 +226,13 @@ impl TokenPlan {
         !self.bundles().is_empty()
     }
 
+    /// How many proofs its transaction takes: one for each private side it has, of the token and
+    /// of the coins that pay for it
+    #[cfg(test)]
+    pub(crate) fn proofs(&self) -> usize {
+        self.bundles().len()
+    }
+
     /// Whether `other` is the same payment out of the same holdings, coins and notes: a
     /// transaction built from the one is the transaction the other would build
     pub fn same_as(&self, other: &TokenPlan) -> bool {
@@ -242,6 +251,7 @@ impl TokenPlan {
             && (self.market, self.launch, self.keeper) == (other.market, other.launch, other.keeper)
             && self.note == other.note
             && self.outputs == other.outputs
+            && self.payments == other.payments
             && self.first.is_none()
             && other.first.is_none()
             && outpoints(self) == outpoints(other)
@@ -253,6 +263,15 @@ impl TokenPlan {
     pub fn same_coins_as(&self, other: &TokenPlan) -> bool {
         let made_of = self.coins_made_of();
         made_of.is_some() && made_of == other.coins_made_of()
+    }
+
+    /// The coin it brings to the address its tokens are made public at, to open them there
+    /// ([`Wallet::plan_token_opening`]); 0 for every other plan
+    pub(crate) fn opening_coin(&self) -> u64 {
+        match (self.source, &self.market) {
+            (Source::Private, None) => self.payments.iter().fold(0u64, |total, (_, coins)| total.saturating_add(*coins)),
+            _ => 0,
+        }
     }
 
     /// The fees of everything the payment takes: its own, and that of the payment before it
@@ -911,6 +930,14 @@ impl Wallet {
     /// wallet's public one by then, in one note, with the token's reserve that much larger; the
     /// plan is then a forecast and cannot be built.
     fn spend_private(&self, plan: &mut TokenPlan, came: u64, feerate: f64) -> Result<(), Error> {
+        self.take_private_tokens(plan, came)?;
+        self.fund_private(plan, feerate)
+    }
+
+    /// All of a payment out of the private side of a token but its coins: the notes it spends,
+    /// and where it pays to a public address, the reserves that comes out of and the holding it
+    /// makes there. `came`: as for `spend_private`.
+    fn take_private_tokens(&self, plan: &mut TokenPlan, came: u64) -> Result<(), Error> {
         let (id, amount) = (plan.token, plan.amount);
         let sent = i64::try_from(amount).map_err(|_| Error::TooLarge)?;
         let ticker = plan.descriptor.ticker.clone();
@@ -956,7 +983,84 @@ impl Wallet {
             plan.holdings = reserves;
         }
         plan.coins = plan.coins_under();
-        self.fund_private(plan, feerate)
+        Ok(())
+    }
+
+    /// A payment that makes `amount` of a token public at the wallet's own address `home`, with a
+    /// coin of `opens` beside it there, out of the private coins that pay its fee. What is made
+    /// public is spent right after, by a trade or a payment its owner opens with a coin of that
+    /// address (`Opened::ByOwner`): with the coin in the same payment, that one need not wait for
+    /// a payment of its own that brings it, which out of the private balance is one proof more and
+    /// one block more.
+    pub(crate) fn plan_token_opening(
+        &self,
+        id: Hash,
+        home: kaspa_addresses::Address,
+        amount: u64,
+        opens: u64,
+        feerate: f64,
+    ) -> Result<TokenPlan, Error> {
+        if !self.tokens_on() {
+            return Err(Error::TokensOff);
+        }
+        let descriptor = self.token(id).ok_or(Error::UnknownToken)?.clone();
+        if amount == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        let mut plan = TokenPlan::new(id, descriptor, Source::Private, Destination::Public(home.clone()), amount);
+        // Out of the private coins with the fee and the coins under the holding: `spend_private`
+        // counts it in the plan's coins
+        plan.payments.push((pay_to_address_script(&home), opens));
+        self.spend_private(&mut plan, 0, feerate)?;
+        Ok(plan)
+    }
+
+    /// A payment that makes `amount` of a token public at the wallet's own address `home`, its fee
+    /// and the coin under the holding it makes paid by the coins at `home`, which keeps their
+    /// change. It has no coins bundle: one proof, where paying out of the private coins takes two,
+    /// and none to wait for where those are short. What is made public there is spent right after
+    /// by that address's owner, opened by that change, so the coins say of it nothing that the
+    /// trade or the payment after it does not. An error where the address does not hold enough to
+    /// pay it and keep a coin that opens it ([`OPENS`]).
+    pub(crate) fn plan_token_paid_at_home(
+        &self,
+        id: Hash,
+        home: &ScriptPublicKey,
+        amount: u64,
+        feerate: f64,
+    ) -> Result<TokenPlan, Error> {
+        if !self.tokens_on() {
+            return Err(Error::TokensOff);
+        }
+        let descriptor = self.token(id).ok_or(Error::UnknownToken)?.clone();
+        if amount == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        let address = extract_script_pub_key_address(home, self.keys.network.into()).map_err(build_error)?;
+        let mut plan = TokenPlan::new(id, descriptor, Source::Private, Destination::Public(address), amount);
+        self.take_private_tokens(&mut plan, 0)?;
+        plan.change_script = Some(home.clone());
+        let coins: Vec<(TransactionOutpoint, Utxo)> =
+            self.spendable_utxos().into_iter().filter(|(_, utxo)| utxo.script_public_key == *home).collect();
+        self.fund_from(&mut plan, &coins, feerate)?;
+        if plan.change < OPENS {
+            let takes = i128::from(plan.fee).saturating_add(i128::from(plan.coins)).max(0);
+            let needed = u64::try_from(takes).unwrap_or(u64::MAX).saturating_add(OPENS);
+            let available = coins.iter().fold(0u64, |total, (_, utxo)| total.saturating_add(utxo.amount));
+            return Err(Error::InsufficientFunds { needed: format_amount(needed), available: format_amount(available) });
+        }
+        Ok(plan)
+    }
+
+    /// Whether a spend its owner opens at `owner` (a trade, a payment) would wait for a coin to
+    /// come there out of the private balance: the address has none, and the public balance has
+    /// none to bring, without a proof
+    pub(crate) fn coin_comes_private(&self, owner: &ScriptPublicKey, feerate: f64) -> bool {
+        if self.spendable_utxos().iter().any(|(_, utxo)| utxo.script_public_key == *owner) {
+            return false;
+        }
+        let Ok(address) = extract_script_pub_key_address(owner, self.keys.network.into()) else { return false };
+        matches!(self.plan(Source::Public, Destination::Public(address), OPENS, feerate), Err(Error::InsufficientFunds { .. }))
     }
 
     /// A payment out of the private side as it will be once `came` more of the token has come
@@ -1262,7 +1366,9 @@ impl Wallet {
     /// into the market (`sale`), or pays it to another address with `note`, or to the private
     /// address `to_private`. Only a forecast: what
     /// the payment after the making public will cost, and whether coins have to come to that
-    /// address first.
+    /// address first. `coin`: a coin that comes to that address with the tokens, which opens them
+    /// ([`Wallet::plan_token_opening`]); none came where it is 0.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_once_public(
         &self,
         id: Hash,
@@ -1272,6 +1378,7 @@ impl Wallet {
         sale: Option<(&MarketAt, Trade)>,
         to_private: Option<&Destination>,
         note: &[u8],
+        coin: u64,
         feerate: f64,
     ) -> Result<TokenPlan, Error> {
         let descriptor = self.token(id).ok_or(Error::UnknownToken)?.clone();
@@ -1310,7 +1417,16 @@ impl Wallet {
             plan.outputs.push((TokenState::new(held.saturating_sub(sent), owner), CARRY));
         }
         plan.coins = plan.coins_under();
-        self.fund_public(&mut plan, owner_script, feerate)?;
+        if coin == 0 {
+            self.fund_public(&mut plan, owner_script, feerate)?;
+            return Ok(plan);
+        }
+        // The coin that came with the tokens opens them, ahead of the wallet's other public coins
+        plan.change_script = Some(owner_script.clone());
+        let came = Utxo { amount: coin, script_public_key: owner_script.clone(), daa_score: 0, is_coinbase: false, path };
+        let mut coins = vec![(COINS_TO_COME, came)];
+        coins.extend(self.spendable_utxos());
+        self.fund_from(&mut plan, &coins, feerate)?;
         Ok(plan)
     }
 

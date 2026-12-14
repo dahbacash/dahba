@@ -140,8 +140,24 @@ const noted = async (dialog) => (await dialog.locator(".foot .note").allTextCont
 /** The lines of a window by their names */
 const lines = (dialog) => dialog.locator(".lines .row").evaluateAll((rows) => Object.fromEntries(rows.map((row) => [row.children[0]?.textContent?.trim(), row.children[1]?.textContent?.trim() ?? ""])));
 
-/** Fills in the Swap window, presses Swap, and waits for it to be done. Returns what the window said. */
-async function swap(who, pays, amount, label) {
+/**
+ * What the Received window says, as numbers: what came, the figure in the middle, and from the card
+ * under it what was sent and the fee the desk kept for the coins it paid out for it. A desk that
+ * keeps none shows no card: what came is what was sent.
+ */
+async function deposited(dialog) {
+  const figure = (text) => Number((text ?? "").replace(/[^\d.]/g, ""));
+  const card = await lines(dialog);
+  const got = figure(await dialog.locator(".done .sum").textContent());
+  return { got, sent: card.Sent ? figure(card.Sent) : got, fee: figure(card["Deposit fee"] ?? "0") };
+}
+
+/**
+ * Fills in the Swap window, presses Swap, and waits for it to be done. Returns what the window
+ * said, and the seconds from the press to Swapped. A person reads the price before the press:
+ * `waits` is that long.
+ */
+async function swap(who, pays, amount, label, waits = 0) {
   const { page } = who;
   await button(page, "Swap").click();
   const dialog = page.locator(".dialog");
@@ -159,6 +175,7 @@ async function swap(who, pays, amount, label) {
   const gets = ((await dialog.locator(".swap-amount output").getAttribute("title")) ?? "").trim();
   const note = await noted(dialog);
   await shot(who, `${label}-priced`);
+  if (waits) await page.waitForTimeout(waits);
   const begun = Date.now();
   await dialog.locator("form .btn.primary").click();
   let steps = "";
@@ -334,39 +351,49 @@ try {
 
   await hand("/pay", { chain: "solana", to: solana, amount: "30000000" });
   let begun = Date.now();
-  // 30 dollars on Solana, with the window open: it says how far they are, and ends on what was received
+  // 30 dollars on Solana, with the window open: it says how far they are, and ends on what was
+  // received. Each deposit pays the desk for the coins it pays out for it, so what comes is the 30
+  // less that fee.
   const received = () => dialog.locator("h1", { hasText: "Received" }).count();
-  await until("the window to say 30 dollars are coming", async () => (await noted(dialog)).startsWith("30.00 USDC ") || (await received()) > 0, 240_000);
+  await until("the window to say dollars are coming", async () => /^[\d.]+ USDC /.test(await noted(dialog)) || (await received()) > 0, 240_000);
   log(`the window said so after ${((Date.now() - begun) / 1000).toFixed(0)}s`);
   await shot(alice, "3-receive-on-its-way");
   await until("the window to end on what was received", async () => (await received()) > 0, 300_000);
   // The amount with USD Coin's mark, and under it the chain it was paid on with its own: "on Solana"
   const came = [(await dialog.locator(".done .sum").textContent()).replace(/\s+/g, " ").trim(), (await dialog.locator(".done .on").textContent()).replace(/\s+/g, " ").trim()];
   const marked = (await dialog.locator(".done .sum .coin-logo").count()) === 1 && (await dialog.locator(".done .on .chain-logo").count()) === 1;
-  check("it ends on Received, 30.00 USDC on Solana, each with its mark", came[0] === "30.00 USDC" && came[1] === "on Solana" && marked, came.join(" / "));
+  const first = await deposited(dialog);
+  log("the window said:", came.join(" / "), JSON.stringify(first));
+  check("it ends on Received, the 30 sent less the deposit fee, on Solana, each with its mark", first.sent === 30 && first.fee > 0 && Math.abs(first.got - (30 - first.fee)) < 1e-6 && came[1] === "on Solana" && marked);
   await shot(alice, "3-received");
   await button(page, "Done").click();
-  await until("30 dollars on Home", async () => (await home(alice)).usdc === 30, 300_000);
-  log(`30 dollars were in the wallet ${((Date.now() - begun) / 1000).toFixed(0)}s after they were paid on Solana`);
+  await until("the dollars that came on Home", async () => Math.abs((await home(alice)).usdc - first.got) < 0.011, 300_000);
+  log(`${first.got} dollars were in the wallet ${((Date.now() - begun) / 1000).toFixed(0)}s after 30 were paid on Solana`);
   // The first payment in brings coins for the network's fees
   await until("the coins that come with the first dollars", async () => (await home(alice)).coins >= 2, 60_000);
   now = await home(alice);
-  check("Home counts the dollars and the coins in dollars", now.usdc === 30 && now.dahba !== null && now.dahba > 0 && Math.abs(now.total - (30 + now.dahba)) < 0.011);
+  // Each of the three figures is to the cent: their sum can be a cent and a half off
+  check("Home counts the dollars and the coins in dollars", Math.abs(now.usdc - first.got) < 0.011 && now.dahba !== null && now.dahba > 0 && Math.abs(now.total - (now.usdc + now.dahba)) < 0.016);
   await shot(alice, "4-home-30");
 
-  // 20 on Base, with the window closed: Home says they are on their way, then has them
+  // 20 on Base, with the window closed: Home says they are on their way, then has them, less the
+  // deposit fee (the 20 once the desk has settled that)
+  const held30 = now.usdc;
+  const landed = (seen) => seen.usdc > held30 + 19;
   await hand("/pay", { chain: "base", to: base, amount: "20000000" });
   begun = Date.now();
   const coming = await until("Home to say dollars are on their way, or to have them", async () => {
     const seen = await home(alice);
-    return seen.coming || seen.usdc === 50 ? seen : null;
+    return seen.coming || landed(seen) ? seen : null;
   }, 300_000);
-  check("Home says what is on its way", coming.coming === "+20.00 on its way");
+  const onWay = Number(/^\+([\d.]+) on its way$/.exec(coming.coming)?.[1]);
+  check("Home says what is on its way", onWay > 19 && onWay <= 20);
+  log("Home said:", coming.coming);
   if (coming.coming) await shot(alice, "5-home-on-its-way");
-  await until("50 dollars on Home", async () => (await home(alice)).usdc === 50, 300_000);
-  log(`20 more were in the wallet ${((Date.now() - begun) / 1000).toFixed(0)}s after they were paid on Base`);
+  await until("the 20 less their fee on Home", async () => landed(await home(alice)), 300_000);
+  log(`20 more were in the wallet ${((Date.now() - begun) / 1000).toFixed(0)}s after they were paid on Base, less their fee`);
 
-  // Dollars for coins: 45 of the 50, which are two pieces, so the wallet joins them first
+  // Dollars for coins: 45 of what came, which are two pieces, so the wallet joins them first
   const before = await home(alice);
   const sold = await swap(alice, "USDC", 45, "6-swap-dollars");
   log(`swapped 45 USDC in ${sold.seconds.toFixed(0)}s:`, JSON.stringify(sold));
@@ -377,14 +404,15 @@ try {
   // A hundredth of what trades: of the 45 paid, 45 / 101 is the fee and the rest goes into the market
   check("the fee is a hundredth of what trades, in dollars", sold.priced["Pool fee"] === "0.445545 USDC");
   // The balances have the swap at the press, and the block that takes it changes nothing on screen
-  check("Home has the swap the moment it is out", sold.atOnce.usdc === 5 && sold.atOnce.coins > before.coins + 1);
+  const left = (seen) => Math.abs(seen.usdc - (before.usdc - 45)) < 0.011;
+  check("Home has the swap the moment it is out", left(sold.atOnce) && sold.atOnce.coins > before.coins + 1);
   log("Home at once:", JSON.stringify(sold.atOnce), "before:", JSON.stringify(before));
   let moved = await moves(alice, sold.atOnce, 75_000);
   check("Home does not move again while the block takes the swap", moved.length === 0);
   if (moved.length) log("it showed:", JSON.stringify(moved));
   await until("the dollars to be gone and the coins there", async () => {
     const seen = await home(alice);
-    return seen.usdc === 5 && seen.coins > before.coins + 1;
+    return left(seen) && seen.coins > before.coins + 1;
   }, 120_000);
   now = await home(alice);
   log("alice now has", now.coins, "coins and", now.usdc, "dollars");
@@ -397,15 +425,15 @@ try {
   // Half the wallet's coins into a market that small: a good part of them is lost, never more than all
   check("what a swap of coins loses is a part of what it pays", /^\d\d\.\d%$/.test(bought.priced["Price impact"]) && /^You lose about \$/.test(bought.note));
   log("the window said:", bought.note, bought.priced["Price impact"]);
-  check("Home has that swap too the moment it is out", bought.atOnce.usdc > 5 && bought.atOnce.coins < now.coins - coinsPaid + 1);
+  check("Home has that swap too the moment it is out", bought.atOnce.usdc > now.usdc && bought.atOnce.coins < now.coins - coinsPaid + 1);
   moved = await moves(alice, bought.atOnce, 75_000);
   check("Home does not move again while the block takes it", moved.length === 0);
   if (moved.length) log("it showed:", JSON.stringify(moved));
   const after = await until("the dollars the coins bought", async () => {
     const seen = await home(alice);
-    return seen.usdc > 5 && seen.coins < now.coins - coinsPaid + 1 ? seen : null;
+    return seen.usdc > now.usdc && seen.coins < now.coins - coinsPaid + 1 ? seen : null;
   }, 120_000);
-  check("what the window said it brings is what came", Math.abs(after.usdc - 5 - Number(bought.got.replace(/[^\d.]/g, ""))) < 0.011);
+  check("what the window said it brings is what came", Math.abs(after.usdc - now.usdc - Number(bought.got.replace(/[^\d.]/g, ""))) < 0.011);
 
   // Dollars out to Solana: a Send to a Solana address
   const receiver = solanaAddress();
@@ -536,17 +564,21 @@ try {
   }, 30_000);
   log("alice pays dollars in privately at", hidden);
   await shot(alice, "18-receive-solana-private");
-  await hand("/pay", { chain: "solana", to: hidden, amount: "7000000" });
+  // 20 of them: the first deposit to an address pays for the 2 DAH that come with it, at the
+  // market's price, and the swaps above left a coin of this small market at 30 cents
+  await hand("/pay", { chain: "solana", to: hidden, amount: "20000000" });
   begun = Date.now();
-  await until("the window to end on the 7 dollars received", async () => (await received()) > 0, 300_000);
+  await until("the window to end on the 20 dollars received", async () => (await received()) > 0, 300_000);
   const hid = [(await dialog.locator(".done .sum").textContent()).replace(/\s+/g, " ").trim(), (await dialog.locator(".done .on").textContent()).replace(/\s+/g, " ").trim()];
-  check("it ends on Received, 7.00 USDC on Solana", hid[0] === "7.00 USDC" && hid[1] === "on Solana", hid.join(" / "));
+  const hidden20 = await deposited(dialog);
+  log("the window said:", hid.join(" / "), JSON.stringify(hidden20));
+  check("it ends on Received, the 20 sent less the deposit fee, on Solana", hidden20.sent === 20 && Math.abs(hidden20.got - (20 - hidden20.fee)) < 1e-6 && hid[1] === "on Solana");
   await button(page, "Done").click();
-  await until("7 more dollars in the private part, none in the public", async () => {
+  await until("what came in the private part, none in the public", async () => {
     const now = await parts(alice);
-    return Math.abs(now.private - (partsBefore.private + 7)) < 0.011 && Math.abs(now.public - partsBefore.public) < 0.011;
+    return Math.abs(now.private - (partsBefore.private + hidden20.got)) < 0.011 && Math.abs(now.public - partsBefore.public) < 0.011;
   }, 300_000);
-  log(`7 dollars were in the private part ${((Date.now() - begun) / 1000).toFixed(0)}s after they were paid on Solana`);
+  log(`${hidden20.got} dollars were in the private part ${((Date.now() - begun) / 1000).toFixed(0)}s after 20 were paid on Solana`);
   await shot(alice, "18-home-after-private-deposit");
 
   // The list of transactions has what was done with the dollars, each row in USDC: what came
@@ -563,7 +595,7 @@ try {
   const alices = await listed(alice);
   log("alice's transactions:", JSON.stringify(alices));
   check("the list has the dollars that came in", has(alices, /^Received \+[\d.,]+ USDC$/));
-  check("the list has the dollars that came in privately", has(alices, /^Received privately \+7\.00 USDC$/));
+  check("the list has the dollars that came in privately", has(alices, /^Received privately \+[\d.,]+ USDC$/));
   check("the list has a swap for dollars and one out of them", has(alices, /^Swapped \+[\d.,]+ USDC-.+ DAH$/) && has(alices, /^Swapped \+.+ DAH-[\d.,]+ USDC$/));
   check("the list has the payment on Dahba", has(alices, /^Sent -1\.50 USDC$/));
   check("the list has the private payment", has(alices, /^Sent privately -0\.50 USDC$/));
@@ -573,9 +605,12 @@ try {
   log("bob's transactions:", JSON.stringify(bobs));
   check("bob's list has what he was paid", has(bobs, /^Received \+1\.50 USDC$/) && has(bobs, /^Received privately \+0\.50 USDC$/));
 
-  // The page loaded again: the wallet stays open, with its coins
+  // The page loaded again: the wallet stays open, with its coins. It opens on what it last kept and
+  // reads the blocks since: the private dollars are as they were once it has.
+  const kept = (await parts(alice)).private;
   await page.reload();
   await until("Home after the page is loaded again", async () => (await home(alice)).usdc !== null && (await home(alice)).usdc > 0, 120_000);
+  await until("the private dollars as they were", async () => Math.abs((await parts(alice)).private - kept) < 0.011, 120_000);
   await shot(alice, "14-home-after-reload");
 
   // A private payment that is one transaction: the wallet holds private coins for its fee (what
@@ -591,6 +626,47 @@ try {
     await until("the private dollars less", async () => Math.abs((await parts(alice)).private - (held - 0.3)) < 0.011, 180_000);
     await page.waitForTimeout(15_000);
   }
+
+  // Dollars for coins out of a wallet that holds both privately only, as one whose first deposit
+  // was to its private address: the coins that came with it are private too. Making the dollars
+  // public brings the coin that opens them in the same transaction, so the swap is two
+  // transactions, not three, and what the first takes is proven while the window is read.
+  const carol = await person(browser, "carol");
+  await button(carol.page, "Receive").click();
+  const receives = carol.page.locator(".dialog");
+  await receives.locator(".segments button", { hasText: "USDC" }).click();
+  await receives.locator(".segments button", { hasText: "Solana" }).click();
+  const carolsAddress = async () => ((await receives.locator(".address").textContent()) ?? "").trim();
+  const carolsPrivateTurn = receives.locator(".private-line:not(.spare) .switch");
+  await carolsPrivateTurn.setChecked(false);
+  const carolsPublic = await until("carol's Solana address", async () => solanaShape.test(await carolsAddress()) && carolsAddress(), 30_000);
+  await carolsPrivateTurn.setChecked(true);
+  const carolsPrivate = await until("carol's private deposit address", async () => {
+    const at = await carolsAddress();
+    return solanaShape.test(at) && at !== carolsPublic && at;
+  }, 30_000);
+  log("carol pays dollars in privately at", carolsPrivate);
+  // 20, as alice's last: at this market's price, the fee for the 2 DAH that come with a first
+  // deposit takes most of 10
+  await hand("/pay", { chain: "solana", to: carolsPrivate, amount: "20000000" });
+  await until("carol's deposit to be received", async () => (await receives.locator("h1", { hasText: "Received" }).count()) > 0, 300_000);
+  const carols = await deposited(receives);
+  await button(carol.page, "Done").click();
+  await until("carol's private dollars and the coins that came with them", async () => {
+    const [now, held] = [await home(carol), await parts(carol)];
+    return Math.abs(held.private - carols.got) < 0.011 && held.public < 0.011 && now.coins >= 1.9;
+  }, 300_000);
+  await shot(carol, "21-home-private-only");
+  // Pressed the moment the price shows, as a person in a hurry does
+  const hurried = await swap(carol, "USDC", 2, "21-swap-private-at-once");
+  log(`carol swapped 2 private USDC, pressed at once: ${hurried.seconds.toFixed(1)}s after the press`, JSON.stringify(hurried.said));
+  await until("carol's private dollars less 2", async () => Math.abs((await parts(carol)).private - (carols.got - 2)) < 0.021, 180_000);
+  await carol.page.waitForTimeout(15_000);
+  // Pressed after the price was read: what the first transaction takes is proven by then
+  const read = await swap(carol, "USDC", 2, "21-swap-private-read", 10_000);
+  log(`carol swapped 2 private USDC, ten seconds after the price: ${read.seconds.toFixed(1)}s after the press`, JSON.stringify(read.said));
+  await until("carol's private dollars less 4", async () => Math.abs((await parts(carol)).private - (carols.got - 4)) < 0.021, 180_000);
+  check("a swap out of private dollars read before the press waits for no proof", read.seconds < hurried.seconds && read.seconds < 15);
 
   for (const who of people) check(`${who.name}'s page said nothing was wrong`, who.errors.length === 0 || (log(who.errors.join("\n")), false));
 } catch (error) {

@@ -98,6 +98,9 @@ try {
   const events = rows("events");
   const kinds = events.map((row) => row.kind).join(" ");
   check("the app is told as opened, once", events.filter((row) => row.kind === "open").length === 1, kinds);
+  // And how the browser runs the engine, which is what a proof's time there comes down to. The stand-in backend has none.
+  const opened = events.find((row) => row.kind === "open");
+  check("the opening says how the engine runs", /^engine (on several cores|on one core|not started yet), \d+ cores told$/.test(opened?.detail ?? ""), JSON.stringify(opened));
   check("a wallet restored is told as that", events.some((row) => row.kind === "wallet_restored" && row.ok === true), kinds);
   const open = events.find((row) => row.kind === "send" && row.private === false);
   check("a payment between public addresses is told with its amount, receiver and transaction", open?.amount === "12.5" && open.receiver === PUBLIC && typeof open.tx === "string" && open.tx !== "" && open.ok === true && open.ms >= 0, JSON.stringify(open));

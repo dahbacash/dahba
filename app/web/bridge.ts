@@ -39,7 +39,7 @@ const waiting = new Map<number, Waiting>();
  * wallet being made): while one of those waits for its answer, the wallet does not go to another
  * tab (./tabs). A command that is not named here counts as work.
  */
-const READS = new Set(["status", "overview", "transactions", "tokens", "chart", "waits", "mining_key", "seed_phrase", "new_seed_phrase", "quote", "swap_quote", "token_quote", "payout_quote", "launch_quote", "trade_quote", "prove_ahead", "token_prove_ahead"]);
+const READS = new Set(["status", "overview", "transactions", "tokens", "chart", "waits", "mining_key", "seed_phrase", "new_seed_phrase", "quote", "swap_quote", "token_quote", "payout_quote", "launch_quote", "trade_quote", "prove_ahead", "token_prove_ahead", "swap_ahead"]);
 /** How many pieces of work wait for their answer */
 let working = 0;
 const listeners = new Map<string, Set<(payload: unknown) => void>>();

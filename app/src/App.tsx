@@ -8,7 +8,6 @@ import {
   SentInPart,
   type ActivityRow,
   type Balance,
-  type Brings,
   type Kind,
   type Miner,
   type MiningStats,
@@ -1153,14 +1152,6 @@ function useLingering(on: boolean, ms: number): boolean {
     return () => clearTimeout(timer);
   }, [on, ms]);
   return on || lingering;
-}
-
-/**
- * The line under a form whose payment or trade waits for the wallet's other balance: what comes
- * over first, and from where. It says why this one takes longer than a payment in one transaction.
- */
-function takesFirst(brings: Brings): string {
-  return `Takes ${pretty(brings.amount)} ${brings.ticker} from your ${brings.from} balance first`;
 }
 
 function message(error: unknown): string {
@@ -2579,7 +2570,8 @@ function Pay({ data, own, coins, worth, sizer = false, beside, onClose }: { data
   const several = quote !== null && quote.transactions > 1;
   // Under the form, where the payment is more than one transaction: that the other balance sends
   // coins over first, and how much. It is what the payment waits for, so it is what is said.
-  const steps = !several ? "" : quote.brings ? takesFirst({ amount: quote.brings, ticker: TICKER, from: other(from) }) : `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions`;
+  // What the other balance brings over first goes by itself, unsaid
+  const steps = !several || quote.brings ? "" : `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions`;
   const title = own ? "Move" : "Send";
   // What the typed amount is worth, beside it in its box
   const typedWorth = worthOf(amount, worth);
@@ -3218,6 +3210,17 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
     setQuoted(key);
   };
 
+  // What a swap takes is proven while the window is read, as a payment's is: the key proofs are
+  // made with is built at once, and a moment after the window opens or turns, what a sale out of
+  // private dollars takes first, which is the same whatever is sold. An app from before this has
+  // no such call.
+  useEffect(() => {
+    if (stage !== "edit") return;
+    void api.warmUp().catch(() => undefined);
+    const ahead = setTimeout(() => void api.swapAhead({ token: token.id, side, amount: "" }).catch(() => undefined), 150);
+    return () => clearTimeout(ahead);
+  }, [token.id, side, stage]);
+
   // Price the swap a moment after the typing stops
   useEffect(() => {
     if (!complete) {
@@ -3226,6 +3229,7 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
       return;
     }
     let stale = false;
+    let ahead: ReturnType<typeof setTimeout> | undefined;
     const timer = setTimeout(() => {
       api
         .swapQuote(swap)
@@ -3233,6 +3237,9 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
           if (stale) return;
           priced(result);
           setError("");
+          // Once the price has stood for a moment, the swap itself is proven while it is read.
+          // One the pool is short for is never sent, and not proven.
+          if (!shortOf(result)) ahead = setTimeout(() => void api.swapAhead(swap).catch(() => undefined), PROVES_AHEAD_AFTER - 250);
         })
         .catch((err) => {
           if (stale) return;
@@ -3243,6 +3250,7 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
     return () => {
       stale = true;
       clearTimeout(timer);
+      clearTimeout(ahead);
     };
     // `key` stands for every field of the swap
   }, [key, complete]);
@@ -3402,7 +3410,9 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
                 placeholder="0"
                 value={amount}
                 onChange={(event) => setAmount(buy ? cleanAmount(event.target.value) : cleanUnits(event.target.value, token.decimals))}
-                disabled={sending}
+                // Read only, not disabled, while it swaps: Safari greys a disabled box out whatever
+                // its colour says, and what is paid should look as what is got does
+                readOnly={sending}
                 data-first
               />
               <CoinName dollar={!buy} ticker={pays} />
@@ -3478,7 +3488,7 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
           )}
         </div>
         <div className="foot">
-          <p className={`note ${error || said ? "error" : ""}`}>{error || said || (several ? (quote.brings ? takesFirst(quote.brings) : `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions`) : "")}</p>
+          <p className={`note ${error || said ? "error" : ""}`}>{error || said || (several && !quote.brings ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
           <Button busy={sending} disabled={short}>
             {impact !== null && impact >= IMPACT_IS_LARGE ? "Swap anyway" : "Swap"}
           </Button>
@@ -3903,7 +3913,7 @@ function PayDollars({ data, dollars, coins, own = false, sizer = false, beside, 
         </div>
       </div>
       <div className="foot">
-        <p className={`note ${error ? "error" : ""}`}>{error || (several ? (quote.brings ? takesFirst(quote.brings) : `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions`) : "")}</p>
+        <p className={`note ${error ? "error" : ""}`}>{error || (several && !quote.brings ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
         <Button busy={sending}>{own ? "Move" : "Send"}</Button>
       </div>
       {scanning && (

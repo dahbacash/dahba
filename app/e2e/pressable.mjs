@@ -674,7 +674,8 @@ part(async (check) => {
   await page.close();
 });
 part(async (check) => {
-  // The stand-in wallet holds 480 privately: a private payment of 1250 takes the rest from the public balance first
+  // The stand-in wallet holds 480 privately: a private payment of 1250 takes the rest from the public
+  // balance first. The form says nothing of it: that goes by itself
   const said = "a payment the other balance sends coins over for";
   for (const [name, width, query] of [["the window", 1080, ""], ["the popup", 380, "shell=web&"]]) {
     const page = await browser.newPage({ viewport: { width, height: name === "the popup" ? 600 : 720 } });
@@ -685,8 +686,9 @@ part(async (check) => {
       await form.locator("input.mono").fill(PAID);
       await form.locator(".amount-input input").fill("1250");
       await page.waitForTimeout(900);
-      const note = await form.locator(".foot .note").evaluate((line) => ({ text: line.textContent.trim(), tall: line.getBoundingClientRect().height }));
-      check(`${said}: ${name} says how much is taken from which balance first, on one line`, /^Takes [\d,.]+ DAH from your public balance first$/.test(note.text) && note.tall <= 21, `${note.text} / ${note.tall} px`);
+      const priced = (await page.locator("dialog[open] .lines .row").first().locator("span").nth(1).textContent()).trim();
+      const note = await form.locator(".foot .note").evaluate((line) => line.textContent.trim());
+      check(`${said}: ${name} prices it and says nothing of the other balance`, priced !== "" && note === "", `fee "${priced}", note "${note}"`);
       // The same of dollars: 40 of the 250 are private, and a private payment of 100 takes 60 from the public part first
       await page.keyboard.press("Escape");
       await page.locator(".page .actions .btn", { hasText: "Send" }).first().click({ timeout: 8000 });
@@ -695,8 +697,9 @@ part(async (check) => {
       await open.locator("input.mono:visible").first().fill(PAID);
       await open.locator(".amount-input input:visible").first().fill("100");
       await page.waitForTimeout(900);
-      const line = await open.locator(".foot .note:visible").first().evaluate((line) => ({ text: line.textContent.trim(), tall: line.getBoundingClientRect().height }));
-      check(`${said}: ${name} says the same of dollars`, line.text === "Takes 60 USDC from your public balance first" && line.tall <= 21, `${line.text} / ${line.tall} px`);
+      const fee = (await open.locator(".lines .row:visible").first().locator("span").nth(1).textContent()).trim();
+      const line = await open.locator(".foot .note:visible").first().evaluate((line) => line.textContent.trim());
+      check(`${said}: ${name} does the same of dollars`, fee !== "" && line === "", `fee "${fee}", note "${line}"`);
     } catch (err) {
       check(`${said}: ${name}`, false, String(err).split("\n")[0]);
     }

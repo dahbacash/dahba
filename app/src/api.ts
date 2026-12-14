@@ -306,6 +306,12 @@ export const api = {
   swapQuote: (swap: Swap) => invoke<SwapQuote>("swap_quote", swap),
   /** `least`: the least it may bring for it to go out, tokens for a buy and coins for a sale */
   swap: (swap: Swap, least: string) => inTurn(() => invoke<Traded>("swap", { ...swap, least })),
+  /**
+   * Proves what a swap takes while its window is read, so that the press only has to send it.
+   * With no amount yet: what a sale out of private dollars takes first, which is the same whatever
+   * is sold. An app from before this knows no such call.
+   */
+  swapAhead: (swap: Swap) => invoke<void>("swap_ahead", swap),
   tokenQuote: (payment: TokenPayment) => invoke<TokenQuote>("token_quote", payment),
   /** Pays a token to a public address. Resolves to the payment's id. */
   /** Proves the payment while its form is read, where it takes a proof. An app from before has no such call. */
