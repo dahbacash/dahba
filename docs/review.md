@@ -83,7 +83,8 @@ public even though their owners are not, and the private pool's balance is an en
 UTXO set, so a node can add the supply up:
 
 - A node's `getCoinSupply` call, or the explorer's figure
-  (`https://explorer.dahba.cash/api/supply/circulating`).
+  (`https://explorer.dahba.cash/api/supply/circulating`). The explorer's code is public too:
+  https://github.com/dahbacash/dahba-explorer (`server/src/schedule.js` holds the same reward table).
 - The schedule itself: `consensus/src/processes/coinbase.rs` and its tests. "Supply" in
   `DESIGN.md` has the table and says exactly how far under 21 billion it ends.
 - `cargo test --release -p kaspa-testing-integration wallet_` mines on a network that pays

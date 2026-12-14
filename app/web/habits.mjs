@@ -40,6 +40,30 @@ for (const file of ["web.html", "ext/popup.html", "ext/panel.html", "ext/tab.htm
   check(`${file} is not offered for translation`, /<html[^>]* translate="no"/.test(page) && /<meta name="google" content="notranslate"/.test(page));
 }
 
+// Added to a phone's home screen, the web wallet is an app of its own: the page names what a
+// phone asks for, and every file named is there at its size
+{
+  const page = readFileSync(path.join(app, "web.html"), "utf8");
+  const named = ['<link rel="manifest" href="/manifest.webmanifest"', '<link rel="apple-touch-icon" href="/apple-touch-icon.png"', '<meta name="apple-mobile-web-app-capable" content="yes"', '<meta name="mobile-web-app-capable" content="yes"'];
+  check("web.html names what a home screen asks for", named.every((one) => page.includes(one)));
+  const size = (file) => {
+    const png = readFileSync(path.join(app, "web/public", file));
+    return `${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`;
+  };
+  let seen = "";
+  let whole = false;
+  try {
+    const manifest = JSON.parse(readFileSync(path.join(app, "web/public/manifest.webmanifest"), "utf8"));
+    const wrong = manifest.icons.filter((icon) => size(icon.src) !== icon.sizes).map((icon) => icon.src);
+    const has = (sizes, purpose) => manifest.icons.some((icon) => icon.sizes === sizes && icon.purpose === purpose);
+    whole = manifest.display === "standalone" && manifest.start_url === "/" && Boolean(manifest.name && manifest.short_name) && wrong.length === 0 && has("192x192", "any") && has("512x512", "any") && has("512x512", "maskable") && size("apple-touch-icon.png") === "180x180";
+    seen = wrong.join(", ");
+  } catch (error) {
+    seen = error.message;
+  }
+  check("the home screen's manifest is whole and its icons are their size", whole, seen);
+}
+
 /* ---------- the screens, in a browser ---------- */
 
 async function marked(page, locator) {

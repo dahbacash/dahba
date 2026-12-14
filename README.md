@@ -15,7 +15,7 @@ Mainnet has been running since December 5, 2026. There is a Testnet beside it, w
 | | |
 |---|---|
 | Apps (Mac, Windows, browser, Chrome extension) | https://dahba.cash/download |
-| Block explorer | https://explorer.dahba.cash |
+| Block explorer | https://explorer.dahba.cash (its code: https://github.com/dahbacash/dahba-explorer) |
 | Nodes online | https://dahba.cash/nodes |
 | Run a node (guide, and the node for Linux) | https://dahba.cash/run-a-node |
 | Mine (the miner kit for Windows and Linux) | https://dahba.cash/mining |
