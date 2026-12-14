@@ -58,6 +58,17 @@ pub const MAX_TRANSACTIONS: usize = 50;
 /// coin, so that a fee that went up while it came is still paid
 const SPARE: u64 = kaspa_consensus_core::constants::SOMPI_PER_KASPA;
 
+/// How a bundle is built, and the fewest actions that gives it. A bundle has an action for every
+/// note it spends or makes, whichever is more. A payment out of a private balance to a private
+/// address has two at least: nearly every one makes two notes, the payment and its change, and one
+/// that leaves no change is filled up to look like the rest. Any other bundle has as many as it
+/// needs and no more: its transaction says in public what it moves into or out of the private
+/// side, so a second action would hide only that one note was enough, and the proof of two takes
+/// about twice as long as the proof of one.
+pub(crate) fn bundle_of(between_private: bool) -> (BundleType, usize) {
+    if between_private { (BundleType::DEFAULT, 2) } else { (BundleType::UNPADDED, 1) }
+}
+
 /// Said where the whole of a payment would cost more than the fee its form showed
 pub const FEE_WENT_UP: &str = "The network fee went up. Check the new fee and send again.";
 
@@ -363,13 +374,18 @@ impl Wallet {
         Ok(plan)
     }
 
-    /// How many shielded actions the plan's bundle has (zero if it has no bundle). A bundle has an
-    /// action per spent note and never fewer than two; its outputs (payment and change) fit in those.
+    /// Whether the plan pays out of the private balance to a private address
+    fn between_private(plan: &Plan) -> bool {
+        plan.source == Source::Private && matches!(plan.destination, Destination::Private(_))
+    }
+
+    /// How many shielded actions the plan's bundle has (zero if it has no bundle): one for every
+    /// note it spends, and no fewer than a bundle of its kind has ([`bundle_of`]). The notes it
+    /// makes, the payment and its change, fit in those.
     fn actions(plan: &Plan) -> usize {
         match (plan.source, &plan.destination) {
             (Source::Public, Destination::Public(_)) => 0,
-            (Source::Public, Destination::Private(_)) => 2,
-            (Source::Private, _) => plan.notes.len().max(2),
+            _ => plan.notes.len().max(bundle_of(Self::between_private(plan)).1),
         }
     }
 
@@ -481,7 +497,8 @@ impl Wallet {
                 _ => (Flags::SPENDS_DISABLED, Option::from(Anchor::from_bytes(empty_anchor())).expect("the empty root is valid")),
             };
 
-            let mut builder = Builder::new(BundleType::DEFAULT, pool_version(), flags, anchor).map_err(build_error)?;
+            let (kind, _) = bundle_of(Self::between_private(plan));
+            let mut builder = Builder::new(kind, pool_version(), flags, anchor).map_err(build_error)?;
             for (note, path) in plan.notes.iter().zip(paths) {
                 let note = note.to_note().ok_or(Error::Build("a stored note is damaged".into()))?;
                 builder.add_spend(viewing_key.clone(), note, path).map_err(build_error)?;
@@ -500,6 +517,10 @@ impl Wallet {
             }
             let (bundle, _) = builder.build::<i64>(rng()).map_err(build_error)?.ok_or(Error::Build("empty bundle".into()))?;
             debug_assert_eq!(*bundle.value_balance(), Self::value_balance(plan));
+            // The fee was worked out on a bundle of this many actions
+            if bundle.actions().len() != Self::actions(plan) {
+                return Err(Error::Build("a bundle is not the size its fee was worked out on".into()));
+            }
 
             // One key signs for every note of this wallet
             let spend_keys = plan.notes.first().map(|_| SpendAuthorizingKey::from(&self.keys.spending_key)).into_iter().collect();

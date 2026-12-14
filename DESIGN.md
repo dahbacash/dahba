@@ -810,6 +810,21 @@ wallet made before this keeps opening with.
 - **The proof** of a private payment is made away from the wallet
   (`Wallet::prepare`, then `Unsealed::seal`), so the app goes on following the
   chain and showing balances meanwhile.
+- **The size of a proof.** The private side of a payment is a bundle of
+  actions: one for every note it spends or makes, whichever is more. Its proof
+  takes about as long as it has actions, and it is charged by them. A payment
+  between two private addresses has two at least: nearly every one makes two
+  notes, the payment and its change, and one that leaves no change is filled up
+  to two so that it looks like the rest. Any other bundle has as many as it
+  needs and no more (`bundle_of` in `wallet/dahba/src/send.rs`): a move into or
+  out of the private balance, a trade paid out of it, and the coins that pay a
+  token payment's fee say in public what they move, so a second action would
+  hide only that one note was enough. Where one note holds such a payment it is
+  one action: a smaller proof, and a lower fee. The chain shows of it that one
+  note was spent and one came back at most. Nodes take a bundle of any number
+  of actions from one up, and always did. Measured in Safari's engine on four
+  cores: a proof of two actions 1.9 s, of one 1.1 s; a swap of private dollars
+  pressed the moment its price shows 2.6 s with two, 1.5 s with one.
 - **The list of transactions.** The wallet keeps its history in two lists: its
   mining rewards (`State::activity`, the newest 10,000 to 20,000) and everything
   else (`State::payments`: the newest 10,000 to 20,000 payments and the newest
@@ -2121,9 +2136,10 @@ plain payment weighs 2,049):
 | A private token payment, fee from private coins (two bundles) | 178,435 |
 | Tokens out of the pool, fee and the new holding's coins from private coins | 180,951 |
 
-A private token payment is two bundles of two actions each, so it weighs twice
-a private coin payment, and a block has room for two of them (ten blocks a
-second).
+The toys' private token payment is two bundles of two actions each, so it
+weighs twice a private coin payment, and a block has room for two of them (ten
+blocks a second). A wallet's weighs less where one note pays its fee: one
+action for the fee and two for the payment ("The size of a proof").
 
 The toys' coins are at addresses that are a key alone. A wallet's address asks
 for a hash-based signature as well, and that is most of what its public payments

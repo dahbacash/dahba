@@ -15,7 +15,11 @@ use dahba_wallet::{
 use kaspa_addresses::{Address, Version};
 use kaspa_consensus::params::SIMNET_PARAMS;
 use kaspa_consensus_core::{
-    block::Block, constants::SOMPI_PER_KASPA, merkle::calc_hash_merkle_root, network::NetworkType, shielded::REWARD_ANCHOR_INTERVAL,
+    block::Block,
+    constants::SOMPI_PER_KASPA,
+    merkle::calc_hash_merkle_root,
+    network::NetworkType,
+    shielded::{REWARD_ANCHOR_INTERVAL, declared_actions},
     tx::ScriptPublicKey,
 };
 use kaspa_grpc_client::GrpcClient;
@@ -87,6 +91,8 @@ async fn wallet_public_and_private_payments() {
     let plan = alice.plan(Source::Public, alice.own_destination(Source::Public), 100 * COIN, feerate).unwrap();
     let shield_fee = plan.fee;
     assert!(shield_fee > public_fee, "a private transaction is heavier, so it costs more");
+    // It makes one note, and that it does shows in the amount it moves: a bundle of one action
+    assert_eq!(declared_actions(&alice.build(&plan).unwrap()), 1);
     alice.send(&client, &plan).await.unwrap();
     confirm(&client, &blank_address, &mut [&mut alice]).await;
     assert_eq!(alice.balance().private, 100 * COIN);
@@ -98,6 +104,8 @@ async fn wallet_public_and_private_payments() {
     let destination = alice.parse_destination(&bob.private_address()).unwrap();
     let plan = alice.plan(Source::Private, destination, 30 * COIN, feerate).unwrap();
     let private_fee = plan.fee;
+    // The payment and its change: two actions, as a payment between private addresses always has
+    assert_eq!(declared_actions(&alice.build(&plan).unwrap()), 2);
     alice.send(&client, &plan).await.unwrap();
     assert_eq!(alice.balance().private_spendable, 0, "her one note is in use");
     confirm(&client, &blank_address, &mut [&mut alice, &mut bob]).await;
@@ -112,6 +120,10 @@ async fn wallet_public_and_private_payments() {
     // Private to public: Bob takes 12 coins out to his own public address
     let plan = bob.plan(Source::Private, bob.own_destination(Source::Private), 12 * COIN, feerate).unwrap();
     let unshield_fee = plan.fee;
+    // One note holds it, and its change comes back in the same action: a bundle of one, which
+    // weighs less than the two of a payment between private addresses
+    assert_eq!(declared_actions(&bob.build(&plan).unwrap()), 1);
+    assert!(unshield_fee < private_fee);
     bob.send(&client, &plan).await.unwrap();
     confirm(&client, &blank_address, &mut [&mut bob]).await;
     assert_eq!(bob.balance().public, 22 * COIN);

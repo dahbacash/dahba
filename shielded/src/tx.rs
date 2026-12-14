@@ -123,6 +123,14 @@ impl From<UnauthorizedBundle<i64>> for BundleToSeal {
 }
 
 impl BundleToSeal {
+    /// How many actions it has
+    pub fn actions(&self) -> usize {
+        match self {
+            Self::Built(bundle) => bundle.actions().len(),
+            Self::Proven(bundle) => bundle.actions().len(),
+        }
+    }
+
     fn encode_unauthorized(&self) -> Vec<u8> {
         match self {
             Self::Built(bundle) => encode_unauthorized(bundle),

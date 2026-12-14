@@ -28,7 +28,7 @@ use dahba_shielded::{
     BundleToSeal, ProvenBundle, empty_anchor,
     orchard::{
         self, Anchor,
-        builder::{Builder, BundleType, UnauthorizedBundle},
+        builder::{Builder, UnauthorizedBundle},
         bundle::Flags,
         keys::{Scope, SpendAuthorizingKey},
         value::NoteValue,
@@ -55,7 +55,7 @@ use crate::{
     Error, OwnedNote, Reserved, Utxo, Wallet, format_amount,
     market::{Market, Payout, Terms, Trade},
     memo,
-    send::{Destination, Plan, Source, Unsealed, build_error},
+    send::{Destination, Plan, Source, Unsealed, build_error, bundle_of},
     token::{
         Descriptor, LAUNCH_OUTPUT, MARKET, Opened, TOKEN_INPUT_BUDGET, TokenState, holding_spk, note_payload, owner_of,
         platform_script, spend_script,
@@ -96,8 +96,8 @@ const PLENTY: u64 = 1_000 * SOMPI_PER_KASPA;
 pub const MAX_TOKEN_SPENDS: usize = 5;
 
 /// How many pieces of private coins a token payment spends at most for its fee. With the notes of the
-/// token, and the two actions the smallest bundle has, that is what a block has room for (a test
-/// holds the two limits to the network's).
+/// token, an action each, that is what a block has room for (a test holds the two limits to the
+/// network's).
 const MAX_COIN_SPENDS: usize = 5;
 
 /// What an input that spends coins commits to spend on its script for each signature operation, in a
@@ -233,24 +233,6 @@ impl TokenPlan {
         self.bundles().len()
     }
 
-    /// The holdings of the token it spends, in the order it spends them
-    #[cfg(test)]
-    pub(crate) fn spent_holdings(&self) -> Vec<TransactionOutpoint> {
-        self.holdings.iter().map(|(outpoint, _)| *outpoint).collect()
-    }
-
-    /// The holdings of the token it makes, each with the coins it sits on
-    #[cfg(test)]
-    pub(crate) fn made_holdings(&self) -> &[(TokenState, u64)] {
-        &self.outputs
-    }
-
-    /// Its public coins: how many of the wallet's it spends, what comes back, and where to
-    #[cfg(test)]
-    pub(crate) fn public_coins(&self) -> (usize, u64, Option<&ScriptPublicKey>) {
-        (self.utxos.len(), self.change, self.change_script.as_ref())
-    }
-
     /// Whether `other` is the same payment out of the same holdings, coins and notes: a
     /// transaction built from the one is the transaction the other would build
     pub fn same_as(&self, other: &TokenPlan) -> bool {
@@ -331,17 +313,24 @@ impl TokenPlan {
         i64::try_from(self.fee).unwrap_or(i64::MAX).saturating_add(self.coins.max(0))
     }
 
+    /// Whether it pays out of the private side of the token to a private address
+    fn between_private(&self) -> bool {
+        self.source == Source::Private && matches!(self.destination, Destination::Private(_))
+    }
+
     /// The bundles of the payment's transaction, in the order its payload lists them: the pool, how
     /// many actions, and what it takes out of the pool. A bundle has an action for every note it
-    /// spends, and never fewer than two; the notes it makes fit in those.
+    /// spends, and no fewer than a bundle of its kind has ([`bundle_of`]); the notes it makes fit
+    /// in those. The bundle of the coins is of one kind whoever is paid: it is proven before that
+    /// is known ([`ProvenCoins`]).
     fn bundles(&self) -> Vec<(Hash, usize, i64)> {
         let mut bundles = Vec::new();
         if !self.coin_notes.is_empty() {
-            bundles.push((COIN_POOL, self.coin_notes.len().max(2), self.coin_balance()));
+            bundles.push((COIN_POOL, self.coin_notes.len().max(bundle_of(false).1), self.coin_balance()));
         }
         let to_private = matches!(self.destination, Destination::Private(_));
         if !self.launch && (self.source == Source::Private || to_private) {
-            bundles.push((self.token, self.token_notes.len().max(2), self.token_balance()));
+            bundles.push((self.token, self.token_notes.len().max(bundle_of(self.between_private()).1), self.token_balance()));
         }
         bundles
     }
@@ -1747,6 +1736,7 @@ impl Wallet {
         notes: &[OwnedNote],
         outputs: &[(Scope, orchard::Address, u64, [u8; 512])],
         takes_out: i64,
+        between_private: bool,
     ) -> Result<(UnauthorizedBundle<i64>, Vec<SpendAuthorizingKey>), Error> {
         let viewing_key = &self.keys.viewing_key;
         let damaged = || Error::Build("a stored note is damaged".into());
@@ -1763,7 +1753,7 @@ impl Wallet {
             }
             _ => (Flags::SPENDS_DISABLED, Option::from(Anchor::from_bytes(empty_anchor())).expect("the empty root is valid")),
         };
-        let mut builder = Builder::new(BundleType::DEFAULT, pool_version(), flags, anchor).map_err(build_error)?;
+        let mut builder = Builder::new(bundle_of(between_private).0, pool_version(), flags, anchor).map_err(build_error)?;
         for (note, path) in notes.iter().zip(paths) {
             builder.add_spend(viewing_key.clone(), note.to_note().ok_or_else(damaged)?, path).map_err(build_error)?;
         }
@@ -1795,7 +1785,7 @@ impl Wallet {
     /// The bundle of the plan's private coins: it spends them, and makes a note of what comes back
     fn coins_bundle(&self, plan: &TokenPlan) -> Result<(UnauthorizedBundle<i64>, Vec<SpendAuthorizingKey>), Error> {
         let change = (plan.coin_change > 0).then(|| (Scope::Internal, self.keys.private_change_address(), plan.coin_change, memo::of_coins(None)));
-        self.pool_bundle(&self.state.tree, &plan.coin_notes, change.as_slice(), plan.coin_balance())
+        self.pool_bundle(&self.state.tree, &plan.coin_notes, change.as_slice(), plan.coin_balance(), false)
     }
 
     /// The bundle that takes the plan's tokens out of their private side, to be proven ahead of
@@ -1826,7 +1816,7 @@ impl Wallet {
         // A payment into the private side spends no note, and so needs no tree
         let no_tree = NoteTree::default();
         let tree = self.state.tokens.pools.get(&plan.token).map_or(&no_tree, |pool| &pool.tree);
-        self.pool_bundle(tree, &plan.token_notes, &notes, plan.token_balance())
+        self.pool_bundle(tree, &plan.token_notes, &notes, plan.token_balance(), plan.between_private())
     }
 
     /// Builds the plan's transaction up to the slow part: what is left is the privacy proofs and the
@@ -1850,7 +1840,7 @@ impl Wallet {
         let transaction = Transaction::new(TX_VERSION_TOCCATA, inputs, outputs, 0, SUBNETWORK_ID_NATIVE, 0, plan.plain_payload());
         let mut unsealed = Unsealed { transaction, bundle: None, pools: vec![], signing: None };
 
-        for (pool, _, _) in plan.bundles() {
+        for (pool, actions, _) in plan.bundles() {
             // One key signs for every note of this wallet
             let signs = || vec![SpendAuthorizingKey::from(&self.keys.spending_key)];
             let (bundle, keys): (BundleToSeal, _) = if pool == COIN_POOL {
@@ -1870,6 +1860,10 @@ impl Wallet {
                     }
                 }
             };
+            // The fee was worked out on a bundle of this many actions
+            if bundle.actions() != actions {
+                return Err(Error::Build("a bundle is not the size its fee was worked out on".into()));
+            }
             unsealed.pools.push((pool, bundle, keys));
         }
 
@@ -1930,6 +1924,27 @@ impl Wallet {
 /// The position of a launch's output that is the token's first holding: its first, as the wallet
 /// builds it
 const _: () = assert!(LAUNCH_OUTPUT == 0);
+
+/// What the tests of other files read of a plan. They sit here, below the code: a reader put
+/// among it moves every line under it, and the engine carries those lines in what it says when
+/// it stops, so an engine built after would be another file for a change that is in no engine
+#[cfg(test)]
+impl TokenPlan {
+    /// The holdings of the token it spends, in the order it spends them
+    pub(crate) fn spent_holdings(&self) -> Vec<TransactionOutpoint> {
+        self.holdings.iter().map(|(outpoint, _)| *outpoint).collect()
+    }
+
+    /// The holdings of the token it makes, each with the coins it sits on
+    pub(crate) fn made_holdings(&self) -> &[(TokenState, u64)] {
+        &self.outputs
+    }
+
+    /// Its public coins: how many of the wallet's it spends, what comes back, and where to
+    pub(crate) fn public_coins(&self) -> (usize, u64, Option<&ScriptPublicKey>) {
+        (self.utxos.len(), self.change, self.change_script.as_ref())
+    }
+}
 
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects)]

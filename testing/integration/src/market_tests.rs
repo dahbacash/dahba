@@ -13,7 +13,7 @@ use dahba_wallet::token::{TokenState, holding_spk, owner_of, platform_script};
 use dahba_wallet::{Brought, CARRY, Destination, Error, Market, MarketMove, Source, State, Terms, TokenStep, Wallet, new_phrase};
 use kaspa_addresses::{Address, Version};
 use kaspa_consensus::params::SIMNET_PARAMS;
-use kaspa_consensus_core::{constants::SOMPI_PER_KASPA, network::NetworkType};
+use kaspa_consensus_core::{constants::SOMPI_PER_KASPA, network::NetworkType, shielded::declared_actions};
 use kaspa_hashes::Hash;
 use kaspa_rpc_core::api::rpc::RpcApi;
 use kaspa_txscript::extract_script_pub_key_address;
@@ -516,6 +516,9 @@ async fn trades_out_of_the_private_balance_through_a_node() {
     assert!(client.submit_transaction((&stale).into(), false).await.is_err());
     let before = coins(&bob);
     let transaction = bob.prepare_token_with(&late, None, Some(&proven)).unwrap().seal(None).unwrap();
+    // One note holds the sale, and what is left of it comes back in the same action: the one
+    // proof of the sale is of one action
+    assert_eq!(declared_actions(&transaction), 1);
     client.submit_transaction((&transaction).into(), false).await.unwrap();
     bob.reserve_token(&late);
     confirm(&client, &blank_address, &mut [&mut bob]).await;
@@ -555,6 +558,8 @@ async fn trades_out_of_the_private_balance_through_a_node() {
     assert_eq!(bought, pool.buy(offer).unwrap());
     assert_eq!((forecast.transactions, forecast.fee, forecast.under), (1, buy.fee, CARRY as i64));
     assert_eq!(forecast.brings, Some(Brought { from: Source::Private, amount: bought.coins, coins: true }));
+    // One note pays it: a proof of one action here too
+    assert_eq!(declared_actions(&carol.build_token(&buy).unwrap()), 1);
     carol.send_token(&client, &buy).await.unwrap();
     confirm(&client, &blank_address, &mut [&mut carol]).await;
     assert!(carol.has_landed_token(&buy));

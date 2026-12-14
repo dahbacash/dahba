@@ -55,6 +55,8 @@ const CORES = Number(process.env.E2E_CORES ?? 0) || 0;
 // built too). A phone takes about two and a half times as long as this computer does with four of
 // its cores (measured: the same swap, 32.4 s on an iPhone and 13.6 s here).
 const AT_MOST = { read: 2, hurried: 6, loaded: 9 };
+/** How soon after the press the Swap window says what it is doing, in ms: the swap is made behind it */
+const ANSWERS_IN = 1000;
 /** How long a price is read before the press, where it is read: longer than a proof takes here */
 const READS_FOR = 6_000;
 // Taking a screenshot puts a stylesheet of the test's own into the page. The page's policy
@@ -179,8 +181,9 @@ async function deposited(dialog) {
 
 /**
  * Fills in the Swap window, presses Swap, and waits for it to be done. Returns what the window
- * said, and the seconds from the press to Swapped. A person reads the price before the press:
- * `waits` is that long.
+ * said, the seconds from the press to Swapped, and how soon after the press the window answered
+ * (`answered`, in ms: it says "Swapping" at the press and makes the swap behind that). A person
+ * reads the price before the press: `waits` is that long.
  */
 async function swap(who, pays, amount, label, waits = 0) {
   const { page } = who;
@@ -203,6 +206,8 @@ async function swap(who, pays, amount, label, waits = 0) {
   if (waits) await page.waitForTimeout(waits);
   const begun = Date.now();
   await dialog.locator("form .btn.primary").click();
+  // A form that comes back with what is wrong never answers: the wait below says what it said
+  const answered = await dialog.locator(".done h1").first().waitFor({ timeout: 15_000 }).then(() => Date.now() - begun, () => NaN);
   let steps = "";
   const said = [];
   await until("the swap to be done", async () => {
@@ -224,7 +229,7 @@ async function swap(who, pays, amount, label, waits = 0) {
   // What a swap out of the private balance waited for, as the engine counted it (the page keeps
   // the last such line): "proofs 2100, blocks 0, key 3000, proof 2000, cores 40 41 40 42"
   const took = await page.evaluate(() => document.documentElement.dataset.took ?? "");
-  return { priced, gets, note, got, seconds, atOnce, said, took };
+  return { priced, gets, note, got, seconds, answered, atOnce, said, took };
 }
 
 /**
@@ -702,7 +707,7 @@ try {
     await shot(carol, "21-home-private-only");
     // Pressed the moment the price shows, as a person in a hurry does: it waits for its one proof
     const hurried = await swap(carol, "USDC", 2, "21-swap-private-at-once");
-    log(`carol swapped 2 private USDC, pressed at once: ${hurried.seconds.toFixed(1)}s after the press`, hurried.took);
+    log(`carol swapped 2 private USDC, pressed at once: ${hurried.seconds.toFixed(1)}s after the press, its window answered in ${hurried.answered} ms`, hurried.took);
     await until("carol's private dollars less 2", async () => Math.abs((await parts(carol)).private - (carols.got - 2)) < 0.021, 180_000);
     // The next swap spends what came back of the first, once the wallet has read its block: on
     // this network at once, on the main one three seconds later (the wallet reads 30 blocks behind
@@ -710,17 +715,19 @@ try {
     await carol.page.waitForTimeout(5_000);
     // Pressed after the price was read: the proof is made by then
     const read = await swap(carol, "USDC", 2, "21-swap-private-read", READS_FOR);
-    log(`carol swapped 2 private USDC, ${READS_FOR / 1000} seconds after the price: ${read.seconds.toFixed(1)}s after the press`, read.took);
+    log(`carol swapped 2 private USDC, ${READS_FOR / 1000} seconds after the price: ${read.seconds.toFixed(1)}s after the press, its window answered in ${read.answered} ms`, read.took);
     await until("carol's private dollars less 4", async () => Math.abs((await parts(carol)).private - (carols.got - 4)) < 0.021, 180_000);
     // Pressed the moment the page is loaded again, as after an update: the key proofs are made
     // with is built from the moment the wallet opens, and the swap waits for what is left of it
     await carol.page.reload();
     await until("carol's Home after the page is loaded again", async () => ((await home(carol)).usdc ?? 0) > 0, 120_000);
     const loaded = await swap(carol, "USDC", 2, "21-swap-private-loaded");
-    log(`carol swapped 2 private USDC, pressed at once on a page just loaded: ${loaded.seconds.toFixed(1)}s after the press`, loaded.took);
+    log(`carol swapped 2 private USDC, pressed at once on a page just loaded: ${loaded.seconds.toFixed(1)}s after the press, its window answered in ${loaded.answered} ms`, loaded.took);
     await until("carol's private dollars less 6", async () => Math.abs((await parts(carol)).private - (carols.got - 6)) < 0.021, 180_000);
 
     const waited = (swapped, what) => Number(new RegExp(`\\b${what} (\\d+)`).exec(swapped.took)?.[1] ?? NaN);
+    // The press is answered at once, whatever the proof takes: on a phone that is several seconds
+    check(`a swap out of private dollars answers the press within ${ANSWERS_IN} ms: its window says so and makes it behind that`, [hurried, read, loaded].every((swapped) => swapped.answered < ANSWERS_IN));
     check("a swap out of private dollars is one transaction: it waits for no block", [hurried, read, loaded].every((swapped) => waited(swapped, "blocks") === 0));
     check("a swap out of private dollars read before the press waits for no proof", waited(read, "proofs") < 400 && read.seconds < AT_MOST.read);
     check(`a swap out of private dollars pressed at once is done in ${AT_MOST.hurried} seconds`, hurried.seconds < AT_MOST.hurried);

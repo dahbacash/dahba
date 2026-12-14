@@ -13,7 +13,7 @@ use dahba_wallet::{Destination, Kind, Source, State, TokenFrom, TokenPlan, Token
 use kaspa_grpc_client::GrpcClient;
 use kaspa_addresses::{Address, Version};
 use kaspa_consensus::params::SIMNET_PARAMS;
-use kaspa_consensus_core::{constants::SOMPI_PER_KASPA, network::NetworkType};
+use kaspa_consensus_core::{constants::SOMPI_PER_KASPA, network::NetworkType, shielded::declared_actions};
 use kaspa_hashes::Hash;
 use kaspa_rpc_core::api::rpc::RpcApi;
 
@@ -397,6 +397,9 @@ async fn keeper_through_a_node() {
     assert!(coins_ahead.fits(&sent) && sent.same_coins_as(&stand_in), "the same coins pay for a private payment to anyone");
     assert!(!sent.same_as(&stand_in));
     let transaction = bob.prepare_token_with(&sent, Some(&coins_ahead), None).unwrap().seal(None).unwrap();
+    // One action pays the fee out of one note of coins. The payment itself is two, as one between
+    // private addresses always is: Carol's note and what comes back.
+    assert_eq!(declared_actions(&transaction), 3);
     client.submit_transaction((&transaction).into(), false).await.unwrap();
     bob.reserve_token(&sent);
     confirm(&client, &blank_address, &mut [&mut bob]).await;

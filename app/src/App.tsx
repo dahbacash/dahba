@@ -1775,6 +1775,8 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
   const coming = sentOnes
     .map((sent): ActivityRow => {
       const from = sent.from === "private";
+      // A swap says what it pays. What came for it is the chain's to say, in the row that takes this one's place
+      if (sent.swap) return { id: sent.id, kind: "Swap", type: "swapped", direction: "swap", amount: sent.amount, private: false, time: sent.time, ...(sent.asset ? { asset: sent.asset } : {}) };
       return {
         id: sent.id,
         // One that was not sent after all, or not yet, is named as what it was to be
@@ -1823,6 +1825,13 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
         const amount = row.asset ? { shown: cents(row.amount), props: { "data-exact": row.amount } } : figure(row.amount, exact, toggle);
         // Where not every amount of the row is the coin's, each says what it is of, on a phone too
         const named = row.asset !== undefined || row.paid !== undefined;
+        // A swap that no block has yet shows what it pays, as a payment does
+        const swapping = index < coming.length && row.direction === "swap";
+        const way = swapping ? "out" : row.direction;
+        // It was not sent after all, and why: as the wallet said where it could not make it, and
+        // else that no block took it
+        const notMade = index < coming.length && lost.has(row.id);
+        const why = lost.get(row.id) || `No block took it and nothing left your wallet. ${swapping ? "Swap" : "Send it"} again.`;
         return (
           <div className={index < coming.length ? "tr coming" : "tr"} key={row.id + row.kind}>
             <div className={`glyph ${row.direction}`}>
@@ -1832,26 +1841,34 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
               <div className="what">
                 {row.kind}
                 {index < coming.length &&
-                  (lost.has(row.id) ? (
-                    <span className="pending failed" title={lost.get(row.id) || "No block took it and nothing left your wallet. Send it again."}>
-                      Not sent
+                  (notMade ? (
+                    <span className="pending failed" title={why}>
+                      {swapping ? "Not swapped" : "Not sent"}
                     </span>
                   ) : (
-                    <span className="pending">{making.has(row.id) ? "Sending" : "On its way"}</span>
+                    <span className="pending">{making.has(row.id) ? (swapping ? "Swapping" : "Sending") : "On its way"}</span>
                   ))}
               </div>
               {/* Which one, and its page on the explorer once a block has it: the explorer knows the main network alone */}
-              <div className="ref">
-                {isMadeUp(row.id) ? (
-                  // No transaction was made yet, or none could be: the line keeps its room
-                  <span className="muted mono">&nbsp;</span>
-                ) : (
-                  <Copy text={row.id} className="muted mono">
-                    {shorten(row.id, 10, 8)}
-                  </Copy>
-                )}
-                {explore && index >= coming.length && <Explore id={row.id} />}
-              </div>
+              {!(notMade && isMadeUp(row.id)) && (
+                <div className="ref">
+                  {isMadeUp(row.id) ? (
+                    // No transaction was made yet: the line keeps its room
+                    <span className="muted mono">&nbsp;</span>
+                  ) : (
+                    <Copy text={row.id} className="muted mono">
+                      {shorten(row.id, 10, 8)}
+                    </Copy>
+                  )}
+                  {explore && index >= coming.length && <Explore id={row.id} />}
+                </div>
+              )}
+              {/* Why it was not sent, on a line of its own, whole at a press: a phone has no pointer to hold over the word. One that could not be made has no transaction, and this stands where that would */}
+              {notMade && (
+                <div className="memo">
+                  <MemoSaid memo={why} />
+                </div>
+              )}
               {row.memo && (
                 <div className="memo">
                   <MemoSaid memo={row.memo} />
@@ -1860,11 +1877,11 @@ function TransactionList({ history, landed, now, explore, reading }: { history: 
             </div>
             {/* A phone draws a very long amount smaller, by the two lengths, so that it and the words beside it stay whole */}
             <div
-              className={`amt figure ${row.direction} ${named ? "named" : ""}`}
+              className={`amt figure ${way} ${named ? "named" : ""}`}
               style={{ "--kind": row.kind.length + (index < coming.length ? 11 : 0), "--chars": amount.shown.length + 1 + (named ? (row.asset ?? TICKER).length + 1 : 0) } as CSSProperties}
               {...amount.props}
             >
-              {row.direction === "in" || row.direction === "swap" ? "+" : row.direction === "out" ? "-" : ""}
+              {way === "in" || way === "swap" ? "+" : way === "out" ? "-" : ""}
               {amount.shown} <span className="unit">{row.asset ?? TICKER}</span>
               {/* A swap: what was paid for it, under what came */}
               {row.paid && (
@@ -2947,9 +2964,11 @@ function useDollars(network: string | undefined, upToDate: boolean, tokens: Toke
 /**
  * What a swap that just went out changes, for the balances to show at once: the wallet itself
  * reads it off the chain some seconds later. `heldBefore`: the dollars the chain's figures held
- * when it went out. While they still say that, the swap is not in them.
+ * when it went out. While they still say that, the swap is not in them. `privately`: as much of
+ * `tokens` and of `coins` as the private balance pays by itself, where the swap went straight
+ * out of it.
  */
-type Ahead = { ids: string[]; heldBefore: string; decimals: number; tokens: bigint; coins: bigint; price: number; time: number };
+type Ahead = { ids: string[]; heldBefore: string; decimals: number; tokens: bigint; coins: bigint; privately: { tokens: bigint; coins: bigint }; price: number; time: number };
 
 /** A swap that went out as `traded`, priced as `cost`, on top of one that is still ahead of the chain */
 function aheadOf(traded: Traded, cost: SwapQuote, decimals: number, heldBefore: string, was: Ahead | null): Ahead {
@@ -2961,8 +2980,14 @@ function aheadOf(traded: Traded, cost: SwapQuote, decimals: number, heldBefore: 
   const under = buy || cost.transactions === 1 ? sompi(cost.under) : 0n;
   const coins = (buy ? -sompi(traded.coins) : sompi(traded.coins)) - under - fee;
   const tokens = (buy ? 1n : -1n) * (toUnits(traded.tokens, decimals) ?? 0n);
+  // A swap straight out of the private balance is its one transaction, and its price names the
+  // balance that pays (`brings`): a sale's dollars leave the private part alone and a buy's coins
+  // the private coins, and what the public balance holds stays where it is
+  const straight = cost.transactions === 1 && cost.brings?.from === "private";
+  const paid = { tokens: straight && !buy ? tokens : 0n, coins: straight && buy ? coins : 0n };
   const on = was && was.heldBefore === heldBefore ? was : null;
-  return { ids: [...(on?.ids ?? []), traded.id], heldBefore, decimals, tokens: tokens + (on?.tokens ?? 0n), coins: coins + (on?.coins ?? 0n), price: cost.price_after, time: Date.now() };
+  const privately = { tokens: paid.tokens + (on?.privately.tokens ?? 0n), coins: paid.coins + (on?.privately.coins ?? 0n) };
+  return { ids: [...(on?.ids ?? []), traded.id], heldBefore, decimals, tokens: tokens + (on?.tokens ?? 0n), coins: coins + (on?.coins ?? 0n), privately, price: cost.price_after, time: Date.now() };
 }
 
 const plus = (amount: string, more: bigint, decimals: number): string => {
@@ -2970,24 +2995,31 @@ const plus = (amount: string, more: bigint, decimals: number): string => {
   return now === null ? amount : fromUnits(now + more > 0n ? now + more : 0n, decimals);
 };
 
-/** The balances with a swap that the chain's figures do not have yet. A swap pays from the public balance and pays into it. */
+/**
+ * The balances with a swap that the chain's figures do not have yet. A swap pays from the public
+ * balance and pays into it; a buy straight out of the private coins is paid by those.
+ */
 function coinsAhead(data: Overview, ahead: Ahead): Overview {
-  return { ...data, total: plus(data.total, ahead.coins, 8), public: plus(data.public, ahead.coins, 8) };
+  const paid = ahead.privately.coins;
+  const open = { total: plus(data.total, ahead.coins, 8), public: plus(data.public, ahead.coins - paid, 8) };
+  return paid === 0n ? { ...data, ...open } : { ...data, ...open, private: plus(data.private, paid, 8) };
 }
 
 /**
  * The dollars with such a swap: what is held, and the price it leaves the market at. Where the
  * wallet names the two parts of what it holds, a buy comes to the public one, and a sale leaves
- * that one first and the private one for the rest.
+ * that one first and the private one for the rest. A sale straight out of the private part
+ * leaves that one alone.
  */
 function dollarsAhead(dollars: Dollars, ahead: Ahead): Dollars {
   const price = ahead.price > 0 ? ahead.price : dollars.token.price;
   const token = { ...dollars.token, held: plus(dollars.token.held, ahead.tokens, ahead.decimals), price };
   const open = toUnits(dollars.token.public ?? "", ahead.decimals);
   if (open !== null && dollars.token.private !== undefined) {
-    const lacks = open + ahead.tokens < 0n ? open + ahead.tokens : 0n;
-    token.public = plus(dollars.token.public ?? "0", ahead.tokens, ahead.decimals);
-    token.private = plus(dollars.token.private, lacks, ahead.decimals);
+    const openly = ahead.tokens - ahead.privately.tokens;
+    const lacks = open + openly < 0n ? open + openly : 0n;
+    token.public = plus(dollars.token.public ?? "0", openly, ahead.decimals);
+    token.private = plus(dollars.token.private, lacks + ahead.privately.tokens, ahead.decimals);
   }
   return { ...dollars, token, price: price > 0 ? 1 / price : null };
 }
@@ -3195,6 +3227,9 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
   const [cost, setCost] = useState<SwapQuote | null>(null);
   const form = useRef<HTMLFormElement>(null);
   const [formHeight, setFormHeight] = useState(0);
+  const open = useOpen();
+  // From the press until its swap is made, or could not be
+  const pressed = useRef(false);
   useEffect(() => {
     const stop = listen<{ done: number; total: number }>("send-progress", (event) => setSentCount(event.payload.done));
     return () => void stop.then((off) => off());
@@ -3225,6 +3260,21 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
     }
     let stale = false;
     let ahead: ReturnType<typeof setTimeout> | undefined;
+    let made: (() => void) | undefined;
+    // The proof made ahead. Not of a swap that was pressed: the press makes its proof, and one
+    // asked for after it would be of a second swap like it. And not beside another payment that
+    // is being made behind its window: that one's proof has the cores, and what it spends is not
+    // this swap's to spend. It waits for that one to be made.
+    const prove = () => {
+      if (pressed.current) return;
+      if (!makingAny()) return void api.swapAhead(swap).catch(() => undefined);
+      made ??= watchOnWay(() => {
+        if (makingAny()) return;
+        made?.();
+        made = undefined;
+        prove();
+      });
+    };
     const timer = setTimeout(() => {
       api
         .swapQuote(swap)
@@ -3234,7 +3284,7 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
           setError("");
           // Once the price has stood for a moment, the swap itself is proven while it is read.
           // One the pool is short for is never sent, and not proven.
-          if (!shortOf(result)) ahead = setTimeout(() => void api.swapAhead(swap).catch(() => undefined), PROVES_AHEAD_AFTER - 250);
+          if (!shortOf(result)) ahead = setTimeout(prove, PROVES_AHEAD_AFTER - 250);
         })
         .catch((err) => {
           if (stale) return;
@@ -3246,6 +3296,7 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
       stale = true;
       clearTimeout(timer);
       clearTimeout(ahead);
+      made?.();
     };
     // `key` stands for every field of the swap
   }, [key, complete]);
@@ -3265,8 +3316,11 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
   };
   const send = async () => {
     if (!complete) return setMissed((count) => count + 1);
+    if (pressed.current) return;
+    pressed.current = true;
     setStage("sending");
     setSentCount(0);
+    let making = "";
     try {
       // Pressed before the price for the last keystroke came in: ask for it now
       let current = quote;
@@ -3276,20 +3330,35 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
       }
       setError("");
       if (shortOf(current)) return setStage("edit");
-      const done = await api.swap(swap, atLeast(brings(current), buy ? token.decimals : 8));
-      onSwapped(done, current);
+      // The window says at the press what is being done, and can be closed: the swap is made
+      // behind it, as a payment is (see `Send`). Out of the private balance that is seconds of
+      // proving in a browser, more on a phone, and nobody has to watch a button for them. The
+      // list of transactions carries it meanwhile, by what it pays.
+      const paying = { amount, from: current.brings?.from ?? "public", own: false, swap: true, ...(buy ? {} : { asset: token.ticker }) };
+      making = makingNow({ ...paying, time: Date.now() });
       setCost(current);
-      setTraded(done);
+      setTraded(null);
       setFormHeight(form.current?.getBoundingClientRect().height ?? 0);
       setStage("sent");
+      const done = await api.swap(swap, atLeast(brings(current), buy ? token.decimals : 8));
+      madeNow(making, { ...paying, id: done.id, time: Date.now() });
+      onSwapped(done, current);
+      setTraded(done);
     } catch (err) {
-      setError(message(err));
-      setStage("edit");
-      // The price may be what changed, so show the current one
-      api
-        .swapQuote(swap)
-        .then(priced)
-        .catch(() => undefined);
+      // Whoever is still at the window is told there, on the form as it was filled in, with the
+      // price as it is now: it may be what changed. With the window closed the list says
+      // "Not swapped", and why.
+      if (!making || open.current) {
+        if (making) madeNow(making);
+        setError(message(err));
+        setStage("edit");
+        api
+          .swapQuote(swap)
+          .then(priced)
+          .catch(() => undefined);
+      } else notMadeNow(making, message(err));
+    } finally {
+      pressed.current = false;
     }
   };
 
@@ -3330,12 +3399,14 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
         ? `You lose about ${usd(lost)} to price impact.`
         : "";
 
-  if (stage === "sent" && traded) {
-    const [got, gave] = buy ? [traded.tokens, traded.coins] : [traded.coins, traded.tokens];
+  if (stage === "sent" && cost) {
+    // The node has it once it says what was traded. Before that the wallet is still making it:
+    // what comes is what its price said, and it has no transaction yet
+    const [got, gave] = traded ? (buy ? [traded.tokens, traded.coins] : [traded.coins, traded.tokens]) : [brings(cost), amount];
     return (
       <Dialog onClose={onClose}>
         <div className="form" style={{ minHeight: formHeight }}>
-          <Outcome title="Swapped">
+          <Outcome title={traded ? "Swapped" : "Swapping"} state={traded ? "done" : "coming"} icon="turn" progress={!traded && cost.transactions > 1 ? sentCount / cost.transactions : undefined}>
             <Sum dollar={buy}>
               {pretty(got)} <span className="unit">{gets}</span>
             </Sum>
@@ -3358,11 +3429,15 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
             </div>
             <div className="row">
               <span className="muted">Transaction</span>
-              <div className="ref">
-                <Copy text={traded.id} className="mono">
-                  {shorten(traded.id, 6, 6)}
-                </Copy>
-                {onExplorer(data) && <Explore id={traded.id} />}
+              <div className={traded ? "ref" : "ref early"}>
+                {traded ? (
+                  <Copy text={traded.id} className="mono">
+                    {shorten(traded.id, 6, 6)}
+                  </Copy>
+                ) : (
+                  <span className="mono">&nbsp;</span>
+                )}
+                {onExplorer(data) && <Explore id={traded?.id ?? ""} />}
               </div>
             </div>
           </div>
@@ -3483,7 +3558,7 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
           )}
         </div>
         <div className="foot">
-          <p className={`note ${error || said ? "error" : ""}`}>{error || said || (several && !quote.brings ? `${sending ? `${sentCount} of ` : ""}${quote.transactions} transactions` : "")}</p>
+          <p className={`note ${error || said ? "error" : ""}`}>{error || said || (several && !quote.brings ? `${quote.transactions} transactions` : "")}</p>
           <Button busy={sending} disabled={short}>
             {impact !== null && impact >= IMPACT_IS_LARGE ? "Swap anyway" : "Swap"}
           </Button>

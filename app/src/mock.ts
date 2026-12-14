@@ -20,12 +20,13 @@ let surcharge = 0n;
 // `?amounts=long` gives amounts with all their decimals, as mining rewards have, and a private balance
 // of billions, to see how the screens hold them
 const long = query.get("amounts") === "long";
-// `?wallet=none` starts without a wallet, `?password=none` with one which has no password
+// `?wallet=none` starts without a wallet, `?password=none` with one which has no password.
+// `?public=5` is a wallet with that many coins in its public balance, and most of them private.
 const wallet = {
   exists: query.get("wallet") !== "none",
   password: query.get("password") === "none" ? "" : "password",
   unlocked: false,
-  public: long ? 114766666665932n : 2150n * SOMPI,
+  public: long ? 114766666665932n : query.has("public") ? BigInt(Math.round(Number(query.get("public")) * 1e8)) : 2150n * SOMPI,
   private: long ? 840000001595303816n : 480n * SOMPI,
 };
 // Each ask for a new wallet's words gets other words, as from the real wallet
@@ -107,6 +108,13 @@ function trade(side: string, amount: string) {
   return { coins: out, dollars: given, fee: fee(given), next: { coins: market.coins - out, dollars: market.dollars + moved } };
 }
 const priceOf = (of: { coins: bigint; dollars: bigint }) => Number(of.coins) / 1e8 / (Number(of.dollars) / 1e6);
+/**
+ * Whether a trade goes straight out of the private balance, as the wallet makes it: the public
+ * balance does not hold it and the private one holds all of it. A buy is then paid by the private
+ * coins, with the coin under what is bought; a sale's dollars leave the private part alone.
+ */
+const straightOf = (side: string, made: { coins: bigint; dollars: bigint }) =>
+  side === "buy" ? made.coins + SOMPI > wallet.public && made.coins + SOMPI <= wallet.private : made.dollars > market.held - market.private && made.dollars <= market.private;
 const activity: ActivityRow[] = [
   { id: id(), kind: "Received privately", type: "received_privately", direction: "in", amount: "30", private: true, time: Date.now() - 95_000 },
   { id: id(), kind: "Moved to private", type: "moved_to_private", direction: "move", amount: "450", private: true, time: Date.now() - 800_000 },
@@ -307,9 +315,12 @@ mockIPC(
         privateAddress = `${PRIVATE.slice(0, -6)}${(counter += 1).toString(32).padStart(6, "q")}`;
         void emit("wallet-changed");
         return privateAddress;
+      case "swap_ahead":
+        // How often a swap's proof was asked for ahead of its press, for a check to read
+        (window as unknown as { swapsAhead?: number }).swapsAhead = ((window as unknown as { swapsAhead?: number }).swapsAhead ?? 0) + 1;
+        return null;
       case "token_prove_ahead":
       case "token_coins_ahead":
-      case "swap_ahead":
       case "warm_up":
       case "prove_ahead":
         return null;
@@ -396,34 +407,48 @@ mockIPC(
         const made = trade(args.side as string, args.amount as string);
         if (args.side === "sell" && made.dollars > market.held) throw `Not enough USDC: this takes ${dollarsOf(made.dollars)} and ${dollarsOf(market.held)} can be spent right now.`;
         if (args.side === "buy" && made.coins + SOMPI > wallet.public + wallet.private) throw `Insufficient funds: this takes ${coins(made.coins + SOMPI)} DAH.`;
+        // Straight out of the private balance, the trade is its one transaction, and the price
+        // names the balance that pays
+        const straight = straightOf(args.side as string, made);
+        const brings = straight ? { brings: args.side === "buy" ? { amount: coins(made.coins), ticker: "DAH", from: "private" } : { amount: dollarsOf(made.dollars), ticker: "USDC", from: "private" } } : {};
+        const count = straight ? 1 : steps;
         return {
           side: args.side, ticker: "USDC", tokens: dollarsOf(made.dollars), coins: coins(made.coins), market_fee: dollarsOf(made.fee), fee_in_tokens: true,
-          network_fee: coins(sompi("0.00031") * BigInt(steps)), transactions: steps, under: args.side === "buy" && market.held === 0n ? "1" : args.side === "sell" && made.dollars === market.held ? "-1" : "0",
+          network_fee: coins(sompi("0.00031") * BigInt(count)), transactions: count, under: straight ? (args.side === "buy" ? "1" : "0") : args.side === "buy" && market.held === 0n ? "1" : args.side === "sell" && made.dollars === market.held ? "-1" : "0",
           price_now: priceOf(market), price: Number(made.coins) / 1e8 / (Number(made.dollars) / 1e6), price_after: priceOf(made.next),
+          ...brings,
         };
       }
       case "swap": {
         const made = trade(args.side as string, args.amount as string);
-        for (let done = 1; done < steps; done += 1) {
+        // As its price said: one transaction where it goes straight out of the private balance
+        const straight = straightOf(args.side as string, made);
+        const count = straight ? 1 : steps;
+        for (let done = 1; done < count; done += 1) {
           await pause(1800);
-          void emit("send-progress", { done, total: steps });
+          void emit("send-progress", { done, total: count });
         }
-        await pause(900);
+        // `?making=3000` is a swap that takes that long to make, as a payment does; `?swap=refused` one the node turns down
+        await pause(query.has("making") ? Number(query.get("making")) : 900);
         if (query.get("swap") === "refused") throw "The price moved past your limit. Nothing was traded.";
         // What the trade costs beside what it trades: the fee, and the coin that goes under the
-        // first dollars held or comes back from under the last
-        const beside = sompi("0.00031") * BigInt(steps) + (args.side === "buy" && market.held === 0n ? SOMPI : args.side === "sell" && made.dollars === market.held ? -SOMPI : 0n);
+        // first dollars held or comes back from under the last. Bought with private coins, the
+        // dollars are a holding of their own, with a coin under it.
+        const under = straight ? (args.side === "buy" ? SOMPI : 0n) : args.side === "buy" && market.held === 0n ? SOMPI : args.side === "sell" && made.dollars === market.held ? -SOMPI : 0n;
+        const beside = sompi("0.00031") * BigInt(count) + under;
         // A block takes it: `?land=4000` that long after the node did, as on a real network
         const land = () => {
           Object.assign(market, made.next);
           if (args.side === "buy") {
-            if (wallet.public >= made.coins + beside) wallet.public -= made.coins + beside;
+            if (!straight && wallet.public >= made.coins + beside) wallet.public -= made.coins + beside;
             else wallet.private -= made.coins + beside;
             market.held += made.dollars;
             taken += made.dollars + made.fee;
           } else {
             wallet.public += made.coins - beside;
             market.held -= made.dollars;
+            // What is public stays where it is: the private part gave all of it
+            if (straight) market.private -= made.dollars;
             taken -= made.dollars - made.fee;
           }
           void emit("wallet-changed");

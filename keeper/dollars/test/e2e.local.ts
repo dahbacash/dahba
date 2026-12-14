@@ -127,7 +127,14 @@ start("solana", "solana-test-validator", [
   "--ledger", path.join(dir, "solana"), "--rpc-port", String(PORTS.solana), "--faucet-port", String(PORTS.faucet),
   "--bind-address", "127.0.0.1", "--gossip-port", String(18910 + MOVED), "--dynamic-port-range", `${18911 + MOVED}-${18940 + MOVED}`, "--quiet", "--reset",
 ]);
-start("anvil", "anvil", ["--fork-url", process.env.BASE_RPC ?? "https://mainnet.base.org", "--port", String(PORTS.anvil), "--block-time", "1", "--silent"]);
+// The copy of Base starts some blocks behind the newest. A public address answers from several
+// machines, and the one asked for the newest block's accounts may not have that block yet: the
+// copy then ended at its start ("block not found"), and this waited two minutes for nothing.
+const baseFrom = process.env.BASE_RPC ?? "https://mainnet.base.org";
+const baseHead = await fetch(baseFrom, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }) })
+  .then(async (answer) => Number(BigInt(((await answer.json()) as { result: string }).result)))
+  .catch(() => 0);
+start("anvil", "anvil", ["--fork-url", baseFrom, ...(baseHead > 100 ? ["--fork-block-number", String(baseHead - 30)] : []), "--port", String(PORTS.anvil), "--block-time", "1", "--silent"]);
 await says("dahba-keeper", ["new-phrase", "holder.phrase"], { KEEPER_NETWORK: "devnet" });
 // This program's own phrase, by its own command
 await run(process.execPath, [path.resolve(import.meta.dirname, "../src/main.ts"), "new-phrase", path.join(dir, "dollars.phrase")]);

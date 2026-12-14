@@ -15,8 +15,10 @@ import type { Balance } from "./api";
  * at the press and may be closed by now. It has no transaction yet, so its `id` is a made-up one
  * (`isMadeUp`). Known to this page alone and never written down: a page loaded anew makes nothing.
  * One that could not be made becomes `lost`, with `why`, and keeps its made-up id.
+ * `swap`: it is a swap, and `amount` is what it pays, of `asset` or of coins. What comes for it is
+ * known for good once a block has it, and the activity says it then.
  */
-export type OnWay = { id: string; amount: string; from: Balance; own: boolean; time: number; lost?: boolean; asset?: string; making?: boolean; why?: string };
+export type OnWay = { id: string; amount: string; from: Balance; own: boolean; time: number; lost?: boolean; asset?: string; making?: boolean; why?: string; swap?: boolean };
 
 const KEY = "dahba.onway";
 /** The network the kept payments were sent on, as the wallet names it */
