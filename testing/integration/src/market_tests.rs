@@ -425,10 +425,13 @@ async fn pool_through_a_node() {
     assert_eq!(carol.token(id), Some(&launch.descriptor));
 }
 
-/// A trade straight out of the private balance is the one transaction of the trade: private tokens
-/// sold into the market with no holding of the wallet's in between, and a buy paid by private
-/// coins. The proof of the sale is of its notes and its amount alone, so one made before the market
-/// moved goes into the sale as the market is after.
+/// A trade straight out of the private balance is the one transaction of the trade, and what it
+/// brings goes into the private balance in that transaction: private tokens sold into the market
+/// for private coins, and private coins paying a buy whose tokens go into the private side, with
+/// no address of the wallet's in it. Each of its two proofs is of its own side alone, so one made
+/// before the market moved goes into the trade as the market is after, the trade bringing what
+/// was proven. And a second trade worked out before the first is in a block spends the market and
+/// the reserve the first one makes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn trades_out_of_the_private_balance_through_a_node() {
     kaspa_core::log::try_init_logger("INFO");
@@ -436,8 +439,6 @@ async fn trades_out_of_the_private_balance_through_a_node() {
     let client = kaspad.start().await;
     let blank_address = Address::new(kaspad.network.into(), Version::PubKey, &[0; 32]);
     const TOKEN: u64 = 1_000_000;
-    // The coin that comes beside tokens bought with private coins (`FUEL`)
-    const BESIDE: u64 = 5 * COIN;
 
     let mut keeper = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
     let mut bob = Wallet::new(&new_phrase(24).unwrap(), NetworkType::Simnet, State::default()).unwrap();
@@ -451,13 +452,17 @@ async fn trades_out_of_the_private_balance_through_a_node() {
     let tokens = |wallet: &Wallet, id: Hash| {
         wallet.token_balances().into_iter().find(|balance| balance.id == id).map_or((0, 0), |balance| (balance.public, balance.private))
     };
-    let reserves = |wallet: &Wallet, id: Hash| -> u64 {
-        wallet.state.tokens.holdings.values().filter(|holding| holding.state.is_reserve_of(id)).map(|holding| holding.amount()).sum()
+    let reserves = |wallet: &Wallet, id: Hash| -> (u64, usize) {
+        let reserves = wallet.state.tokens.holdings.values().filter(|holding| holding.state.is_reserve_of(id));
+        reserves.fold((0, 0), |(total, count), holding| (total + holding.amount(), count + 1))
     };
     let last = |step: Result<TokenStep, Error>| match step? {
         TokenStep::Last(plan) => Ok(plan),
         _ => panic!("the trade itself, with nothing before it"),
     };
+    // Whether a trade that brings `taking` where the market gives `most` takes a proof made for
+    // `taking`: the market gives no more than 1% over it
+    let within = |taking: Option<u64>, most: Option<u64>| matches!((taking, most), (Some(taking), Some(most)) if taking < most && (most - taking) * 100 <= most);
 
     // Dollars: a token with its market beside its supply. The keeper hands Bob 50, and Bob makes
     // 40 of them private.
@@ -476,105 +481,179 @@ async fn trades_out_of_the_private_balance_through_a_node() {
         bob.plan_token(id, Source::Public, bob.own_destination(Source::Public), 40 * TOKEN, feerate)
     })
     .await;
-    assert_eq!((tokens(&bob, id), reserves(&bob, id)), ((10 * TOKEN, 40 * TOKEN), 40 * TOKEN));
+    assert_eq!((tokens(&bob, id), reserves(&bob, id)), ((10 * TOKEN, 40 * TOKEN), (40 * TOKEN, 1)));
 
     // What the public side holds is sold out of it as ever: no proof
     let public = last(bob.next_trade_step(id, false, 5 * TOKEN, None, feerate)).unwrap();
     assert!(!public.is_proven() && public.source == Source::Public);
+    assert_eq!(public.brings_privately(), None);
 
-    // More than it holds, and the private side holds all of it: sold straight out of there. The
-    // price says one transaction, and that the private balance pays the tokens.
+    // More than it holds, and the private side holds all of it: sold straight out of there, and
+    // what it sells for goes into the private balance. The price says one transaction, and that
+    // the private balance pays the tokens.
     let forecast = bob.forecast_trade(id, false, 30 * TOKEN, None, feerate).unwrap();
     assert_eq!(forecast.transactions, 1);
     assert_eq!(forecast.brings, Some(Brought { from: Source::Private, amount: 30 * TOKEN, coins: false }));
     let pool = market(&bob, id);
+    let (public_coins, private_coins) = (bob.balance().public, bob.balance().private);
     let sold = pay(&client, &blank_address, &mut bob, |bob| last(bob.next_trade_step(id, false, 30 * TOKEN, None, feerate))).await;
     assert!(sold.is_proven() && sold.source == Source::Private && sold.first.is_none());
     assert_eq!((forecast.fee, forecast.under), (sold.fee, 0));
     let Some(MarketMove::Sell(trade)) = sold.market else { panic!("a sale of tokens") };
     assert_eq!(trade, pool.sell(30 * TOKEN).unwrap());
-    // (`pay` has checked the coins: what the sale brought, less the fee, and nothing else)
+    // (`pay` has checked the coins: what the sale brought, less the fee, and nothing else.) They
+    // are in his private balance; his public one is as it was.
     assert_eq!(sold.coins, -(trade.coins as i64));
-    assert_eq!((tokens(&bob, id), reserves(&bob, id), market(&bob, id)), ((10 * TOKEN, 10 * TOKEN), 10 * TOKEN, trade.next));
+    assert_eq!(sold.brings_privately(), Some(trade.coins - sold.fee));
+    assert_eq!((bob.balance().public, bob.balance().private), (public_coins, private_coins + trade.coins - sold.fee));
+    assert_eq!((tokens(&bob, id), reserves(&bob, id), market(&bob, id)), ((10 * TOKEN, 10 * TOKEN), (10 * TOKEN, 1), trade.next));
     // His list says a trade: tokens out of the private balance, coins in
     let line = bob.state.tokens.activity.last().unwrap();
     assert_eq!((line.public, line.private), (0, -((30 * TOKEN) as i64)));
     keeper.sync(&client).await.unwrap();
-    assert_eq!((market(&keeper, id), reserves(&keeper, id)), (trade.next, 10 * TOKEN));
+    assert_eq!((market(&keeper, id), reserves(&keeper, id)), (trade.next, (10 * TOKEN, 1)));
 
-    // The proof is made as soon as the amount is known. The keeper sells a token meanwhile, and
-    // the market moves: the sale is worked out again on it, and takes the proof that was made.
-    let early = bob.plan_sell_private(id, 5 * TOKEN, None, feerate).unwrap();
+    // Both proofs are made as soon as the amount is known. The keeper buys meanwhile, and the
+    // market moves: the tokens fetch a little more, and the sale is worked out again on the
+    // market as it is to bring what was proven. Both proofs go into it as they were made.
+    let early = bob.plan_sell_private(id, 5 * TOKEN, None, None, feerate).unwrap();
     let proven = bob.prepare_tokens(&early).unwrap().expect("a sale out of private notes has a tokens bundle").prove().unwrap();
-    assert!(bob.prepare_tokens(&public).unwrap().is_none(), "a sale out of the public side has none");
-    pay(&client, &blank_address, &mut keeper, |keeper| keeper.plan_sell(id, TOKEN, None, feerate)).await;
+    let coins_proven = bob.prepare_coins(&early).unwrap().expect("what it sells for goes into the private coins").prove().unwrap();
+    assert!(bob.prepare_tokens(&public).unwrap().is_none() && bob.prepare_coins(&public).unwrap().is_none(), "a sale out of the public side has none");
+    let nudge = market(&keeper, id).coins / 400;
+    pay(&client, &blank_address, &mut keeper, |keeper| keeper.plan_buy(id, nudge, None, feerate)).await;
     bob.sync(&client).await.unwrap();
-    let late = bob.plan_sell_private(id, 5 * TOKEN, None, feerate).unwrap();
+    let taking = early.taken_by(id, false, 5 * TOKEN);
+    let most = bob.plan_sell_private(id, 5 * TOKEN, None, None, feerate).unwrap();
+    assert!(within(taking, most.brings_privately()), "{taking:?} of {:?}", most.brings_privately());
+    let late = bob.plan_sell_private(id, 5 * TOKEN, None, taking, feerate).unwrap();
+    assert_eq!(late.brings_privately(), taking);
     assert!(!early.same_as(&late) && early.same_tokens_as(&late) && proven.fits(&late));
+    assert!(early.same_coins_as(&late) && coins_proven.fits(&late));
     // The one worked out on the market as it was is refused: that market is spent
-    let stale = bob.prepare_token_with(&early, None, Some(&proven)).unwrap().seal(None).unwrap();
+    let stale = bob.prepare_token_with(&early, Some(&coins_proven), Some(&proven)).unwrap().seal(None).unwrap();
     assert!(client.submit_transaction((&stale).into(), false).await.is_err());
     let before = coins(&bob);
-    let transaction = bob.prepare_token_with(&late, None, Some(&proven)).unwrap().seal(None).unwrap();
-    // One note holds the sale, and what is left of it comes back in the same action: the one
-    // proof of the sale is of one action
-    assert_eq!(declared_actions(&transaction), 1);
+    let transaction = bob.prepare_token_with(&late, Some(&coins_proven), Some(&proven)).unwrap().seal(None).unwrap();
+    // One note holds the sale, and what is left of it comes back in the same action; the coins
+    // are one note: one action of each
+    assert_eq!(declared_actions(&transaction), 2);
     client.submit_transaction((&transaction).into(), false).await.unwrap();
     bob.reserve_token(&late);
     confirm(&client, &blank_address, &mut [&mut bob]).await;
     assert!(bob.has_landed_token(&late));
     let Some(MarketMove::Sell(second)) = late.market else { panic!("a sale of tokens") };
     assert_eq!(coins(&bob), before + second.coins - late.fee);
-    assert_eq!((tokens(&bob, id), reserves(&bob, id), market(&bob, id)), ((10 * TOKEN, 5 * TOKEN), 5 * TOKEN, second.next));
+    assert_eq!(second.coins - late.fee, taking.unwrap());
+    assert_eq!((tokens(&bob, id), reserves(&bob, id), market(&bob, id)), ((10 * TOKEN, 5 * TOKEN), (5 * TOKEN, 1), second.next));
     // One proven for another amount is not this sale's, and is left out: the sale proves its own
-    let other = bob.plan_sell_private(id, 2 * TOKEN, None, feerate).unwrap();
+    let other = bob.plan_sell_private(id, 2 * TOKEN, None, None, feerate).unwrap();
     assert!(!proven.fits(&other) && !late.same_tokens_as(&other));
 
     // More than the private side holds alone goes by the steps it went by before: what the
     // public side lacks is made public first
     assert_eq!(tokens(&bob, id), (10 * TOKEN, 5 * TOKEN));
-    assert!(matches!(bob.plan_sell_private(id, 12 * TOKEN, None, feerate), Err(Error::NotEnoughToken { .. })));
+    assert!(matches!(bob.plan_sell_private(id, 12 * TOKEN, None, None, feerate), Err(Error::NotEnoughToken { .. })));
     let step = bob.next_trade_step(id, false, 12 * TOKEN, None, feerate).unwrap();
     assert!(matches!(&step, TokenStep::Gather(plan) | TokenStep::Public(plan) if plan.market.is_none()), "made public first");
 
-    // Carol has private coins and nothing else. Her buy is paid straight out of them: one
-    // transaction, where bringing the coins to her address first was two.
+    // Carol has private coins and nothing else, in two payments. Her buy is paid straight out of
+    // them, and what it buys goes into her private balance: one transaction, where bringing the
+    // coins to her address first was two, and left what she bought there.
     let offer = trade.coins / 10;
     let to_carol = bob.parse_destination(&carol.private_address()).unwrap();
-    let paid = bob.plan(Source::Public, to_carol, 3 * offer, feerate).unwrap();
-    bob.send(&client, &paid).await.unwrap();
+    for _ in 0..2 {
+        let paid = bob.plan(Source::Public, to_carol.clone(), 3 * offer, feerate).unwrap();
+        bob.send(&client, &paid).await.unwrap();
+        confirm(&client, &blank_address, &mut [&mut bob]).await;
+    }
     for _ in 0..20 {
         confirm(&client, &blank_address, &mut [&mut bob, &mut carol]).await;
-        if carol.balance().private_spendable > 0 {
+        if carol.balance().private_spendable == 6 * offer {
             break;
         }
     }
-    assert_eq!((carol.balance().public, carol.balance().private_spendable, tokens(&carol, id)), (0, 3 * offer, (0, 0)));
+    assert_eq!((carol.balance().public, carol.balance().private_spendable, tokens(&carol, id)), (0, 6 * offer, (0, 0)));
     let pool = market(&carol, id);
     let forecast = carol.forecast_trade(id, true, offer, None, feerate).unwrap();
     let buy = last(carol.next_trade_step(id, true, offer, None, feerate)).unwrap();
     assert!(buy.is_proven() && buy.first.is_none());
     let Some(MarketMove::Buy(bought)) = buy.market else { panic!("a buy of tokens") };
     assert_eq!(bought, pool.buy(offer).unwrap());
-    assert_eq!((forecast.transactions, forecast.fee, forecast.under), (1, buy.fee, CARRY as i64));
+    // Bob's reserve answers for what she buys: no coin goes under anything
+    assert_eq!((forecast.transactions, forecast.fee, forecast.under), (1, buy.fee, 0));
     assert_eq!(forecast.brings, Some(Brought { from: Source::Private, amount: bought.coins, coins: true }));
-    // One note pays it: a proof of one action here too
-    assert_eq!(declared_actions(&carol.build_token(&buy).unwrap()), 1);
+    assert_eq!((buy.brings_privately(), buy.coins), (Some(bought.tokens), bought.coins as i64));
+    // One note pays it and one note is what she buys: one action of each
+    assert_eq!(declared_actions(&carol.build_token(&buy).unwrap()), 2);
     carol.send_token(&client, &buy).await.unwrap();
     confirm(&client, &blank_address, &mut [&mut carol]).await;
     assert!(carol.has_landed_token(&buy));
-    // The tokens are a holding at her address, with a coin beside it that opens it; the private
-    // coins paid the trade, the fee, the coin under the holding and that one
-    assert_eq!((tokens(&carol, id), market(&carol, id)), ((bought.tokens, 0), bought.next));
-    assert_eq!(carol.balance().public, BESIDE);
-    assert_eq!(carol.balance().private, 3 * offer - bought.coins - buy.fee - CARRY - BESIDE);
-    // So what she bought she sells with no proof and nothing before it
-    let back = last(carol.next_trade_step(id, false, bought.tokens, None, feerate)).unwrap();
-    assert!(!back.is_proven() && back.first.is_none());
-    pay(&client, &blank_address, &mut carol, |carol| last(carol.next_trade_step(id, false, bought.tokens, None, feerate))).await;
-    assert_eq!(tokens(&carol, id), (0, 0));
+    // What she bought is in her private balance, and the reserve holds it. Her private coins paid
+    // the trade and the fee, and nothing of hers is public.
+    assert_eq!((tokens(&carol, id), market(&carol, id), reserves(&carol, id)), ((0, bought.tokens), bought.next, (5 * TOKEN + bought.tokens, 1)));
+    assert_eq!((carol.balance().public, carol.balance().private), (0, 6 * offer - bought.coins - buy.fee));
+
+    // Her next buy is proven while she reads its price. The keeper sells meanwhile: the market
+    // gives a little more for her coins, and the buy takes what was proven, so both proofs go
+    // into it as they were made.
+    let early = last(carol.next_trade_step(id, true, offer, None, feerate)).unwrap();
+    let coins_proven = carol.prepare_coins(&early).unwrap().expect("private coins pay it").prove().unwrap();
+    let tokens_proven = carol.prepare_tokens(&early).unwrap().expect("its tokens go into the private side").prove().unwrap();
+    keeper.sync(&client).await.unwrap();
+    let nudge = market(&keeper, id).trading() / 400;
+    pay(&client, &blank_address, &mut keeper, |keeper| keeper.plan_sell(id, nudge, None, feerate)).await;
+    carol.sync(&client).await.unwrap();
+    let taking = early.taken_by(id, true, offer);
+    let most = last(carol.next_trade_step(id, true, offer, None, feerate)).unwrap();
+    assert!(within(taking, most.brings_privately()), "{taking:?} of {:?}", most.brings_privately());
+    let late = last(carol.next_trade_step_taking(id, true, offer, None, taking, feerate)).unwrap();
+    assert_eq!(late.brings_privately(), taking);
+    assert!(!early.same_as(&late) && late.same_coins_as(&early) && late.same_tokens_as(&early));
+    assert!(coins_proven.fits(&late) && tokens_proven.fits(&late));
+    let transaction = carol.prepare_token_with(&late, Some(&coins_proven), Some(&tokens_proven)).unwrap().seal(None).unwrap();
+    client.submit_transaction((&transaction).into(), false).await.unwrap();
+    carol.reserve_token(&late);
+    confirm(&client, &blank_address, &mut [&mut carol]).await;
+    assert!(carol.has_landed_token(&late));
+    let Some(MarketMove::Buy(second)) = late.market else { panic!("a buy of tokens") };
+    assert_eq!((second.tokens, second.coins), (taking.unwrap(), offer));
+    let held = bought.tokens + second.tokens;
+    assert_eq!((tokens(&carol, id), market(&carol, id)), ((0, held), second.next));
+
+    // Two more of her buys back to back, the second worked out before the first is in a block: it
+    // spends the market and the reserve the first one makes, which the wallet reads off the node
+    // with the market. On what it has read of the chain alone it would open a reserve of its own,
+    // on a coin of hers that stays there.
+    let at = carol.follow_market(&client, id).await.unwrap();
+    let one = last(carol.next_trade_step(id, true, offer, at.as_ref(), feerate)).unwrap();
+    carol.send_token(&client, &one).await.unwrap();
+    let Some(MarketMove::Buy(first)) = one.market else { panic!("a buy of tokens") };
+    let at = carol.follow_market(&client, id).await.unwrap();
+    assert_eq!(at.as_ref().map(|at| at.2), Some(first.next), "the market as the first one leaves it");
+    assert_eq!(carol.forecast_trade(id, true, offer, at.as_ref(), feerate).unwrap().under, 0, "no reserve of its own");
+    let two = last(carol.next_trade_step(id, true, offer, at.as_ref(), feerate)).unwrap();
+    let Some(MarketMove::Buy(then)) = two.market else { panic!("a buy of tokens") };
+    assert_eq!((two.coins, then), (then.coins as i64, first.next.buy(offer).unwrap()));
+    carol.send_token(&client, &two).await.unwrap();
+    // The first gets into the next block, and the second into the one after: it waits for the
+    // first to be on the chain
+    confirm(&client, &blank_address, &mut [&mut carol]).await;
+    assert!(carol.has_landed_token(&one));
+    confirm(&client, &blank_address, &mut [&mut carol]).await;
+    assert!(carol.has_landed_token(&two));
+    let held = held + first.tokens + then.tokens;
+    assert_eq!((tokens(&carol, id), market(&carol, id), reserves(&carol, id)), ((0, held), then.next, (5 * TOKEN + held, 1)));
+
+    // All she bought she sells straight out of her private balance, and the coins go into it
+    let private = carol.balance().private;
+    let back = pay(&client, &blank_address, &mut carol, |carol| last(carol.next_trade_step(id, false, held, None, feerate))).await;
+    assert!(back.is_proven() && back.brings_privately().is_some());
+    let Some(MarketMove::Sell(sale)) = back.market else { panic!("a sale of tokens") };
+    assert_eq!((tokens(&carol, id), carol.balance().public, carol.balance().private), ((0, 0), 0, private + sale.coins - back.fee));
 
     // A buy the public coins pay is paid by them, as ever
     let public = last(bob.next_trade_step(id, true, offer, None, feerate)).unwrap();
     assert!(!public.is_proven());
+    assert_eq!(public.brings_privately(), None);
 }

@@ -359,10 +359,27 @@ impl Wallet {
     /// it answers the trade itself.
     ///
     /// A trade the public side does not hold goes straight out of the private one where that
-    /// holds all of it, in the one transaction that is the trade (`trade_out_of_private`). Else a
-    /// sale comes out of the public side, and what that lacks of it is made public first.
+    /// holds all of it, in the one transaction that is the trade, and what it brings goes into the
+    /// private balance in that transaction too (`trade_out_of_private`). Else a sale comes out of
+    /// the public side, and what that lacks of it is made public first.
     pub fn next_trade_step(&self, id: Hash, buy: bool, amount: u64, at: Option<&MarketAt>, feerate: f64) -> Result<TokenStep, Error> {
-        if let Some(plan) = self.trade_out_of_private(id, buy, amount, at, feerate)? {
+        self.next_trade_step_taking(id, buy, amount, at, None, feerate)
+    }
+
+    /// [`Wallet::next_trade_step`] for a trade proven ahead of its press: `taking` is what that
+    /// proof brings into the private balance ([`TokenPlan::taken_by`]). A trade straight out of
+    /// the private balance then brings that, where the market gives as much, and the proof goes
+    /// into it as it was made.
+    pub fn next_trade_step_taking(
+        &self,
+        id: Hash,
+        buy: bool,
+        amount: u64,
+        at: Option<&MarketAt>,
+        taking: Option<u64>,
+        feerate: f64,
+    ) -> Result<TokenStep, Error> {
+        if let Some(plan) = self.trade_out_of_private(id, buy, amount, at, taking, feerate)? {
             return Ok(TokenStep::Last(plan));
         }
         if buy {
@@ -379,12 +396,21 @@ impl Wallet {
 
     /// The trade as one transaction straight out of the private balance, where the public one
     /// does not hold it and the private one holds all of it: a sale of private tokens into the
-    /// market ([`Wallet::plan_sell_private`]), a buy paid by private coins
-    /// ([`Wallet::plan_buy_private`]). `None` where the public balance holds the trade, which then
-    /// takes no proof at all, and where the private one does not hold it in one payment: the
-    /// trade then goes by the steps it went by before. An error of the trade itself (no market,
-    /// too small a trade) is said by those steps too, and is left to them.
-    fn trade_out_of_private(&self, id: Hash, buy: bool, amount: u64, at: Option<&MarketAt>, feerate: f64) -> Result<Option<TokenPlan>, Error> {
+    /// market ([`Wallet::plan_sell_private`]), its coins into the private balance; a buy paid by
+    /// private coins ([`Wallet::plan_buy_private`]), its tokens into the private side. `None`
+    /// where the public balance holds the trade, which then takes no proof at all, and where the
+    /// private one does not hold it in one payment: the trade then goes by the steps it went by
+    /// before. An error of the trade itself (no market, too small a trade) is said by those steps
+    /// too, and is left to them. `taking`: as for [`Wallet::next_trade_step_taking`].
+    fn trade_out_of_private(
+        &self,
+        id: Hash,
+        buy: bool,
+        amount: u64,
+        at: Option<&MarketAt>,
+        taking: Option<u64>,
+        feerate: f64,
+    ) -> Result<Option<TokenPlan>, Error> {
         if buy {
             // A buy the public coins pay as they are, or after a payment between two public
             // addresses of the wallet, crosses nothing
@@ -394,10 +420,10 @@ impl Wallet {
                 Err(Error::InsufficientFunds { .. }) => true,
                 Err(_) => false,
             };
-            return Ok(if crosses { self.plan_buy_private(id, amount, at, feerate).ok() } else { None });
+            return Ok(if crosses { self.plan_buy_private(id, amount, at, taking, feerate).ok() } else { None });
         }
         match self.lacks_in_public(id, amount) {
-            Ok(Some(_)) => Ok(self.plan_sell_private(id, amount, at, feerate).ok()),
+            Ok(Some(_)) => Ok(self.plan_sell_private(id, amount, at, taking, feerate).ok()),
             _ => Ok(None),
         }
     }
@@ -456,7 +482,7 @@ impl Wallet {
                 descriptor: plan.descriptor,
             })
         };
-        if let Some(plan) = self.trade_out_of_private(id, buy, amount, at, feerate)? {
+        if let Some(plan) = self.trade_out_of_private(id, buy, amount, at, None, feerate)? {
             return of_plan(plan);
         }
         if buy {
@@ -965,10 +991,11 @@ mod tests {
 
     /// A sale of dollars that are all private goes straight out of them, in one transaction: the
     /// sale itself. The dollars leave the token's reserve for the market, and what they sell for
-    /// comes to the wallet's address less the fee, which it pays. No coin of the wallet's goes
-    /// into it, public or private, and no holding of its own is made on the way. One proof, of the
-    /// dollars: making them public first was a transaction more with a block to wait for, and a
-    /// proof more where private coins paid for it.
+    /// goes into the wallet's private balance less the fee, which it pays. No coin of the
+    /// wallet's goes into it, public or private, and no address of its own is in it. Two proofs,
+    /// one of the dollars and one of the coins that come into the private balance: making the
+    /// dollars public first was a transaction more with a block to wait for, and left what they
+    /// sold for at a public address.
     #[test]
     fn a_sale_of_private_dollars_is_the_one_transaction_of_the_sale() {
         let (mut wallet, id) = first_private_deposit();
@@ -985,19 +1012,22 @@ mod tests {
         assert!(trade.coins > 1_000 * COIN, "{}", trade.coins);
         assert_eq!((Some(trade), sale.fee), (forecast.trade, forecast.fee), "the forecast is what goes");
         assert!(sale.first.is_none());
-        assert_eq!((sale.source, sale.amount, sale.proofs()), (Source::Private, sold, 1));
-        // That proof is of the dollars alone: it can be made before the market is known
+        assert_eq!((sale.source, sale.amount, sale.proofs()), (Source::Private, sold, 2));
+        // Each proof is of its own side alone: they can be made before the market is known
         assert!(sale.proves_in_parts());
         // It spends the market and the reserve, and makes both again: the reserve 20 dollars less
         let market_at = TransactionOutpoint::new(Hash::from_u64_word(1), 0);
         assert_eq!(sale.spent_holdings(), [market_at, piece_of_the_reserve(0)]);
         let left = TokenState::reserve((40 * DOLLAR - sold) as i64, id);
         assert_eq!(sale.made_holdings(), [(trade.next.state(), trade.next.coins), (left, RESERVE_COINS)]);
-        // What the dollars sell for comes to the wallet's address, less the fee. No coin of the
-        // wallet's goes into it, public or private: the 2 coins of the deposit stay as they are.
+        // What the dollars sell for goes into the private balance, less the fee: one note of it,
+        // and nothing public. No coin of the wallet's goes into it, public or private: the 2
+        // coins of the deposit stay as they are.
         let home_script = pay_to_address_script(&wallet.public_address());
         assert_eq!(sale.coins, -(trade.coins as i64));
-        assert_eq!(sale.public_coins(), (0, trade.coins - sale.fee, Some(&home_script)));
+        assert_eq!(sale.public_coins(), (0, 0, None));
+        assert_eq!(sale.brings_privately(), Some(trade.coins - sale.fee));
+        // (Built for real, with its proofs, in the node test `trades_out_of_the_private_balance_through_a_node`)
         wallet.reserve_token(&sale);
         assert_eq!(wallet.balance().private_spendable, 2 * COIN);
         wallet.release_token(&sale);
@@ -1040,7 +1070,8 @@ mod tests {
         assert_eq!(forecast.transactions, 1);
         assert_eq!(forecast.brings, Some(Brought { from: Source::Private, amount: 30 * DOLLAR, coins: false }));
         let TokenStep::Last(private) = wallet.next_trade_step(id, false, 30 * DOLLAR, None, 1.0).unwrap() else { panic!("the sale itself") };
-        assert_eq!((private.source, private.amount, private.proofs()), (Source::Private, 30 * DOLLAR, 1));
+        assert_eq!((private.source, private.amount, private.proofs()), (Source::Private, 30 * DOLLAR, 2));
+        assert!(private.brings_privately().is_some(), "what it sells for goes into the private balance");
         let market_at = TransactionOutpoint::new(Hash::from_u64_word(1), 0);
         assert_eq!(private.spent_holdings(), [market_at, piece_of_the_reserve(0)], "the public dollars are not spent");
 
@@ -1056,38 +1087,41 @@ mod tests {
     }
 
     /// A buy by a wallet whose coins are all private is paid straight out of them, in one
-    /// transaction with one proof: the market, the fee and the coin under what is bought, which
-    /// comes to a holding at the wallet's address. Bringing the coins to that address first was a
-    /// transaction more and a block to wait for. Where the private coins have some to spare, a
-    /// coin comes beside what is bought, which opens it for the sale or the payment after.
+    /// transaction: the market and the fee. What is bought goes into the token's private side, to
+    /// the wallet's private address, and the token's reserve answers for it. Two proofs, one of
+    /// the coins that leave the private balance and one of the tokens that come into the private
+    /// side, and no address of the wallet's in it. Bringing the coins to a public address first
+    /// was a transaction more and a block to wait for, and left what was bought at that address.
     #[test]
     fn a_buy_paid_by_private_coins_is_the_one_transaction_of_the_buy() {
         let (mut wallet, id) = first_private_deposit();
-        // The 2 coins of a first deposit: half a coin buys, one goes under what is bought, and
-        // there are not 5 more to come beside it
         let paid = COIN / 2;
         let forecast = wallet.forecast_trade(id, true, paid, None, 1.0).unwrap();
         let step = wallet.next_trade_step(id, true, paid, None, 1.0).unwrap();
         let TokenStep::Last(buy) = step else { panic!("{step:?}") };
         let Some(MarketMove::Buy(trade)) = buy.market else { panic!("a buy: {:?}", buy.market) };
         assert!(buy.first.is_none());
-        assert_eq!((buy.proofs(), buy.opening_coin(), buy.coins), (1, 0, (trade.coins + CARRY) as i64));
+        assert_eq!((buy.proofs(), buy.opening_coin(), buy.coins), (2, 0, trade.coins as i64));
         assert!(buy.public_coins().0 == 0 && buy.proves_in_parts());
-        assert_eq!((forecast.transactions, forecast.fee, forecast.under), (1, buy.fee, CARRY as i64));
+        assert_eq!((forecast.transactions, forecast.fee, forecast.under), (1, buy.fee, 0));
         // The form can say which balance pays the coins
         assert_eq!(forecast.brings, Some(Brought { from: Source::Private, amount: trade.coins, coins: true }));
         assert_eq!(forecast.brought(), Some((crate::format_amount(trade.coins), "DAH".into(), "private")));
-        // What is bought is a holding at the wallet's address
-        let owner = owner_of(&pay_to_address_script(&wallet.public_address()));
-        assert_eq!(buy.made_holdings().get(1), Some(&(TokenState::new(trade.tokens as i64, owner), CARRY)));
+        // What is bought goes to the wallet's private address, and the token's reserve holds it
+        assert!(matches!((&buy.destination, wallet.own_private()), (Destination::Private(to), Destination::Private(own)) if *to == own));
+        assert_eq!((buy.amount, buy.brings_privately()), (trade.tokens, Some(trade.tokens)));
+        let market_at = TransactionOutpoint::new(Hash::from_u64_word(1), 0);
+        assert_eq!(buy.spent_holdings(), [market_at, piece_of_the_reserve(0)]);
+        let reserve = TokenState::reserve((40 * DOLLAR + trade.tokens) as i64, id);
+        assert_eq!(buy.made_holdings(), [(trade.next.state(), trade.next.coins), (reserve, RESERVE_COINS)]);
+        assert_eq!(buy.public_coins(), (0, 0, None), "no coin of the wallet's, public or to come back public");
 
-        // With coins to spare, 5 of them come beside it. They stay the wallet's: the price counts
-        // the coin under the holding and no more
+        // With coins to spare it is the same: nothing comes to a public address beside it
         let spare = private_note(&mut wallet.state.tree, 20 * COIN, 7);
         wallet.state.notes.insert(spare.nullifier, spare);
-        let TokenStep::Last(fuelled) = wallet.next_trade_step(id, true, paid, None, 1.0).unwrap() else { panic!("the buy itself") };
-        assert_eq!((fuelled.proofs(), fuelled.opening_coin(), fuelled.coins), (1, FUEL, (trade.coins + CARRY + FUEL) as i64));
-        assert_eq!(wallet.forecast_trade(id, true, paid, None, 1.0).unwrap().under, CARRY as i64);
+        let TokenStep::Last(spared) = wallet.next_trade_step(id, true, paid, None, 1.0).unwrap() else { panic!("the buy itself") };
+        assert_eq!((spared.proofs(), spared.opening_coin(), spared.coins), (2, 0, trade.coins as i64));
+        assert_eq!(wallet.forecast_trade(id, true, paid, None, 1.0).unwrap().under, 0);
 
         // Coins at the wallet's address that hold the buy pay it, as ever: no proof
         let owner_script = pay_to_address_script(&wallet.public_address());
@@ -1096,7 +1130,97 @@ mod tests {
         wallet.state.utxos.insert(TransactionOutpoint::new(Hash::from_u64_word(9), 0), coins);
         let TokenStep::Last(public) = wallet.next_trade_step(id, true, paid, None, 1.0).unwrap() else { panic!("the buy itself") };
         assert_eq!((public.proofs(), public.public_coins().0), (0, 1));
+        assert_eq!(public.brings_privately(), None);
         assert_eq!(wallet.forecast_trade(id, true, paid, None, 1.0).unwrap().brings, None);
+    }
+
+    /// The first buy of a token's private side opens the token's first reserve, on a coin of the
+    /// private coins that stays under it for good: the forecast says so
+    #[test]
+    fn a_private_buy_of_a_token_with_no_reserve_opens_one() {
+        let (wallet, id) = private_deposit(&[]);
+        let paid = COIN / 2;
+        let TokenStep::Last(buy) = wallet.next_trade_step(id, true, paid, None, 1.0).unwrap() else { panic!("the buy itself") };
+        let Some(MarketMove::Buy(trade)) = buy.market else { panic!("a buy") };
+        assert_eq!(buy.spent_holdings(), [TransactionOutpoint::new(Hash::from_u64_word(1), 0)]);
+        assert_eq!(buy.made_holdings()[1], (TokenState::reserve(trade.tokens as i64, id), RESERVE_COINS));
+        assert_eq!(buy.coins, (trade.coins + RESERVE_COINS) as i64);
+        assert_eq!(wallet.forecast_trade(id, true, paid, None, 1.0).unwrap().under, RESERVE_COINS as i64);
+    }
+
+    /// A trade proven ahead of its press brings what its proof says where the market gives at
+    /// least that by then, and no more than 1% over it: the proof fits the trade as it is at the
+    /// press, and the rest stays in the market. Where the market gives less, or more than that
+    /// over it, the trade is the most it gives, proven anew.
+    #[test]
+    fn a_trade_proven_ahead_brings_what_its_proof_says() {
+        let (wallet, id) = first_private_deposit();
+        // The market as another trade left it before the press: `by` dollars sold into it, or
+        // coins paid into it for dollars where that is less than nothing
+        let moved = |by: i64| {
+            let (outpoint, holding, market) = wallet.market(id).unwrap();
+            let next = if by > 0 { market.sell(by as u64).unwrap().next } else { market.buy(by.unsigned_abs()).unwrap().next };
+            (outpoint, Holding { state: next.state(), coins: next.coins, ..holding }, next)
+        };
+        let step = |buy: bool, amount: u64, at: Option<&MarketAt>, taking: Option<u64>| match wallet.next_trade_step_taking(id, buy, amount, at, taking, 1.0).unwrap() {
+            TokenStep::Last(plan) => plan,
+            step => panic!("{step:?}"),
+        };
+        let most = |buy: bool, amount: u64, at: &MarketAt| step(buy, amount, Some(at), None).brings_privately().unwrap();
+        let within = |taking: u64, most: u64| taking < most && (most - taking) * 100 <= most;
+
+        // A sale of 20 dollars, proven: the coins it puts into the private balance
+        let sold = 20 * DOLLAR;
+        let ahead = step(false, sold, None, None);
+        let brings = ahead.taken_by(id, false, sold).expect("what the proof brings");
+        assert_eq!(Some(brings), ahead.brings_privately());
+        assert_eq!(ahead.taken_by(id, false, sold + 1), None, "another sale is not this one");
+        assert_eq!(ahead.taken_by(id, true, sold), None);
+        // Someone bought before the press: the dollars sell for a little more now, and the sale
+        // brings what was proven, the same coins bundle and the same dollars bundle
+        let dearer = moved(-(100_000 * COIN as i64));
+        assert!(within(brings, most(false, sold, &dearer)));
+        let pressed = step(false, sold, Some(&dearer), Some(brings));
+        assert_eq!(pressed.brings_privately(), Some(brings));
+        assert!(pressed.same_coins_as(&ahead) && pressed.same_tokens_as(&ahead));
+        let Some(MarketMove::Sell(trade)) = pressed.market else { panic!("a sale") };
+        assert!(dearer.2.takes(&trade.next));
+        assert_eq!(trade.coins, brings + pressed.fee);
+        // Much more: that is worth a proof, and the sale is the most it gives
+        let much_dearer = moved(-50_000_000 * COIN as i64);
+        let pressed = step(false, sold, Some(&much_dearer), Some(brings));
+        assert!(!within(brings, most(false, sold, &much_dearer)));
+        assert_eq!(pressed.brings_privately(), Some(most(false, sold, &much_dearer)));
+        assert!(!pressed.same_coins_as(&ahead) && pressed.same_tokens_as(&ahead));
+        // Someone sold before it: they sell for less, and the sale is the most it gives
+        let cheaper = moved(1_000 * DOLLAR as i64);
+        let pressed = step(false, sold, Some(&cheaper), Some(brings));
+        assert!(pressed.brings_privately().unwrap() < brings);
+        assert!(!pressed.same_coins_as(&ahead) && pressed.same_tokens_as(&ahead));
+
+        // A buy for half a coin, proven: the dollars it puts into the private side
+        let paid = COIN / 2;
+        let ahead = step(true, paid, None, None);
+        let bought = ahead.taken_by(id, true, paid).expect("what the proof brings");
+        assert_eq!(ahead.taken_by(id, true, paid + 1), None);
+        // Dollars are a little cheaper at the press: the buy takes what was proven, and pays the same
+        assert!(within(bought, most(true, paid, &cheaper)));
+        let pressed = step(true, paid, Some(&cheaper), Some(bought));
+        assert_eq!(pressed.brings_privately(), Some(bought));
+        assert!(pressed.same_coins_as(&ahead) && pressed.same_tokens_as(&ahead));
+        let Some(MarketMove::Buy(trade)) = pressed.market else { panic!("a buy") };
+        assert!(cheaper.2.takes(&trade.next));
+        assert_eq!(trade.coins, paid);
+        // Much cheaper: the most they buy now, proven anew
+        let much_cheaper = moved(100_000 * DOLLAR as i64);
+        let pressed = step(true, paid, Some(&much_cheaper), Some(bought));
+        assert!(!within(bought, most(true, paid, &much_cheaper)));
+        assert_eq!(pressed.brings_privately(), Some(most(true, paid, &much_cheaper)));
+        assert!(pressed.same_coins_as(&ahead) && !pressed.same_tokens_as(&ahead));
+        // Dearer: the most they buy now, proven anew
+        let pressed = step(true, paid, Some(&much_dearer), Some(bought));
+        assert!(pressed.brings_privately().unwrap() < bought);
+        assert!(pressed.same_coins_as(&ahead) && !pressed.same_tokens_as(&ahead));
     }
 
     /// A sale that does not go straight out of the private balance, here because no one piece of
@@ -1111,7 +1235,7 @@ mod tests {
     fn a_sale_no_one_reserve_holds_brings_the_coin_that_opens_with_the_dollars() {
         let (mut wallet, id) = reserve_in_pieces();
         let sold = 20 * DOLLAR;
-        assert!(matches!(wallet.plan_sell_private(id, sold, None, 1.0), Err(Error::ReserveInPieces { .. })));
+        assert!(matches!(wallet.plan_sell_private(id, sold, None, None, 1.0), Err(Error::ReserveInPieces { .. })));
         let forecast = wallet.forecast_trade(id, false, sold, None, 1.0).unwrap();
         assert_eq!(forecast.transactions, 2, "made public with the coin that opens, the sale");
         assert_eq!(forecast.brings, Some(Brought { from: Source::Private, amount: sold, coins: false }));

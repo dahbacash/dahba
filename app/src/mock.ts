@@ -111,7 +111,8 @@ const priceOf = (of: { coins: bigint; dollars: bigint }) => Number(of.coins) / 1
 /**
  * Whether a trade goes straight out of the private balance, as the wallet makes it: the public
  * balance does not hold it and the private one holds all of it. A buy is then paid by the private
- * coins, with the coin under what is bought; a sale's dollars leave the private part alone.
+ * coins, and the dollars it buys go into the private part; a sale's dollars leave the private
+ * part alone, and the coins they sell for go into the private balance.
  */
 const straightOf = (side: string, made: { coins: bigint; dollars: bigint }) =>
   side === "buy" ? made.coins + SOMPI > wallet.public && made.coins + SOMPI <= wallet.private : made.dollars > market.held - market.private && made.dollars <= market.private;
@@ -414,7 +415,7 @@ mockIPC(
         const count = straight ? 1 : steps;
         return {
           side: args.side, ticker: "USDC", tokens: dollarsOf(made.dollars), coins: coins(made.coins), market_fee: dollarsOf(made.fee), fee_in_tokens: true,
-          network_fee: coins(sompi("0.00031") * BigInt(count)), transactions: count, under: straight ? (args.side === "buy" ? "1" : "0") : args.side === "buy" && market.held === 0n ? "1" : args.side === "sell" && made.dollars === market.held ? "-1" : "0",
+          network_fee: coins(sompi("0.00031") * BigInt(count)), transactions: count, under: straight ? "0" : args.side === "buy" && market.held === 0n ? "1" : args.side === "sell" && made.dollars === market.held ? "-1" : "0",
           price_now: priceOf(market), price: Number(made.coins) / 1e8 / (Number(made.dollars) / 1e6), price_after: priceOf(made.next),
           ...brings,
         };
@@ -432,9 +433,9 @@ mockIPC(
         await pause(query.has("making") ? Number(query.get("making")) : 900);
         if (query.get("swap") === "refused") throw "The price moved past your limit. Nothing was traded.";
         // What the trade costs beside what it trades: the fee, and the coin that goes under the
-        // first dollars held or comes back from under the last. Bought with private coins, the
-        // dollars are a holding of their own, with a coin under it.
-        const under = straight ? (args.side === "buy" ? SOMPI : 0n) : args.side === "buy" && market.held === 0n ? SOMPI : args.side === "sell" && made.dollars === market.held ? -SOMPI : 0n;
+        // first dollars held or comes back from under the last. Straight out of the private
+        // balance nothing goes under anything: the dollars' reserve holds what is bought.
+        const under = straight ? 0n : args.side === "buy" && market.held === 0n ? SOMPI : args.side === "sell" && made.dollars === market.held ? -SOMPI : 0n;
         const beside = sompi("0.00031") * BigInt(count) + under;
         // A block takes it: `?land=4000` that long after the node did, as on a real network
         const land = () => {
@@ -443,11 +444,15 @@ mockIPC(
             if (!straight && wallet.public >= made.coins + beside) wallet.public -= made.coins + beside;
             else wallet.private -= made.coins + beside;
             market.held += made.dollars;
+            // Paid out of the private coins, what it buys goes into the private part
+            if (straight) market.private += made.dollars;
             taken += made.dollars + made.fee;
           } else {
-            wallet.public += made.coins - beside;
+            // What is public stays where it is: the private part gave all of it, and what it
+            // sells for goes into the private balance
+            if (straight) wallet.private += made.coins - beside;
+            else wallet.public += made.coins - beside;
             market.held -= made.dollars;
-            // What is public stays where it is: the private part gave all of it
             if (straight) market.private -= made.dollars;
             taken -= made.dollars - made.fee;
           }

@@ -28,10 +28,16 @@ type TradeQuote = {
   traded: string;
   market_fee: string;
   network_fee: string;
-  /** The coin a new holding sits on: "1" where the trade makes a holding, "-1" where it ends one */
+  /**
+   * The coin a new holding sits on: "1" where the trade makes a holding, "-1" where it ends one.
+   * For a `private` trade, the coin that opens the token's private side for good: "1" for its
+   * first private buy.
+   */
   under: string;
   /** What the wallet's coins go down by in all (a buy) or up by (a sale) */
   total: string;
+  /** Paid out of the private balance, and what it brings goes into it in the same transaction */
+  private: boolean;
 };
 /** `coins` stay in the market for good; `market_cap` is what the whole supply is worth at the start, in coins */
 type LaunchQuote = { coins: string; network_fee: string; buy: TradeQuote | null; total: string; supply: string; market_cap: number };
@@ -122,24 +128,32 @@ function useQuote<T>(command: string, args: Record<string, unknown>): [T | undef
 function TradeAsk({ trade, site }: { trade: Trade; site: string }) {
   const buy = trade.side === "buy";
   const [quote, error] = useQuote<TradeQuote>("trade_quote", { token: trade.token, side: trade.side, amount: trade.amount });
+  // The trade is proven while it is read, where it takes a proof: the press then only sends it
+  useEffect(() => {
+    if (quote) void call("swap_ahead", { token: trade.token, side: trade.side, amount: trade.amount }).catch(() => undefined);
+  }, [!quote]);
   // What the trade must bring to go out: the site's limit, or a little under what is shown here
   const least = trade.least ?? (quote && lessBy(buy ? quote.tokens : quote.coins, SLACK));
   const tokens = (amount: string) => `${pretty(amount)} ${quote?.ticker ?? ""}`;
   const holding = quote && quote.under !== "0" ? coins(quote.under.replace("-", "")) : undefined;
+  // Which balance pays it and gets what it brings
+  const balance = <Row name="Balance" value={quote && (quote.private ? "Private" : "Public")} />;
   return (
     <Box title={`${buy ? "Buy" : "Sell"} ${quote?.ticker ?? ""}`.trim()} site={site} low foot={<Answers yes={buy ? "Buy" : "Sell"} ready={!!quote} error={error} value={{ least }} />}>
       {buy ? (
         <div className="list asks costs">
           <Row name="You get" value={quote && tokens(quote.tokens)} sub={least && quote ? `at least ${tokens(least)}` : undefined} />
+          {balance}
           <Row name="Buy" value={quote && coins(quote.traded)} />
           <Row name="Trade fee" value={quote && coins(quote.market_fee)} />
-          {holding && <Row name="Refundable deposit" value={holding} />}
+          {holding && (quote?.private ? <Row name="Opening fee" value={holding} sub={`first private buy of ${quote.ticker}`} /> : <Row name="Refundable deposit" value={holding} />)}
           <Row name="Network fee" value={quote && coins(quote.network_fee)} />
           <Row name="Total" value={quote && coins(quote.total)} sum />
         </div>
       ) : (
         <div className="list asks costs">
           <Row name="You sell" value={quote && tokens(quote.tokens)} />
+          {balance}
           <Row name="Sale" value={quote && coins(quote.traded)} sub={least ? `at least ${coins(least)} after the fee` : undefined} />
           <Row name="Trade fee" value={quote && `−${coins(quote.market_fee)}`} />
           {holding && <Row name="Deposit refund" value={holding} />}

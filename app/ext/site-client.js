@@ -5,8 +5,13 @@
 //   Dahba.connect()     asks the person in the wallet's window   -> { address }, or throws "Cancelled"
 //   Dahba.disconnect()
 // A connected site can also read, without the person being asked. Amounts are texts: "12.5".
-//   Dahba.tokens()                         -> { on, tokens: [{ id, name, ticker, price, market_cap, held, ... }] }
-//   Dahba.tradeQuote({ token, side, amount })   side "buy": amount in DAH; "sell": amount in tokens
+//   Dahba.tokens()                         -> { on, coins, private_coins, tokens: [{ id, name, ticker, price, market_cap,
+//                                             held, public, private, ... }] }
+//                                          coins: the public balance; private_coins: the private one
+//   Dahba.tradeQuote({ token, side, amount })   side "buy": amount in DAH; "sell": amount in tokens. A trade
+//                                          the public balance does not hold is paid out of the private one
+//                                          where that holds it, and what it brings goes into the private
+//                                          balance: the quote's `private` says so.
 //   Dahba.launchQuote({ name, ticker, creator_fee, amount, extra, market_cap })
 //                                          amount: the creator's own first buy; market_cap: what the
 //                                          whole supply starts at, in coins (1,000 where left out)

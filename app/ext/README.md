@@ -57,8 +57,9 @@ out. Nothing else can.
   minute to answer while it reads the chain.
 - A connected site gets the wallet's public address, and may read without the person being
   asked (`READS` in `sites.ts`): the tokens that trade with their markets, what the wallet holds
-  of each and its public balance (`tokens`), and what a trade, a launch or a payout would come to
-  (`trade_quote`, `launch_quote`, `payout_quote`). The worker asks the engine's page for these on
+  of each, its public balance and its private coins (`tokens`: `coins`, `private_coins`), and
+  what a trade, a launch or a payout would come to (`trade_quote`, `launch_quote`,
+  `payout_quote`). The worker asks the engine's page for these on
   a line of its own (`dahba-wallet-site`), which is no screen: it does not keep the wallet open,
   and it never starts the engine's page, so a locked wallet answers "The wallet is locked."
   `unlock` opens the window for the password.
@@ -66,6 +67,12 @@ out. Nothing else can.
   what it costs line by line, the lines adding up to the total. The window closes at the press;
   the worker then has the engine send it, and the site hears how it went. A trade goes out only
   while it brings at least the site's `least`, or without one 5% less than the window showed.
+- A trade the public balance does not hold is paid out of the private one where that holds it,
+  and what it brings goes into the private balance in the same transaction: a buy's tokens, a
+  sale's coins. The chart and the market are public; who traded is not. `trade_quote` says so
+  (`private`), and the window names the balance. Such a trade takes two proofs; the window has
+  them made while it is read (`swap_ahead`), so the press only sends it. The first private buy
+  of a token opens its private side on one coin that stays there (`under`, "Opening fee").
   Only the named parts of a request are taken, each a short text; the engine judges the rest.
   A launch may name what the whole supply is worth at the start (`market_cap`, in coins): the
   window shows it, and one coin is all that goes into the market.

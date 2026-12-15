@@ -356,6 +356,9 @@ pub struct Wallet {
     saved_is_stale: bool,
     /// The last steps back, oldest first (see [`Self::stepped_back`])
     stepped: Vec<SteppedBack>,
+    /// The reserves of the token last traded, as the node had them then where the wallet's own
+    /// read of the chain is behind it (see [`Self::follow_market`])
+    newer: Option<tokens::NewerReserves>,
 }
 
 impl Wallet {
@@ -412,6 +415,7 @@ impl Wallet {
             saved: None,
             saved_is_stale: false,
             stepped: Vec::new(),
+            newer: None,
         };
         wallet.watch_addresses();
         // What was saved before the wallet looked for tokens, on a network that has them: the
@@ -1076,6 +1080,7 @@ impl Wallet {
             saved: None,
             saved_is_stale: false,
             stepped: Vec::new(),
+            newer: None,
         };
         wallet.watch_addresses();
         wallet.turn_past();

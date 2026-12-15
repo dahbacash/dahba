@@ -65,6 +65,19 @@ impl Holding {
 /// A token's market: the output it is right now, that output as a holding, and its sums
 pub type MarketAt = (TransactionOutpoint, Holding, Market);
 
+/// The reserves of a token as the node has them, where the wallet's own read of the chain is behind
+/// it: those the blocks still to read and the transactions waiting for one have spent, and those
+/// they have made ([`Wallet::follow_market`])
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NewerReserves {
+    token: Hash,
+    /// The block the wallet had read last when they were followed: once it reads another, they
+    /// are of no more use
+    cursor: Option<Hash>,
+    spent: HashSet<TransactionOutpoint>,
+    made: HashMap<TransactionOutpoint, Holding>,
+}
+
 /// What a transaction spends and makes, as far as following a market goes: read the same from a
 /// transaction of the chain and from one still waiting for a block
 struct Moves<'a> {
@@ -123,6 +136,30 @@ impl<'a> Moves<'a> {
         let outpoint = TransactionOutpoint::new(self.id, u32::try_from(index).ok()?);
         let holding = Holding { token, state, coins: *coins, daa_score, path: None };
         Some((outpoint, holding, Market::read(descriptor, &state, *coins)?))
+    }
+
+    /// Follows the reserves of a token through this transaction: every outpoint it spends may be
+    /// one, and each output of the token that is a reserve, as the token's rules were handed it
+    /// and as its script hash says, is one
+    fn follow_reserves(&self, newer: &mut NewerReserves, descriptor: &Descriptor, daa_score: u64) {
+        let token = newer.token;
+        newer.spent.extend(self.inputs.iter().map(|(outpoint, _)| *outpoint));
+        let of_token: Vec<usize> = (0..self.outputs.len()).filter(|&index| self.outputs[index].2 == Some(token)).collect();
+        if of_token.is_empty() {
+            return;
+        }
+        // Every input that spends a holding of the token hands its rules the same states
+        let Some(spend) = self.inputs.iter().find_map(|(_, script)| read_spend(script, of_token.len()).filter(|spend| spend.descriptor == *descriptor))
+        else {
+            return;
+        };
+        let tail = descriptor.tail();
+        for (index, state) in of_token.into_iter().zip(spend.outputs) {
+            let (Some((coins, script_public_key, _)), Ok(at)) = (self.outputs.get(index), u32::try_from(index)) else { continue };
+            if state.is_reserve_of(token) && **script_public_key == holding_spk(&state, &tail) {
+                newer.made.insert(TransactionOutpoint::new(self.id, at), Holding { token, state, coins: *coins, daa_score, path: None });
+            }
+        }
     }
 }
 
@@ -471,8 +508,26 @@ impl Wallet {
     /// every trade: a trade built on this one is built on the newest there is, and can be in the
     /// same block as the trade before it.
     pub async fn newest_market(&self, rpc: &impl RpcApi, id: Hash) -> Result<Option<MarketAt>, Error> {
+        Ok(self.newest(rpc, id).await?.map(|(at, _)| at))
+    }
+
+    /// [`Wallet::newest_market`], and the token's reserves followed the same way, which the wallet
+    /// keeps for the trade or the payment it works out next. A trade out of the private balance or
+    /// into it spends one of the token's reserves beside the market, and anyone may: two such
+    /// trades a moment apart, by this wallet or by any other, are then built on the newest reserve
+    /// as on the newest market, and the second does not wait for the wallet to read the first.
+    /// Kept until the wallet reads another block, which then has them or is followed anew.
+    pub async fn follow_market(&mut self, rpc: &impl RpcApi, id: Hash) -> Result<Option<MarketAt>, Error> {
+        let Some((at, newer)) = self.newest(rpc, id).await? else { return Ok(None) };
+        self.newer = Some(newer);
+        Ok(Some(at))
+    }
+
+    /// The market and the reserves of a token as the node has them right now
+    async fn newest(&self, rpc: &impl RpcApi, id: Hash) -> Result<Option<(MarketAt, NewerReserves)>, Error> {
         let (Some(mut at), Some(descriptor)) = (self.market(id), self.token(id)) else { return Ok(None) };
         let daa_score = self.state.daa_score;
+        let mut newer = NewerReserves { token: id, cursor: self.state.cursor, ..NewerReserves::default() };
         let start = self.state.cursor.unwrap_or(self.params.genesis.hash);
         let chain = rpc.get_virtual_chain_from_block_v2(start, Some(RpcDataVerbosityLevel::Full), None).await?;
         if chain.removed_chain_block_hashes.is_empty() {
@@ -481,6 +536,7 @@ impl Wallet {
                 if let Some(next) = moves.market_after(&at, descriptor, daa_score) {
                     at = next;
                 }
+                moves.follow_reserves(&mut newer, descriptor, daa_score);
             }
         }
         // Those waiting come in no order: each is looked at again for as long as one moved the market
@@ -490,7 +546,12 @@ impl Wallet {
             let Some(next) = waiting.iter().find_map(|moves| moves.market_after(&at, descriptor, daa_score)) else { break };
             at = next;
         }
-        Ok(Some(at))
+        // What a reserve is spent by, and what makes one, says the same in any order
+        for moves in &waiting {
+            moves.follow_reserves(&mut newer, descriptor, daa_score);
+        }
+        newer.made.retain(|outpoint, _| !newer.spent.contains(outpoint));
+        Ok(Some((at, newer)))
     }
 
     /// The market of a token as of the wallet's last block: where it is, and what it holds
@@ -573,11 +634,17 @@ impl Wallet {
         })
     }
 
-    /// The reserves of a token that no payment of this wallet is spending already
+    /// The reserves of a token that no payment of this wallet is spending already: as of the
+    /// wallet's last block, or as the node had them when the token's market was last followed
+    /// ([`Wallet::follow_market`]) where the wallet has read no block since
     pub(crate) fn spendable_reserves(&self, id: Hash) -> impl Iterator<Item = (&TransactionOutpoint, &Holding)> {
-        self.state.tokens.holdings.iter().filter(move |(outpoint, holding)| {
-            holding.token == id && holding.state.is_reserve_of(id) && !self.is_reserved(Reserved::Utxo(**outpoint))
-        })
+        let newer = self.newer.as_ref().filter(|newer| newer.token == id && newer.cursor == self.state.cursor);
+        let read = self.state.tokens.holdings.iter().filter(move |(outpoint, holding)| {
+            holding.token == id && holding.state.is_reserve_of(id) && !newer.is_some_and(|newer| newer.spent.contains(*outpoint))
+        });
+        let holdings = &self.state.tokens.holdings;
+        let made = newer.into_iter().flat_map(|newer| newer.made.iter()).filter(move |(outpoint, _)| !holdings.contains_key(*outpoint));
+        read.chain(made).filter(move |(outpoint, _)| !self.is_reserved(Reserved::Utxo(**outpoint)))
     }
 
     /// The wallet's private notes of a token that can be spent now: covered by an anchor of the

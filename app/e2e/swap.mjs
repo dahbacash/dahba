@@ -10,9 +10,10 @@
 // And a swap straight out of the private balance shows at once where it leaves both balances.
 //
 // A sale of more dollars than are public is paid by the private ones alone, where they hold all of
-// it, and a buy the public coins do not hold by the private coins. Home shows a swap before the
-// chain's figures have it: it once took such a sale out of the public dollars first and such a buy
-// out of the public coins, and the two parts moved a second time when the chain's figures came.
+// it, and a buy the public coins do not hold by the private coins; what each brings goes into the
+// private balance. Home shows a swap before the chain's figures have it: it once took such a sale
+// out of the public dollars first and such a buy out of the public coins, and the two parts moved
+// a second time when the chain's figures came.
 //
 // And a swap answers at the press.
 //
@@ -135,11 +136,12 @@ try {
 // (`land=4000`): what Home shows before that is what it shows after.
 const LANDS = 4000;
 for (const [what, query, dollars, turned, amount, before, after] of [
-  // 10 dollars public and 40 private: a sale of 30 leaves the 10 and takes the private ones to 10
+  // 10 dollars public and 40 private: a sale of 30 leaves the 10 and takes the private ones to 10.
+  // What it sells for goes into the private coins.
   ["a sale of more dollars than are public", "dollars=50&private=40", true, true, "30", [10, 40], [10, 10]],
-  // 150 coins public and 480 private: a buy for 300 pays them, its fee and the coin under what is
-  // bought out of the private coins
-  ["a buy the public coins do not hold", "public=150&dollars=50", false, false, "300", [150, 480], [150, 178.99969]],
+  // 150 coins public and 480 private: a buy for 300 pays them and its fee out of the private
+  // coins. What it buys goes into the private dollars.
+  ["a buy the public coins do not hold", "public=150&dollars=50", false, false, "300", [150, 480], [150, 179.99969]],
 ]) {
   const page = await browser.newPage({ viewport: { width: 1080, height: 720 } });
   const errors = [];
@@ -148,15 +150,21 @@ for (const [what, query, dollars, turned, amount, before, after] of [
     await page.goto(`http://localhost:${PORT}/?password=none&network=main&${query}&land=${LANDS}&dex=${DESK}`);
     await page.locator(".page .actions.four").waitFor({ timeout: 60000 });
     // The two parts show under the coin's line at a press: the dollars' with what they hold,
-    // the coins' with their whole figure for whoever reads the screen from outside
-    await page.locator(dollars ? '.coin.press[data-coin="dollar"]' : ".coin.press:not([data-coin])").click({ timeout: 20000 });
-    const part = (kind) =>
-      dollars
+    // the coins' with their whole figure for whoever reads the screen from outside. Both lines
+    // are open: what the swap pays is the one, and what it brings the other.
+    await page.locator('.coin.press[data-coin="dollar"]').click({ timeout: 20000 });
+    await page.locator(".coin.press:not([data-coin])").click({ timeout: 20000 });
+    const part = (ofDollars, kind) =>
+      ofDollars
         ? page.locator(`.balance[data-part="dollar-${kind.toLowerCase()}"] .muted`).innerText({ timeout: 10000 })
         : page.locator(".balance:not([data-part])", { has: page.locator(".kind-name", { hasText: kind }) }).locator("[data-exact]").first().getAttribute("data-exact", { timeout: 10000 });
-    const parts = async () => [Number((await part("Public")).replace(/[^\d.]/g, "")), Number((await part("Private")).replace(/[^\d.]/g, ""))];
+    const partsOf = async (ofDollars) => [Number((await part(ofDollars, "Public")).replace(/[^\d.]/g, "")), Number((await part(ofDollars, "Private")).replace(/[^\d.]/g, ""))];
+    const parts = () => partsOf(dollars);
+    // What it brings: into the private part, and the public part as it was
+    const brought = () => partsOf(!dollars);
     const same = (one, two) => one.length === two.length && one.every((figure, at) => Math.abs(figure - two[at]) < 1e-6);
     const had = await parts();
+    const hadOther = await brought();
     check(`${what}: the wallet holds what the check takes it to`, same(had, before), had.join(" and "));
     await page.locator(".page .actions .btn", { hasText: "Swap" }).first().click({ timeout: 20000 });
     const open = page.locator("dialog[open]");
@@ -169,12 +177,16 @@ for (const [what, query, dollars, turned, amount, before, after] of [
     await open.locator(".foot .btn", { hasText: "Done" }).click({ timeout: 10000 });
     await open.waitFor({ state: "detached", timeout: 10000 }).catch(() => {});
     const atOnce = await parts();
+    const otherAtOnce = await brought();
     const early = Date.now() - swapped < LANDS - 500;
     check(`${what}: read before the chain's figures had it`, early, `${Date.now() - swapped} ms after it went`);
     check(`${what}: Home shows at once where it leaves the two parts`, same(atOnce, after), `${atOnce.join(" and ")}, for ${after.join(" and ")}`);
+    check(`${what}: and that what it brings is private`, otherAtOnce[0] === hadOther[0] && otherAtOnce[1] > hadOther[1], `${hadOther.join(" and ")}, then ${otherAtOnce.join(" and ")}`);
     await page.waitForTimeout(Math.max(0, swapped + LANDS + 1500 - Date.now()));
     const landed = await parts();
+    const otherLanded = await brought();
     check(`${what}: and they stand there when the chain's figures have it`, same(landed, after), `${landed.join(" and ")}, for ${after.join(" and ")}`);
+    check(`${what}: what it brings too`, same(otherLanded, otherAtOnce), `${otherLanded.join(" and ")}, for ${otherAtOnce.join(" and ")}`);
     check(`${what}: no error on the page`, errors.length === 0, errors.join(" | "));
   } catch (error) {
     check(`${what}: ran to its end`, false, error.message.split("\n")[0].slice(0, 200));

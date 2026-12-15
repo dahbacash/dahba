@@ -695,6 +695,9 @@ struct TokensAnswer {
     network: &'static str,
     /// The coins the wallet can trade with right now: its public balance
     coins: String,
+    /// Its private coins: a buy the public balance does not hold is paid out of these where they
+    /// hold it, and what it buys goes into the private balance
+    private_coins: String,
     /// The wallet's first public address: every app that holds the phrase names the same one
     /// where an address has to stay the same, as for what is paid in from other networks
     first_address: String,
@@ -716,13 +719,18 @@ struct TradeQuote {
     market_fee: String,
     network_fee: String,
     /// The coin a new holding sits on, which comes back when the holding is sold: "1" where the
-    /// trade makes a holding, "-1" where it ends one, else "0"
+    /// trade makes a holding, "-1" where it ends one, else "0". Where the trade is `private`, the
+    /// coin that opens the token's private side, which stays there for good: "1" for the first
+    /// buy of the token paid out of a private balance, else "0".
     under: String,
     /// What the wallet's coins go down by in all (a buy) or up by (a sale)
     total: String,
     /// Coins for one whole token in this trade, and in the market after it
     price: f64,
     price_after: f64,
+    /// Whether it is paid out of the private balance and what it brings goes into the private
+    /// balance, in the one transaction: who traded is not on the chain
+    private: bool,
 }
 
 #[derive(Serialize)]
@@ -923,6 +931,7 @@ impl TradeQuote {
             total: signed_amount(total),
             price: if whole > 0.0 { trade.coins as f64 / 100_000_000.0 / whole } else { 0.0 },
             price_after: trade.next.price(decimals),
+            private: plan.brings_privately().is_some(),
         })
     }
 }
@@ -2115,37 +2124,62 @@ impl Inner {
         let markets = wallet.markets();
         let tokens =
             markets.iter().map(|(id, descriptor, market)| TokenRow::of(wallet, *id, descriptor, market, held(*id), self.network));
-        let coins = format_amount(wallet.balance().public_spendable);
+        let balance = wallet.balance();
+        let (coins, private_coins) = (format_amount(balance.public_spendable), format_amount(balance.private_spendable));
         let first_address = wallet.first_public_address().to_string();
-        Ok(TokensAnswer { on: wallet.tokens_on(), network: network_name(self.network), coins, first_address, tokens: tokens.collect() })
+        Ok(TokensAnswer {
+            on: wallet.tokens_on(),
+            network: network_name(self.network),
+            coins,
+            private_coins,
+            first_address,
+            tokens: tokens.collect(),
+        })
     }
 
     /// Works out a trade on the market as the node has it this moment. A buy's amount is in coins,
-    /// all it pays; a sale's is in tokens.
+    /// all it pays; a sale's is in tokens. One the public balance does not hold goes straight out
+    /// of the private one where that holds it, and what it brings goes into the private balance,
+    /// in the one transaction (`Wallet::next_trade_step`).
     async fn plan_trade(&self, token: Hash, side: &str, amount: &str) -> CommandResult<TokenPlan> {
         self.paying.set(Some(Instant::now()));
         let feerate = self.feerate().await?;
-        let session = self.session.lock().await;
-        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
-        let newest = wallet.newest_market(&self.rpc, token).await.map_err(text)?;
-        let plan = match side {
-            "buy" => {
-                let coins = parse_amount(amount).ok_or("Enter an amount, with at most 8 decimals.")?;
-                wallet.plan_buy(token, coins, newest.as_ref(), feerate)
-            }
+        let mut session = self.session.lock().await;
+        let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
+        let newest = wallet.follow_market(&self.rpc, token).await.map_err(text)?;
+        let (buy, amount) = match side {
+            "buy" => (true, parse_amount(amount).ok_or("Enter an amount, with at most 8 decimals.")?),
             "sell" => {
                 let tokens =
                     wallet.token(token).and_then(|descriptor| descriptor.parse(amount)).ok_or("Enter an amount of the token.")?;
-                wallet.plan_sell(token, tokens, newest.as_ref(), feerate)
+                (false, tokens)
             }
             _ => return Err("Choose to buy or to sell.".into()),
+        };
+        let taking = self.taking(token, buy, amount);
+        if let Ok(TokenStep::Last(plan)) = wallet.next_trade_step_taking(token, buy, amount, newest.as_ref(), taking, feerate)
+            && plan.first.is_none()
+        {
+            return Ok(plan);
         }
-        .map_err(text)?;
+        let plan = if buy { wallet.plan_buy(token, amount, newest.as_ref(), feerate) } else { wallet.plan_sell(token, amount, newest.as_ref(), feerate) }
+            .map_err(text)?;
         // A trade is one transaction. Where coins would have to come to the tokens' address first,
         // that is a payment of its own, for the wallet's own screens.
         match plan.first {
             Some(_) => Err("Move coins to your public balance first, then trade.".into()),
             None => Ok(plan),
+        }
+    }
+
+    /// What a trade proven ahead of its press brings into the private balance, where it is the
+    /// trade asked for now (`TokenPlan::taken_by`): its tokens for a buy, its coins for a sale. The
+    /// trade is then worked out to bring that, where the market gives as much, and the proof goes
+    /// into it as it was made.
+    fn taking(&self, token: Hash, buy: bool, amount: u64) -> Option<u64> {
+        match buy {
+            true => self.tokens_ahead.borrow().as_ref()?.plan.taken_by(token, buy, amount),
+            false => self.coins_ahead.borrow().as_ref()?.plan.taken_by(token, buy, amount),
         }
     }
 
@@ -2508,11 +2542,11 @@ impl Inner {
     async fn forecast(&self, intent: &Intent) -> CommandResult<Forecast> {
         self.paying.set(Some(Instant::now()));
         let feerate = self.feerate().await?;
-        let session = self.session.lock().await;
-        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let mut session = self.session.lock().await;
+        let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
         match intent {
             Intent::Trade { token, buy, amount } => {
-                let newest = wallet.newest_market(&self.rpc, *token).await.map_err(text)?;
+                let newest = wallet.follow_market(&self.rpc, *token).await.map_err(text)?;
                 wallet.forecast_trade(*token, *buy, *amount, newest.as_ref(), feerate)
             }
             Intent::Pay { token, from, to, amount, note } => wallet.forecast_token_payment(*token, *from, to, *amount, note, feerate),
@@ -2525,12 +2559,13 @@ impl Inner {
     async fn next_step(&self, intent: &Intent, made_public: bool) -> CommandResult<TokenStep> {
         self.paying.set(Some(Instant::now()));
         let feerate = self.feerate().await?;
-        let session = self.session.lock().await;
-        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let mut session = self.session.lock().await;
+        let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
         match intent {
             Intent::Trade { token, buy, amount } => {
-                let newest = wallet.newest_market(&self.rpc, *token).await.map_err(text)?;
-                wallet.next_trade_step(*token, *buy, *amount, newest.as_ref(), feerate)
+                let newest = wallet.follow_market(&self.rpc, *token).await.map_err(text)?;
+                let taking = self.taking(*token, *buy, *amount);
+                wallet.next_trade_step_taking(*token, *buy, *amount, newest.as_ref(), taking, feerate)
             }
             Intent::Pay { token, from, to, amount, note } => {
                 let from = if made_public { TokenFrom::Public } else { *from };

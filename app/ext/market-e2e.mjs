@@ -8,7 +8,9 @@
 // creator's own first buy, to buy, to sell and to pay the fees out. Each of those opens the
 // wallet's window with what it costs; the test reads the window, presses, and checks what the
 // chain then says. Also: Cancel, a trade whose price ran past its limit, a page that is not
-// connected, a locked wallet, and that a connected page is told when something changed.
+// connected, a locked wallet, and that a connected page is told when something changed. And a
+// buy and a sale by someone with private coins alone: paid out of the private balance, and what
+// they bring goes into it.
 // The stratum bridge must be built with the feature `rkstratum_cpu_miner`.
 // With `dahba-reader` built beside them, the reader follows the same network, and the test checks
 // that it hands out the token, its trades, its chart and each trade on its push line as it lands.
@@ -332,7 +334,10 @@ try {
   });
   const paid = number(before.public) - number((await overview(alice)).public);
   check("she paid what the window said", Math.abs(paid - number(price.value.total)) < 1e-6);
-  check("her page was told that something changed", (await alice.page.evaluate(() => window.changes)) > 0);
+  // The pages of connected sites are told at most once a second (SITES_TOLD_EVERY in engine.ts):
+  // on a chain of ten blocks a second her coins can settle before that second is up
+  const told = await until("her page to be told that something changed", () => alice.page.evaluate(() => window.changes > 0), 10_000).catch(() => false);
+  check("her page was told that something changed", told === true);
 
   // Bob buys
   await until("bob's wallet to read of the token", () => token(bob, gem));
@@ -442,6 +447,66 @@ try {
     for (const [n, one] of trades.entries()) log(`the reader said trade ${n + 1} ${((pushed[n + 1]?.at - one.at) / 1000).toFixed(1)}s after the wallet's window closed`);
     line.close();
   }
+  // Dave has private coins and nothing else. His buy on the page is paid out of them, and what
+  // it buys goes into his private balance, in one transaction: the window names the balance. The
+  // first private buy of GEM opens its private side, on a coin that stays there.
+  const dave = await person("dave", SITE);
+  const toDave = { from: "private", to: (await overview(dave)).private_address, amount: "300" };
+  await ask(alice.tab, "send", { ...toDave, fee: (await ask(alice.tab, "quote", toDave)).fee });
+  await until("dave's private coins", async () => number((await overview(dave)).private_spendable) === 300, 900_000);
+  answer = await asksPerson(dave, "() => Dahba.connect()", null, "Connect", (window) => button(window, "Connect").click());
+  check("dave connects the page", answer.ok && answer.value.address === dave.address);
+  answer = await site(dave, "() => Dahba.tokens()");
+  check("the page reads his public and his private coins", answer.ok && number(answer.value.coins) === 0 && number(answer.value.private_coins) === 300);
+  await until("dave's wallet to read of the token", () => token(dave, gem));
+  const privateBuy = { token: gem, side: "buy", amount: "50" };
+  const privateBuyPrice = await site(dave, "(trade) => Dahba.tradeQuote(trade)", privateBuy);
+  log("private buy quote", JSON.stringify(privateBuyPrice.value));
+  check("a buy his public balance cannot pay is private, and opens the token's private side", privateBuyPrice.ok && privateBuyPrice.value.private === true && privateBuyPrice.value.under === "1");
+  let pressed = 0;
+  answer = await asksPerson(dave, "(trade) => Dahba.trade(trade)", privateBuy, "Buy GEM", async (window) => {
+    shown = await rows(window);
+    await shot(window, "5-private-buy");
+    pressed = Date.now();
+    await button(window, "Buy").click();
+  });
+  log(`the page heard of the private buy ${((Date.now() - pressed) / 1000).toFixed(1)}s after the press; the window showed`, JSON.stringify(shown), "and the page got", JSON.stringify(answer));
+  check("the window names the private balance and the opening fee", shown?.Balance === "Private" && shown["Opening fee"] === "1 DAH" && !("Refundable deposit" in shown));
+  check("its lines add up to its total", Math.abs(["Buy", "Trade fee", "Opening fee", "Network fee"].reduce((sum, name) => sum + number((shown?.[name] ?? "0").replace(" DAH", "")), 0) - number(privateBuyPrice.value.total)) < 1e-6);
+  check("Private buy: the page gets what was bought", answer.ok && answer.value.tokens === privateBuyPrice.value.tokens && answer.value.coins === "50");
+  const daves = await until("dave's private tokens", async () => {
+    const now = await token(dave, gem);
+    return now?.private === privateBuyPrice.value.tokens && now;
+  });
+  await until("dave's coins to settle", async () => {
+    const now = await overview(dave);
+    return now.private === now.private_spendable;
+  });
+  const daveBought = await overview(dave);
+  check("what he bought is private, and nothing of his is public", daves.public === "0" && number(daveBought.public) === 0);
+  check("he paid what the window said, out of his private coins", Math.abs(300 - number(daveBought.private) - number(privateBuyPrice.value.total)) < 1e-6);
+
+  // He sells it all, and the coins go into his private balance
+  const privateSale = { token: gem, side: "sell", amount: privateBuyPrice.value.tokens };
+  const privateSalePrice = await site(dave, "(trade) => Dahba.tradeQuote(trade)", privateSale);
+  log("private sale quote", JSON.stringify(privateSalePrice.value));
+  check("a sale his public part does not hold is private", privateSalePrice.ok && privateSalePrice.value.private === true && privateSalePrice.value.under === "0");
+  answer = await asksPerson(dave, "(trade) => Dahba.trade(trade)", privateSale, "Sell GEM", async (window) => {
+    shown = await rows(window);
+    await shot(window, "6-private-sell");
+    pressed = Date.now();
+    await button(window, "Sell").click();
+  });
+  log(`the page heard of the private sale ${((Date.now() - pressed) / 1000).toFixed(1)}s after the press; the window showed`, JSON.stringify(shown), "and the page got", JSON.stringify(answer));
+  check("the window names the private balance and what the sale brings", shown?.Balance === "Private" && shown["You receive"] === `${privateSalePrice.value.total} DAH`);
+  check("Private sale: the page gets what was sold", answer.ok && answer.value.coins === privateSalePrice.value.coins);
+  await until("dave's tokens to go", async () => number((await token(dave, gem))?.held ?? "1") === 0);
+  const daveSold = await until("dave's coins to settle", async () => {
+    const now = await overview(dave);
+    return now.private === now.private_spendable && number(now.private) > number(daveBought.private) && now;
+  });
+  check("he received what the window said, privately", number(daveSold.public) === 0 && Math.abs(number(daveSold.private) - number(daveBought.private) - number(privateSalePrice.value.total)) < 1e-6);
+
   if (process.env.E2E_AFTER) await (await import(path.resolve(process.env.E2E_AFTER))).default({ alice, bob, gem, reader: reader ? READER : "", check, log, shot, until });
 
   // A locked wallet: the page reads nothing, asks her to open it, and reads again

@@ -3086,11 +3086,11 @@ impl App {
     async fn forecast(&self, intent: &Intent) -> CommandResult<Forecast> {
         let feerate = self.feerate().await?;
         let asked = self.pays_through().await?;
-        let session = self.session.lock().await;
-        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let mut session = self.session.lock().await;
+        let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
         match intent {
             Intent::Trade { token, buy, amount } => {
-                let newest = asking!(self, asked, |rpc| wallet.newest_market(rpc, *token).await).map_err(text)?;
+                let newest = asking!(self, asked, |rpc| wallet.follow_market(rpc, *token).await).map_err(text)?;
                 wallet.forecast_trade(*token, *buy, *amount, newest.as_ref(), feerate)
             }
             Intent::Pay { token, from, to, amount, note } => wallet.forecast_token_payment(*token, *from, to, *amount, note, feerate),
@@ -3103,11 +3103,11 @@ impl App {
     async fn next_step(&self, intent: &Intent, made_public: bool) -> CommandResult<TokenStep> {
         let feerate = self.feerate().await?;
         let asked = self.pays_through().await?;
-        let session = self.session.lock().await;
-        let wallet = &session.as_ref().ok_or(LOCKED)?.wallet;
+        let mut session = self.session.lock().await;
+        let wallet = &mut session.as_mut().ok_or(LOCKED)?.wallet;
         match intent {
             Intent::Trade { token, buy, amount } => {
-                let newest = asking!(self, asked, |rpc| wallet.newest_market(rpc, *token).await).map_err(text)?;
+                let newest = asking!(self, asked, |rpc| wallet.follow_market(rpc, *token).await).map_err(text)?;
                 wallet.next_trade_step(*token, *buy, *amount, newest.as_ref(), feerate)
             }
             Intent::Pay { token, from, to, amount, note } => {

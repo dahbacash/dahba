@@ -2965,8 +2965,8 @@ function useDollars(network: string | undefined, upToDate: boolean, tokens: Toke
  * What a swap that just went out changes, for the balances to show at once: the wallet itself
  * reads it off the chain some seconds later. `heldBefore`: the dollars the chain's figures held
  * when it went out. While they still say that, the swap is not in them. `privately`: as much of
- * `tokens` and of `coins` as the private balance pays by itself, where the swap went straight
- * out of it.
+ * `tokens` and of `coins` as is the private balance's, where the swap went straight out of it:
+ * all of both, since what it pays leaves that balance and what it brings comes into it.
  */
 type Ahead = { ids: string[]; heldBefore: string; decimals: number; tokens: bigint; coins: bigint; privately: { tokens: bigint; coins: bigint }; price: number; time: number };
 
@@ -2981,10 +2981,10 @@ function aheadOf(traded: Traded, cost: SwapQuote, decimals: number, heldBefore: 
   const coins = (buy ? -sompi(traded.coins) : sompi(traded.coins)) - under - fee;
   const tokens = (buy ? 1n : -1n) * (toUnits(traded.tokens, decimals) ?? 0n);
   // A swap straight out of the private balance is its one transaction, and its price names the
-  // balance that pays (`brings`): a sale's dollars leave the private part alone and a buy's coins
-  // the private coins, and what the public balance holds stays where it is
+  // balance that pays (`brings`): what it pays leaves the private balance, what it brings comes
+  // into it, and what the public balance holds stays where it is
   const straight = cost.transactions === 1 && cost.brings?.from === "private";
-  const paid = { tokens: straight && !buy ? tokens : 0n, coins: straight && buy ? coins : 0n };
+  const paid = { tokens: straight ? tokens : 0n, coins: straight ? coins : 0n };
   const on = was && was.heldBefore === heldBefore ? was : null;
   const privately = { tokens: paid.tokens + (on?.privately.tokens ?? 0n), coins: paid.coins + (on?.privately.coins ?? 0n) };
   return { ids: [...(on?.ids ?? []), traded.id], heldBefore, decimals, tokens: tokens + (on?.tokens ?? 0n), coins: coins + (on?.coins ?? 0n), privately, price: cost.price_after, time: Date.now() };
@@ -2997,7 +2997,7 @@ const plus = (amount: string, more: bigint, decimals: number): string => {
 
 /**
  * The balances with a swap that the chain's figures do not have yet. A swap pays from the public
- * balance and pays into it; a buy straight out of the private coins is paid by those.
+ * balance and pays into it; one straight out of the private balance pays from that and into it.
  */
 function coinsAhead(data: Overview, ahead: Ahead): Overview {
   const paid = ahead.privately.coins;
@@ -3008,8 +3008,8 @@ function coinsAhead(data: Overview, ahead: Ahead): Overview {
 /**
  * The dollars with such a swap: what is held, and the price it leaves the market at. Where the
  * wallet names the two parts of what it holds, a buy comes to the public one, and a sale leaves
- * that one first and the private one for the rest. A sale straight out of the private part
- * leaves that one alone.
+ * that one first and the private one for the rest. A swap straight out of the private part
+ * changes that one alone.
  */
 function dollarsAhead(dollars: Dollars, ahead: Ahead): Dollars {
   const price = ahead.price > 0 ? ahead.price : dollars.token.price;
@@ -3302,6 +3302,9 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
   }, [key, complete]);
 
   const brings = (of: SwapQuote) => (buy ? of.tokens : of.coins);
+  // A swap straight out of the private balance, which brings what it brings into it too: the coin
+  // under it opens the coin's private side for good, where its first private buy pays that
+  const straight = (of: SwapQuote) => of.transactions === 1 && of.brings?.from === "private";
   // A pool gives no more than it holds, and its price for an amount past that is for less than was
   // typed. Such a price is no swap: the window says the pool is short and sends nothing.
   const payDecimals = buy ? 8 : token.decimals;
@@ -3550,7 +3553,13 @@ function Swap({ data, dollars, onSwapped, onClose }: { data: Overview; dollars: 
           </div>
           {shown && shown.under !== "0" && (
             <div className="row">
-              <span className="muted">{shown.under.startsWith("-") ? "Deposit refund" : "Refundable deposit"}</span>
+              {straight(shown) ? (
+                <span className="muted" title={`The first private buy of ${token.ticker} pays it, once`}>
+                  Opening fee
+                </span>
+              ) : (
+                <span className="muted">{shown.under.startsWith("-") ? "Deposit refund" : "Refundable deposit"}</span>
+              )}
               <span>
                 <Amount value={shown.under.replace("-", "")} />
               </span>

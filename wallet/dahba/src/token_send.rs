@@ -23,6 +23,9 @@
 //!   market the chain takes one. The other is worked out again on the market the first one left, and
 //!   sent again. What a buy brings goes onto the holding the wallet already has, where it can, so
 //!   that what it has of a token stays in one piece and can be sold in one sale.
+//! - **A trade paid out of the private balance brings what it brings into the private balance**, in
+//!   the same transaction: a buy's tokens into the token's private side, a sale's coins into the
+//!   private coins. The market and its price are public; who traded is not.
 
 use dahba_shielded::{
     BundleToSeal, ProvenBundle, empty_anchor,
@@ -54,7 +57,7 @@ use web_time::Instant;
 use crate::{
     Error, OwnedNote, Reserved, Utxo, Wallet, format_amount,
     market::{Market, Payout, Terms, Trade},
-    memo,
+    memo::{self, Memo},
     send::{Destination, Plan, Source, Unsealed, build_error, bundle_of},
     token::{
         Descriptor, LAUNCH_OUTPUT, MARKET, Opened, TOKEN_INPUT_BUDGET, TokenState, holding_spk, note_payload, owner_of,
@@ -91,6 +94,17 @@ pub(crate) const OPENS: u64 = SOMPI_PER_KASPA / 10;
 /// is worked out on while the coins for it are still to come is this much over the coins the
 /// payment itself takes (a buy takes whatever it pays the market)
 const PLENTY: u64 = 1_000 * SOMPI_PER_KASPA;
+
+/// How much less than the market gives at the press a trade proven ahead of it may bring, for its
+/// proof to go into it as it was made, in hundredths of a percent of what the market gives. Past
+/// that, what the market gives is worth the time a proof takes, and the trade is proven anew.
+const TAKES_WHAT_WAS_PROVEN_WITHIN: u64 = 100;
+
+/// Whether a trade the market lets bring `most` brings `taking` instead, the amount a proof made
+/// ahead of the press says ([`TAKES_WHAT_WAS_PROVEN_WITHIN`])
+fn takes_what_was_proven(taking: u64, most: u64) -> bool {
+    taking < most && u128::from(most - taking) * 10_000 <= u128::from(most) * u128::from(TAKES_WHAT_WAS_PROVEN_WITHIN)
+}
 
 /// How many of its private notes of a token one payment spends at most
 pub const MAX_TOKEN_SPENDS: usize = 5;
@@ -185,6 +199,10 @@ pub struct TokenPlan {
     /// The private coins it spends, and what comes back of them
     coin_notes: Vec<OwnedNote>,
     coin_change: u64,
+    /// Whether the coins that come back from under the holdings it spends go into the private
+    /// balance, as one note of `coin_change`, where they would else be public change: what a sale
+    /// out of the private side sells for ([`Wallet::plan_sell_private`])
+    coins_to_private: bool,
 }
 
 impl TokenPlan {
@@ -212,12 +230,38 @@ impl TokenPlan {
             token_change: 0,
             coin_notes: vec![],
             coin_change: 0,
+            coins_to_private: false,
         }
     }
 
     /// Whether this launches the token
     pub fn is_launch(&self) -> bool {
         self.launch
+    }
+
+    /// What a trade brings into the private balance in its own transaction, which its proof says
+    /// to the unit: the coins a sale out of the private side sells for, less the fee; the tokens a
+    /// buy paid by private coins buys. `None` for every other payment.
+    pub fn brings_privately(&self) -> Option<u64> {
+        match (&self.market, &self.destination) {
+            (Some(MarketMove::Sell(_)), _) if self.coins_to_private => Some(self.coin_change),
+            (Some(MarketMove::Buy(_)), Destination::Private(_)) => Some(self.amount),
+            _ => None,
+        }
+    }
+
+    /// What the same trade takes once this one is proven ahead of its press: what this one brings
+    /// into the private balance ([`TokenPlan::brings_privately`]), where it is a buy of `id` for
+    /// `amount` coins in all, or a sale of `amount` of it, as `buy` says. The trade is then worked
+    /// out to bring that, where the market gives as much, and the proof goes into it as it is.
+    pub fn taken_by(&self, id: Hash, buy: bool, amount: u64) -> Option<u64> {
+        let same = self.token == id
+            && match self.market {
+                Some(MarketMove::Buy(trade)) => buy && trade.coins == amount,
+                Some(MarketMove::Sell(_)) => !buy && self.amount == amount,
+                _ => false,
+            };
+        same.then(|| self.brings_privately()).flatten()
     }
 
     /// Whether the payment has a private side: its transaction then takes a proof, which is most
@@ -248,6 +292,7 @@ impl TokenPlan {
         same_destination
             && (self.token, self.source, self.amount, self.fee, self.coins) == (other.token, other.source, other.amount, other.fee, other.coins)
             && (self.change, self.token_change, self.coin_change) == (other.change, other.token_change, other.coin_change)
+            && self.coins_to_private == other.coins_to_private
             && (self.market, self.launch, self.keeper) == (other.market, other.launch, other.keeper)
             && self.note == other.note
             && self.outputs == other.outputs
@@ -266,8 +311,8 @@ impl TokenPlan {
     }
 
     /// The coin it brings to the address its tokens come to in public, to open them there: beside
-    /// tokens made public ([`Wallet::plan_token_opening`]), and beside tokens bought with private
-    /// coins ([`Wallet::plan_buy_private`]). 0 for every other plan. It stays the wallet's.
+    /// tokens made public ([`Wallet::plan_token_opening`]). 0 for every other plan. It stays the
+    /// wallet's.
     pub(crate) fn opening_coin(&self) -> u64 {
         match (self.source, &self.market) {
             (Source::Private, None) | (_, Some(MarketMove::Buy(_))) => {
@@ -308,9 +353,11 @@ impl TokenPlan {
     }
 
     /// What the payment takes out of the coin's pool: its fee, and the coins the holdings it makes
-    /// sit on
+    /// sit on. Less than nothing where coins come back into the pool, as what a sale out of the
+    /// private side sells for does, less its fee.
     fn coin_balance(&self) -> i64 {
-        i64::try_from(self.fee).unwrap_or(i64::MAX).saturating_add(self.coins.max(0))
+        let fee = i64::try_from(self.fee).unwrap_or(i64::MAX);
+        if self.coins_to_private { fee.saturating_add(self.coins) } else { fee.saturating_add(self.coins.max(0)) }
     }
 
     /// Whether it pays out of the private side of the token to a private address
@@ -325,7 +372,7 @@ impl TokenPlan {
     /// is known ([`ProvenCoins`]).
     fn bundles(&self) -> Vec<(Hash, usize, i64)> {
         let mut bundles = Vec::new();
-        if !self.coin_notes.is_empty() {
+        if !self.coin_notes.is_empty() || self.coins_to_private {
             bundles.push((COIN_POOL, self.coin_notes.len().max(bundle_of(false).1), self.coin_balance()));
         }
         let to_private = matches!(self.destination, Destination::Private(_));
@@ -337,10 +384,11 @@ impl TokenPlan {
 
     /// What the bundle that pays this payment's coins is made of: the private coins it spends, what
     /// comes back of them, and what it takes out of the coin's pool. Nothing of whom the payment
-    /// is to, and of its amount only what that does to the fee. `None` for a payment that spends
+    /// is to, and of its amount only what that does to the fee. For a sale whose coins go into the
+    /// private balance: no coins it spends, and the note they make. `None` for a payment that has
     /// no private coins.
     fn coins_made_of(&self) -> Option<CoinsMadeOf> {
-        (!self.coin_notes.is_empty()).then(|| CoinsMadeOf {
+        (!self.coin_notes.is_empty() || self.coins_to_private).then(|| CoinsMadeOf {
             notes: self.coin_notes.iter().map(|note| note.nullifier).collect(),
             change: self.coin_change,
             takes_out: self.coin_balance(),
@@ -350,17 +398,31 @@ impl TokenPlan {
     /// What the bundle that takes this payment's tokens out of their private side is made of: the
     /// notes it spends, what comes back of them, and what it takes out of the token's pool.
     /// Nothing of where the tokens go from there: the address they are made public at, or the
-    /// market they are sold into, and what that pays for them. `None` for a payment that takes
-    /// no tokens out of the private side to the public one (one to a private address makes a
-    /// note for whoever is paid, which is the payment's own).
+    /// market they are sold into, and what that pays for them. For a buy whose tokens go into the
+    /// private side: the note they make, and nothing of the market they come out of. `None` for
+    /// every other payment (one to a private address makes a note for whoever is paid, which is
+    /// the payment's own).
     fn tokens_made_of(&self) -> Option<TokensMadeOf> {
         let made_public = self.source == Source::Private && matches!(self.destination, Destination::Public(_));
-        (made_public && !self.launch && !self.token_notes.is_empty()).then(|| TokensMadeOf {
-            token: self.token,
-            notes: self.token_notes.iter().map(|note| note.nullifier).collect(),
-            change: self.token_change,
-            takes_out: self.token_balance(),
-        })
+        if made_public && !self.launch && !self.token_notes.is_empty() {
+            return Some(TokensMadeOf {
+                token: self.token,
+                notes: self.token_notes.iter().map(|note| note.nullifier).collect(),
+                change: self.token_change,
+                takes_out: self.token_balance(),
+                to: None,
+            });
+        }
+        match (&self.destination, &self.market) {
+            (Destination::Private(to), Some(MarketMove::Buy(_))) if self.token_notes.is_empty() => Some(TokensMadeOf {
+                token: self.token,
+                notes: vec![],
+                change: 0,
+                takes_out: self.token_balance(),
+                to: Some((to.address.to_raw_address_bytes().to_vec(), to.memo.clone())),
+            }),
+            _ => None,
+        }
     }
 
     /// Whether `other` takes the same tokens out of the private side in the same way: the two
@@ -482,6 +544,9 @@ struct TokensMadeOf {
     notes: Vec<[u8; 32]>,
     change: u64,
     takes_out: i64,
+    /// For tokens a buy brings into the private side: the address of the note they make, and what
+    /// that note says
+    to: Option<(Vec<u8>, Option<Memo>)>,
 }
 
 /// The bundle that takes a payment's tokens out of their private side, built and not yet proven:
@@ -833,27 +898,33 @@ impl Wallet {
 
     /// Works out a sale of `tokens` straight out of the private side of the token into its market,
     /// in one transaction. The tokens leave the token's pool, which one of its reserves answers
-    /// for, and go into the market; the coins they sell for come to the wallet's public address,
-    /// less the fee, which they pay. The wallet spends no coins for it, and no holding of its own
-    /// stands between the two: it is one transaction with one proof, where making the tokens
-    /// public first and selling them after is two transactions, each waiting for its block, and
-    /// two proofs where private coins pay for the first.
+    /// for, and go into the market; the coins they sell for go into the wallet's private balance,
+    /// less the fee, which they pay. The wallet spends no coins for it, and no address of its own
+    /// is in it: it is one transaction with two proofs, one of the tokens that leave the private
+    /// side and one of the coins that come into it. Making the tokens public first and selling
+    /// them after was two transactions, each waiting for its block, and left what they sold for
+    /// at a public address.
     ///
     /// The chain holds it to the same rules: a reserve gives up exactly what leaves the pool, the
     /// market takes it at its price, and the transaction is signed by the notes it spends.
     ///
+    /// `taking`: what a proof made before the press puts into the private balance
+    /// ([`TokenPlan::brings_privately`]). Where the market still gives that much, and no more than
+    /// a little over it ([`TAKES_WHAT_WAS_PROVEN_WITHIN`]), the sale brings that and leaves the
+    /// rest in the market, and the proof goes as it was made.
+    ///
     /// An error where it does not go this way: the notes one payment spends do not hold `tokens`,
     /// no one reserve does, or they sell for no more than the fee. The sale then goes as it did
     /// ([`Wallet::next_trade_step`]).
-    pub fn plan_sell_private(&self, id: Hash, tokens: u64, at: Option<&MarketAt>, feerate: f64) -> Result<TokenPlan, Error> {
+    pub fn plan_sell_private(&self, id: Hash, tokens: u64, at: Option<&MarketAt>, taking: Option<u64>, feerate: f64) -> Result<TokenPlan, Error> {
         let (descriptor, (outpoint, holding, market)) = self.market_to_trade(id, at)?;
         if tokens == 0 {
             return Err(Error::ZeroAmount);
         }
         let sold = i64::try_from(tokens).map_err(|_| Error::TooLarge)?;
-        let trade = market.sell(tokens).ok_or(Error::TradeTooSmall)?;
-        let address = self.public_address();
-        let mut plan = TokenPlan::new(id, descriptor, Source::Private, Destination::Public(address.clone()), tokens);
+        let most = market.sell(tokens).ok_or(Error::TradeTooSmall)?;
+        let mut plan = TokenPlan::new(id, descriptor, Source::Private, Destination::Public(self.public_address()), tokens);
+        plan.coins_to_private = true;
         self.take_token_notes(&mut plan, 0)?;
         // A transaction of a token spends two of its holdings at most: the market, and one reserve
         let reserve = self
@@ -866,57 +937,87 @@ impl Wallet {
             let most = plan.descriptor.format(u64::try_from(most).unwrap_or(0));
             return Err(Error::ReserveInPieces { ticker: plan.descriptor.ticker.clone(), most });
         };
-        plan.market = Some(MarketMove::Sell(trade));
-        // The market goes on as the first of the token's outputs
-        plan.outputs = vec![
-            (trade.next.state(), trade.next.coins),
-            (TokenState::reserve(reserve.state.amount.saturating_sub(sold), id), reserve.coins),
-        ];
+        let left = (TokenState::reserve(reserve.state.amount.saturating_sub(sold), id), reserve.coins);
         plan.holdings = vec![(outpoint, holding), (reserve_at, reserve)];
+        // The fee is of what the transaction is made of, not of its amounts: what the most the
+        // sale brings is worked out on is what bringing less is too. Asked again on the market as
+        // that leaves it, in case the room its outputs take says otherwise.
+        let mut trade = most;
+        for _ in 0..4 {
+            // The market goes on as the first of the token's outputs
+            plan.market = Some(MarketMove::Sell(trade));
+            plan.outputs = vec![(trade.next.state(), trade.next.coins), left];
+            plan.coins = plan.coins_under();
+            let fee = (self.token_fee_mass(&plan)? as f64 * feerate).ceil() as u64;
+            let brings = trade.coins.checked_sub(fee).filter(|brings| *brings > 0).ok_or(Error::TradeTooSmall)?;
+            if fee == plan.fee && brings == plan.coin_change {
+                return Ok(plan);
+            }
+            (plan.fee, plan.coin_change) = (fee, brings);
+            let wanted = taking.filter(|taking| takes_what_was_proven(*taking, most.coins.saturating_sub(fee)));
+            match wanted.and_then(|taking| market.sell_taking(tokens, taking.saturating_add(fee))) {
+                Some(taken) => trade = taken,
+                None if trade == most => return Ok(plan),
+                None => trade = most,
+            }
+        }
+        // The fee would not settle on the share that was proven: the most it sells for, proven anew
+        plan.market = Some(MarketMove::Sell(most));
+        plan.outputs = vec![(most.next.state(), most.next.coins), left];
         plan.coins = plan.coins_under();
-        plan.change_script = Some(pay_to_address_script(&address));
-        self.fund_by_what_comes_back(&mut plan, feerate)?;
+        let fee = (self.token_fee_mass(&plan)? as f64 * feerate).ceil() as u64;
+        plan.coin_change = most.coins.checked_sub(fee).filter(|brings| *brings > 0).ok_or(Error::TradeTooSmall)?;
+        plan.fee = fee;
         Ok(plan)
     }
 
     /// Works out a buy in a token's market paid straight out of the private coins, in one
-    /// transaction: they pay the market, the fee and the coin the bought tokens sit on, and the
-    /// tokens come to a holding at the wallet's public address. One proof, where bringing the
-    /// coins to that address first is a transaction more and a block to wait for. A coin comes to
-    /// the address beside them where the private coins have it to spare ([`FUEL`]): it opens the
-    /// holding for the sale or the payment that comes after, as the coins brought there first did.
+    /// transaction: they pay the market and the fee, and the tokens go into the token's private
+    /// side, to the wallet's private address. The largest of the token's reserves answers for
+    /// them; where the token has none, the buy opens its first, on [`RESERVE_COINS`] of the
+    /// private coins. Two proofs, one of the coins that leave the private balance and one of the
+    /// tokens that come into the private side, and no address of the wallet's in it. Bringing the
+    /// coins to a public address first was a transaction more and a block to wait for, and left
+    /// what was bought at that address.
+    ///
+    /// `taking`: how many tokens a proof made before the press puts into the private side
+    /// ([`TokenPlan::brings_privately`]). Where the market still gives that many for the coins, and
+    /// no more than a few over ([`TAKES_WHAT_WAS_PROVEN_WITHIN`]), the buy takes that many and
+    /// leaves the rest in the market, and the proof goes as it was made.
     ///
     /// An error where the private coins do not hold it in the notes one payment spends: the buy
     /// then goes as it did ([`Wallet::next_trade_step`]).
-    pub fn plan_buy_private(&self, id: Hash, coins: u64, at: Option<&MarketAt>, feerate: f64) -> Result<TokenPlan, Error> {
+    pub fn plan_buy_private(&self, id: Hash, coins: u64, at: Option<&MarketAt>, taking: Option<u64>, feerate: f64) -> Result<TokenPlan, Error> {
         let (descriptor, (outpoint, holding, market)) = self.market_to_trade(id, at)?;
         if coins == 0 {
             return Err(Error::ZeroAmount);
         }
-        let trade = market.buy(coins).ok_or_else(|| match market.trading() {
+        let most = market.buy(coins).ok_or_else(|| match market.trading() {
             0 => Error::MarketHoldsNone(descriptor.ticker.clone()),
             _ => Error::TradeTooSmall,
         })?;
+        let trade = taking.filter(|taking| takes_what_was_proven(*taking, most.tokens)).and_then(|taking| market.buy_taking(coins, taking)).unwrap_or(most);
         let bought = i64::try_from(trade.tokens).map_err(|_| Error::TooLarge)?;
-        let address = self.public_address();
-        let owner_script = pay_to_address_script(&address);
+        let mut plan = TokenPlan::new(id, descriptor, Source::Public, self.own_destination(Source::Public), trade.tokens);
+        plan.market = Some(MarketMove::Buy(trade));
+        // What is bought is added to the token's largest reserve, as a payment into the private
+        // side is, and makes the token's first where it has none
+        let reserve = self
+            .spendable_reserves(id)
+            .max_by_key(|(outpoint, reserve)| (reserve.state.amount, Reverse(outpoint.transaction_id.as_bytes()), Reverse(outpoint.index)))
+            .map(|(outpoint, reserve)| (*outpoint, reserve.clone()));
+        let (reserved, under) = reserve.as_ref().map_or((0, RESERVE_COINS), |(_, reserve)| (reserve.state.amount, reserve.coins));
+        plan.holdings = vec![(outpoint, holding)];
+        plan.holdings.extend(reserve);
+        // The market goes on as the first of the token's outputs
+        plan.outputs = vec![
+            (trade.next.state(), trade.next.coins),
+            (TokenState::reserve(reserved.checked_add(bought).ok_or(Error::TooLarge)?, id), under),
+        ];
+        plan.coins = plan.coins_under();
         let notes: Vec<OwnedNote> = self.spendable_notes().cloned().collect();
-        let mut short = Error::PrivateCoinsInPieces;
-        for fuel in [FUEL, 0] {
-            let mut plan = TokenPlan::new(id, descriptor.clone(), Source::Public, Destination::Public(address.clone()), trade.tokens);
-            plan.market = Some(MarketMove::Buy(trade));
-            plan.holdings = vec![(outpoint, holding.clone())];
-            plan.outputs = vec![(trade.next.state(), trade.next.coins), (TokenState::new(bought, owner_of(&owner_script)), CARRY)];
-            if fuel > 0 {
-                plan.payments.push((owner_script.clone(), fuel));
-            }
-            plan.coins = plan.coins_under();
-            match self.fund_private_from(&mut plan, &notes, feerate) {
-                Ok(()) => return Ok(plan),
-                Err(err) => short = err,
-            }
-        }
-        Err(short)
+        self.fund_private_from(&mut plan, &notes, feerate)?;
+        Ok(plan)
     }
 
     /// Works out paying the fees of a token's market out: to the platform and to whoever launched
@@ -1414,25 +1515,6 @@ impl Wallet {
         Err(Error::TooLarge)
     }
 
-    /// The fee of a payment that spends no coins of the wallet's and gets coins back from under
-    /// the holdings it spends: a sale straight out of the private side, where the market pays.
-    /// What comes back pays the fee, and the rest is the payment's change. An error where it does
-    /// not come to a fee and something worth an output besides.
-    fn fund_by_what_comes_back(&self, plan: &mut TokenPlan, feerate: f64) -> Result<(), Error> {
-        let comes_back = u64::try_from(plan.coins.saturating_neg()).unwrap_or(0);
-        // The fee depends on the size, which depends on whether there is change: it only ever goes
-        // up here, as in `fund_from`
-        for _ in 0..16 {
-            plan.change = comes_back.checked_sub(plan.fee).filter(|change| *change > 0 && !self.is_dust(*change)).ok_or(Error::TradeTooSmall)?;
-            let fee = (self.token_fee_mass(plan)? as f64 * feerate).ceil() as u64;
-            if fee <= plan.fee {
-                return Ok(());
-            }
-            plan.fee = fee;
-        }
-        Err(Error::TooLarge)
-    }
-
     /// Works the payment out as it will be once coins for it have come to the owning address, and
     /// the payment that brings them there (`TokenPlan::first`): out of the wallet's public funds
     /// where those are enough, else out of its private ones. Where neither side holds it alone, the
@@ -1664,14 +1746,19 @@ impl Wallet {
     /// every input that takes signatures carries zeroes as long as they will be; without, nothing yet.
     fn token_parts(&self, plan: &TokenPlan, stand_in: bool) -> Result<PublicParts, Error> {
         let tail = plan.descriptor.tail();
-        let states: Vec<TokenState> = plan.outputs.iter().map(|(state, _)| *state).collect();
+        // A script says a state's amount and price in as few bytes as they take. The stand-in says
+        // them in the most they can take, so the fee is of what the transaction is made of and not
+        // of its amounts: a payment proven ahead of its press pays the same fee once a market it
+        // trades in has moved, and its proof of the coins that pay that fee is still its own.
+        let widest = |state: TokenState| if stand_in { TokenState { amount: i64::MAX, price: i64::MAX, ..state } } else { state };
+        let states: Vec<TokenState> = plan.outputs.iter().map(|(state, _)| widest(*state)).collect();
         let (mut inputs, mut entries) = (Vec::new(), Vec::new());
 
         // The token's holdings first. What opens one of the wallet's own is the coins right after
         // them, which are of the address that owns it.
         let opened_by = u16::try_from(plan.holdings.len()).map_err(|_| Error::TooLarge)?;
         for (index, (outpoint, holding)) in plan.holdings.iter().enumerate() {
-            let other = plan.holdings.iter().enumerate().find(|(other, _)| *other != index).map(|(_, (_, other))| other.state);
+            let other = plan.holdings.iter().enumerate().find(|(other, _)| *other != index).map(|(_, (_, other))| widest(other.state));
             let opened = match holding.path {
                 None if holding.state.is_market() && plan.keeper => {
                     let opens = plan.utxos.first().map(|(_, utxo)| owner_of(&utxo.script_public_key));

@@ -275,6 +275,77 @@ impl Market {
         Some(Trade { next: self.with(trading, reserve, self.fees.checked_add(fee)?)?, tokens, coins, fee })
     }
 
+    /// The buy [`Market::buy`] makes of `coins`, with the buyer taking `tokens` of what it buys and
+    /// leaving the rest in the market. A buy proven before its press says in its proof how many
+    /// tokens come to the buyer. By the press the market may give more, and that proof still goes
+    /// with what it says. Where the fees are tokens, the fee is the least the rules ask of what
+    /// leaves. `None` where the coins do not buy that many.
+    pub fn buy_taking(&self, coins: u64, tokens: u64) -> Option<Trade> {
+        let most = self.buy(coins)?;
+        if tokens == most.tokens {
+            return Some(most);
+        }
+        if tokens == 0 || tokens > most.tokens {
+            return None;
+        }
+        let in_tokens = self.fees_in_tokens();
+        let fee = if in_tokens { self.least_fee_giving(tokens)? } else { most.fee };
+        let leaves = if in_tokens { tokens.checked_add(fee)? } else { tokens };
+        let next = self.with(self.trading().checked_sub(leaves)?, most.next.reserve(), self.fees.checked_add(fee)?)?;
+        self.takes(&next).then_some(Trade { next, tokens, coins: most.coins, fee })
+    }
+
+    /// The sale [`Market::sell`] makes of `tokens`, with the seller taking `coins` of what it brings
+    /// and leaving the rest in the market: for a sale proven before its press, as for
+    /// [`Market::buy_taking`]. Where the fees are coins, the fee is the least the rules ask of what
+    /// leaves. `None` where the tokens do not sell for that much.
+    pub fn sell_taking(&self, tokens: u64, coins: u64) -> Option<Trade> {
+        let most = self.sell(tokens)?;
+        if coins == most.coins {
+            return Some(most);
+        }
+        if coins == 0 || coins > most.coins {
+            return None;
+        }
+        let (out, fee) = if self.fees_in_tokens() {
+            (coins, most.fee)
+        } else {
+            let out = self.least_out_giving(coins)?;
+            (out, out.checked_sub(coins)?)
+        };
+        let next = self.with(most.next.trading(), self.reserve().checked_sub(out)?, self.fees.checked_add(fee)?)?;
+        self.takes(&next).then_some(Trade { next, tokens, coins, fee })
+    }
+
+    /// The least fee, in tokens, that a trade giving `tokens` may leave: the fee is on what leaves
+    /// what trades, which is those tokens and the fee itself
+    fn least_fee_giving(&self, tokens: u64) -> Option<u64> {
+        let mut fee = self.fee_on(tokens)?;
+        // Each round asks for no less than the one before, and settles in two or three
+        for _ in 0..64 {
+            let needed = self.fee_on(tokens.checked_add(fee)?)?;
+            if needed <= fee {
+                return Some(fee);
+            }
+            fee = needed;
+        }
+        None
+    }
+
+    /// The fewest coins that can leave what trades for the seller to get `coins`, the fee on them
+    /// left in the market
+    fn least_out_giving(&self, coins: u64) -> Option<u64> {
+        let mut out = coins;
+        for _ in 0..64 {
+            let needed = coins.checked_add(self.fee_on(out)?)?;
+            if needed <= out {
+                return Some(out);
+            }
+            out = needed;
+        }
+        None
+    }
+
     /// The fees owed, paid out. Fees in coins: the creator's share of the whole fee rounded down to
     /// the creator, the rest to the platform. Fees in tokens are all the platform's.
     pub fn payout(&self) -> Option<Payout> {
@@ -487,6 +558,54 @@ mod tests {
         assert!((shallower.price(6) / market.price(6) - 1.0).abs() < 1e-9);
         assert!(beside > 0 && beside < market.coins / 3, "{beside} of {}", market.coins);
         assert_eq!(market.coins_beside(market.trading() + 1), None);
+    }
+
+    /// A trade proven before its press takes what its proof says, where the market gives at least
+    /// that by then: the rest stays in the market, the fee is the least the rules ask, and one
+    /// unit more to the trader is one too many
+    #[test]
+    fn a_trade_can_take_less_than_the_most_and_leave_the_rest() {
+        const TOKEN: u64 = 1_000_000;
+        // A market whose fees are coins, and one whose fees are tokens, both with tokens to buy
+        let coins_fee = launched().buy(50 * COIN).unwrap().next;
+        let tokens_fee = beside_the_supply().sell(20_918 * TOKEN).unwrap().next;
+        for (market, paid, sold) in [(coins_fee, 7 * COIN, 1_000_000 * COIN), (tokens_fee, 3_000 * COIN, 900 * TOKEN)] {
+            let most = market.buy(paid).unwrap();
+            assert_eq!(market.buy_taking(paid, most.tokens), Some(most));
+            for tokens in [most.tokens - 1, most.tokens * 99 / 100, most.tokens / 2, 1] {
+                let taken = market.buy_taking(paid, tokens).unwrap_or_else(|| panic!("{tokens} of {}", most.tokens));
+                assert!(market.takes(&taken.next));
+                assert_eq!((taken.tokens, taken.coins), (tokens, most.coins));
+                assert_eq!(taken.next.tokens, market.tokens - tokens, "what is not taken stays in the market");
+                assert_eq!(taken.next.coins, most.next.coins);
+                assert!(taken.fee <= most.fee);
+                // Where the fee is tokens, one less of it is too little
+                if market.fees_in_tokens() {
+                    let cheap = Market { fees: taken.next.fees - 1, tokens: taken.next.tokens - 1, ..taken.next };
+                    assert!(!market.takes(&cheap));
+                }
+            }
+            assert_eq!(market.buy_taking(paid, most.tokens + 1), None);
+            assert_eq!(market.buy_taking(paid, 0), None);
+
+            let most = market.sell(sold).unwrap();
+            assert_eq!(market.sell_taking(sold, most.coins), Some(most));
+            for coins in [most.coins - 1, most.coins * 99 / 100, most.coins / 2, 1] {
+                let taken = market.sell_taking(sold, coins).unwrap_or_else(|| panic!("{coins} of {}", most.coins));
+                assert!(market.takes(&taken.next));
+                assert_eq!((taken.tokens, taken.coins), (sold, coins));
+                assert_eq!(taken.next.coins, market.coins - coins, "the seller gets what it takes");
+                assert_eq!(taken.next.tokens, most.next.tokens);
+                assert!(taken.next.reserve() >= most.next.reserve(), "and the rest stays in the market");
+                // Where the fee is coins, one less of it is too little
+                if !market.fees_in_tokens() {
+                    let cheap = Market { fees: taken.next.fees - 1, ..taken.next };
+                    assert!(!market.takes(&cheap));
+                }
+            }
+            assert_eq!(market.sell_taking(sold, most.coins + 1), None);
+            assert_eq!(market.sell_taking(sold, 0), None);
+        }
     }
 
     #[test]
